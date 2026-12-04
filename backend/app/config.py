@@ -243,7 +243,7 @@ def get_settings() -> Settings:
         gemini_fallback_config_path=fallback_cfg,
         gemini_embedding_model=os.environ.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip(),
         gemini_embedding_dim=_parse_int(os.environ.get("GEMINI_EMBEDDING_DIM"), 768),
-        gemini_rag_model=os.environ.get("GEMINI_RAG_MODEL", "gemini-2.5-flash").strip(),
+        gemini_rag_model=os.environ.get("GEMINI_RAG_MODEL", "gemini-3.8-flash").strip(),
         sqlite_busy_timeout_ms=_parse_int(os.environ.get("SQLITE_BUSY_TIMEOUT_MS"), 5000),
         sqlite_cache_size_kb=_parse_int(os.environ.get("SQLITE_CACHE_SIZE_KB"), 64000),
         sqlite_mmap_size_bytes=_parse_int(os.environ.get("SQLITE_MMAP_SIZE_BYTES"), 268435456),
