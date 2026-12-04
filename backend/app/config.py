@@ -83,12 +83,12 @@ _TWITTER_CANONICAL_MAP: dict[str, tuple[str, str]] = {
 # lowercase_key -> (canonical_channel_name, display_label)
 TELEGRAM_CHANNEL_META: dict[str, tuple[str, str]] = {
     "samsung_global_ai_sw": ("Samsung_Global_AI_SW", "Samsung Global AI/SW (@Samsung_Global_AI_SW)"),
-    "samsungpe": ("samsungpe", "삼성PE (@samsungpe)"),
+    "samsungpe": ("samsungpe", "삼성 일본주식 (@samsungpe)"),
     "ss_global_aerospace": ("ss_global_aerospace", "삼성 글로벌 우주항공 (@ss_global_aerospace)"),
-    "growth_semi": ("growth_semi", "성장 반도체 (@growth_semi)"),
+    "growth_semi": ("growth_semi", "그로스리서치 반도체 (@growth_semi)"),
     "aethersemiconductor": ("aethersemiconductor", "Aether Semiconductor (@aethersemiconductor)"),
     "bumgore": ("bumgore", "시장이야기 by 제이슨 (@bumgore)"),
-    "bornlupin": ("bornlupin", "@bornlupin"),
+    "bornlupin": ("bornlupin", "루팡 (@bornlupin)"),
     "d_ticker": ("d_ticker", "딘스티커 (@d_ticker)"),
 }
 
