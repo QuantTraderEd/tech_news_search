@@ -1,0 +1,125 @@
+-- Unified SQLite schema for News, X(Twitter), and Telegram search + hybrid RAG.
+
+-- 1. Master table storing normalized items from all 3 sources.
+CREATE TABLE IF NOT EXISTS contents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_url TEXT NOT NULL UNIQUE,
+    url TEXT NOT NULL,
+    external_id TEXT,
+    source_type TEXT NOT NULL CHECK (source_type IN ('news', 'twitter', 'telegram')),
+    source TEXT NOT NULL,
+    source_label TEXT NOT NULL,
+    source_group TEXT NOT NULL DEFAULT '',
+    categories TEXT NOT NULL DEFAULT '[]',
+    author TEXT NOT NULL DEFAULT '',
+    published_date TEXT NOT NULL,
+    published_at TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT,
+    clean_content TEXT NOT NULL,
+    original_text TEXT NOT NULL DEFAULT '',
+    image_urls TEXT NOT NULL DEFAULT '[]',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    collected_ymd TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contents_type_source_date
+    ON contents (source_type, source, published_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_contents_date
+    ON contents (published_date DESC, published_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_contents_collected_ymd
+    ON contents (collected_ymd);
+
+-- 2A. Trigram FTS5 index for 3+ character Korean agglutinative & English substring search.
+CREATE VIRTUAL TABLE IF NOT EXISTS contents_fts USING fts5(
+    title,
+    summary,
+    clean_content,
+    original_text,
+    content='contents',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+-- 2B. Unicode61 FTS5 index for fast, false-positive-free 1-2 character word/prefix search ("AI", "SK", "삼성").
+CREATE VIRTUAL TABLE IF NOT EXISTS contents_fts_word USING fts5(
+    title,
+    summary,
+    clean_content,
+    original_text,
+    content='contents',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+-- Triggers keeping both FTS5 indexes synchronized with contents.
+CREATE TRIGGER IF NOT EXISTS trg_contents_ai AFTER INSERT ON contents BEGIN
+    INSERT INTO contents_fts(rowid, title, summary, clean_content, original_text)
+    VALUES (new.id, new.title, new.summary, new.clean_content, new.original_text);
+
+    INSERT INTO contents_fts_word(rowid, title, summary, clean_content, original_text)
+    VALUES (new.id, new.title, new.summary, new.clean_content, new.original_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_contents_ad AFTER DELETE ON contents BEGIN
+    INSERT INTO contents_fts(contents_fts, rowid, title, summary, clean_content, original_text)
+    VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
+
+    INSERT INTO contents_fts_word(contents_fts_word, rowid, title, summary, clean_content, original_text)
+    VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_contents_au AFTER UPDATE ON contents BEGIN
+    INSERT INTO contents_fts(contents_fts, rowid, title, summary, clean_content, original_text)
+    VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
+    INSERT INTO contents_fts(rowid, title, summary, clean_content, original_text)
+    VALUES (new.id, new.title, new.summary, new.clean_content, new.original_text);
+
+    INSERT INTO contents_fts_word(contents_fts_word, rowid, title, summary, clean_content, original_text)
+    VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
+    INSERT INTO contents_fts_word(rowid, title, summary, clean_content, original_text)
+    VALUES (new.id, new.title, new.summary, new.clean_content, new.original_text);
+END;
+
+-- 3. Embedded 768-dim float16 semantic vectors for hybrid RAG (Method A).
+CREATE TABLE IF NOT EXISTS content_embeddings (
+    content_id INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dimensions INTEGER NOT NULL DEFAULT 768,
+    content_hash TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    embedded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_embeddings_model
+    ON content_embeddings (model);
+
+-- 4. Per-file fingerprint tracking for incremental sync (catches late manual Telegram uploads into past folders).
+CREATE TABLE IF NOT EXISTS synced_files (
+    file_key TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL CHECK (source_type IN ('news', 'twitter', 'telegram')),
+    base_ymd TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    record_count INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_synced_files_ymd_type
+    ON synced_files (base_ymd, source_type);
+
+-- 5. High-level sync run history for health/status reporting.
+CREATE TABLE IF NOT EXISTS sync_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_source TEXT NOT NULL CHECK (sync_source IN ('local', 'gcs')),
+    date_range TEXT NOT NULL DEFAULT '',
+    content_scope TEXT NOT NULL DEFAULT 'all',
+    scanned_files INTEGER NOT NULL DEFAULT 0,
+    processed_files INTEGER NOT NULL DEFAULT 0,
+    upserted_count INTEGER NOT NULL DEFAULT 0,
+    embedded_count INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL
+);

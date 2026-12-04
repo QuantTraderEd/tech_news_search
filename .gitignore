@@ -22,8 +22,18 @@ data/
 *.db-wal
 *.db-shm
 *.db-journal
+*.db.zst
+*.db.gz
 *.sqlite
 *.sqlite3
+
+# Frontend (Node / Vite / Firebase)
+node_modules/
+frontend/dist/
+.vite/
+.firebase/
+firebase-debug*.log
+*.local
 
 # Environment Variables & Secrets
 .env
