@@ -1,0 +1,166 @@
+"""Pydantic v2 request and response schemas for /api/v1 endpoints."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class TotalsModel(BaseModel):
+    all: int
+    news: int
+    twitter: int
+    telegram: int
+    embedded: int = 0
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+    storage_mode: str
+    totals: TotalsModel
+    last_synced_at: str | None = None
+
+
+class SearchFacets(BaseModel):
+    all: int
+    news: int
+    twitter: int
+    telegram: int
+
+
+class SearchQueryEcho(BaseModel):
+    q: str
+    expanded_terms: list[str]
+    source_type: str
+    media: str
+    twitter_user: str
+    telegram_channel: str
+    category: str
+    date_from: str | None = None
+    date_to: str | None = None
+    has_summary: bool
+    expand_synonyms: bool
+    sort: Literal["relevance", "latest", "oldest"]
+
+
+class SearchItem(BaseModel):
+    id: int
+    source_type: Literal["news", "twitter", "telegram"]
+    source: str
+    source_label: str
+    source_group: str = ""
+    categories: list[str] = Field(default_factory=list)
+    author: str = ""
+    published_date: str
+    published_at: str
+    title: str
+    url: str
+    snippet: str
+    has_summary: bool
+    summary: str | None = None
+    image_count: int = 0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SearchResponse(BaseModel):
+    total: int
+    facets: SearchFacets
+    page: int
+    size: int
+    total_pages: int
+    query: SearchQueryEcho
+    elapsed_ms: float
+    items: list[SearchItem]
+
+
+class ContentDetail(BaseModel):
+    id: int
+    canonical_url: str
+    url: str
+    external_id: str | None = None
+    source_type: Literal["news", "twitter", "telegram"]
+    source: str
+    source_label: str
+    source_group: str = ""
+    categories: list[str] = Field(default_factory=list)
+    author: str = ""
+    published_date: str
+    published_at: str
+    title: str
+    has_summary: bool
+    summary: str | None = None
+    clean_content: str
+    original_text: str = ""
+    image_urls: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    collected_ymd: str
+    created_at: str
+    updated_at: str
+
+
+class NewsSourceStat(BaseModel):
+    source: str
+    label: str
+    count: int
+
+
+class TwitterUserStat(BaseModel):
+    source: str
+    label: str
+    group: str = ""
+    count: int
+
+
+class TelegramChannelStat(BaseModel):
+    source: str
+    label: str
+    count: int
+
+
+class CategoryStat(BaseModel):
+    category: str
+    count: int
+
+
+class DateRangeModel(BaseModel):
+    min_date: str | None = None
+    max_date: str | None = None
+
+
+class StatsResponse(BaseModel):
+    totals: TotalsModel
+    news_sources: list[NewsSourceStat]
+    twitter_users: list[TwitterUserStat]
+    telegram_channels: list[TelegramChannelStat]
+    categories: list[CategoryStat]
+    date_range: DateRangeModel
+    last_synced_at: str | None = None
+
+
+class SyncRequest(BaseModel):
+    source: Literal["local", "gcs"] = "local"
+    scope: str = "all"
+    date_from: str | None = None
+    date_to: str | None = None
+    force: bool = False
+    upload_snapshot: bool = True
+
+
+class SyncResponse(BaseModel):
+    sync_source: Literal["local", "gcs"]
+    date_range: str
+    content_scope: str
+    scanned_files: int
+    skipped_files: int
+    processed_files: int
+    inserted_count: int
+    updated_count: int
+    upserted_count: int
+    unchanged_count: int
+    skipped_records: int
+    embedded_count: int = 0
+    by_source_type: dict[str, int]
+    snapshot_action: str | None = None
+    elapsed_ms: float
+    errors: list[str] = Field(default_factory=list)

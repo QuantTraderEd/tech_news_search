@@ -1,0 +1,245 @@
+"""FastAPI /api/v1 route definitions for health, search, detail, stats, and sync."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hmac
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from starlette.concurrency import run_in_threadpool
+
+from app.api.schemas import (
+    ContentDetail,
+    HealthResponse,
+    SearchResponse,
+    StatsResponse,
+    SyncRequest,
+    SyncResponse,
+)
+from app.config import Settings
+from app.ingestion.sync_service import SyncService
+from app.search.repository import SearchFilters, SearchRepository
+
+router = APIRouter(prefix="/api/v1", tags=["search"])
+
+
+def _extract_bearer(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
+def _get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+def _get_repository(request: Request) -> SearchRepository:
+    return request.app.state.repository
+
+
+def verify_app_access(
+    request: Request,
+    x_access_token: str | None = Header(default=None, alias="X-Access-Token"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> None:
+    """Enforce optional APP_ACCESS_TOKEN on read/write API endpoints when configured."""
+    expected = _get_settings(request).app_access_token
+    if not expected:
+        return
+    provided = x_access_token or _extract_bearer(authorization) or ""
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing access token.",
+        )
+
+
+def verify_sync_token(
+    request: Request,
+    x_sync_token: str | None = Header(default=None, alias="X-Sync-Token"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> None:
+    """Enforce optional SYNC_API_TOKEN on POST /api/v1/sync when configured."""
+    expected = _get_settings(request).sync_api_token
+    if not expected:
+        return
+    provided = x_sync_token or _extract_bearer(authorization) or ""
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing sync token.",
+        )
+
+
+def _validate_iso_date(value: str | None, field_name: str) -> str | None:
+    if value is None or not value.strip():
+        return None
+    cleaned = value.strip()
+    try:
+        dt.datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid {field_name} '{cleaned}'. Expected YYYY-MM-DD.",
+        ) from exc
+    return cleaned
+
+
+@router.get("/health", response_model=HealthResponse)
+async def get_health(repo: SearchRepository = Depends(_get_repository)) -> HealthResponse:
+    """Return service status, 3-source counts, and last sync timestamp."""
+    payload = await run_in_threadpool(repo.get_health)
+    return HealthResponse(**payload)
+
+
+@router.get(
+    "/search",
+    response_model=SearchResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def search_contents(
+    q: str = Query(default="", description="Search keywords (Korean/English)"),
+    source_type: str = Query(default="all", description="all | news | twitter | telegram (comma-separated)"),
+    media: str = Query(default="all", description="News media filter: all | zdnet,thelec,etnews"),
+    twitter_user: str = Query(default="all", description="Twitter handle filter (comma-separated, @ optional)"),
+    telegram_channel: str = Query(
+        default="all", description="Telegram channel filter (comma-separated, @ optional)"
+    ),
+    category: str = Query(default="all", description="News section category filter (comma-separated)"),
+    date_from: str | None = Query(default=None, description="Start published_date (YYYY-MM-DD)"),
+    date_to: str | None = Query(default=None, description="End published_date (YYYY-MM-DD)"),
+    has_summary: bool = Query(default=False, description="Only items with AI summary"),
+    expand_synonyms: bool = Query(default=True, description="Enable Korean/English synonym expansion"),
+    sort: Literal["relevance", "latest", "oldest"] | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=20, ge=1, le=100),
+    repo: SearchRepository = Depends(_get_repository),
+) -> SearchResponse:
+    """Search across News, X(Twitter), and Telegram with 2-tier source filters and facet counts."""
+    valid_from = _validate_iso_date(date_from, "date_from")
+    valid_to = _validate_iso_date(date_to, "date_to")
+    if valid_from and valid_to and valid_from > valid_to:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"date_from ({valid_from}) must be <= date_to ({valid_to}).",
+        )
+
+    filters = SearchFilters(
+        q=q,
+        source_type=source_type,
+        media=media,
+        twitter_user=twitter_user,
+        telegram_channel=telegram_channel,
+        category=category,
+        date_from=valid_from,
+        date_to=valid_to,
+        has_summary=has_summary,
+        expand_synonyms=expand_synonyms,
+        sort=sort,
+        page=page,
+        size=size,
+    )
+    result = await run_in_threadpool(repo.search, filters)
+    return SearchResponse(**result)
+
+
+@router.get(
+    "/contents/{content_id}",
+    response_model=ContentDetail,
+    dependencies=[Depends(verify_app_access)],
+)
+async def get_content_detail(
+    content_id: int,
+    repo: SearchRepository = Depends(_get_repository),
+) -> ContentDetail:
+    """Fetch full normalized content detail for a News, X, or Telegram item."""
+    item = await run_in_threadpool(repo.get_content_by_id, content_id)
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Content {content_id} not found.",
+        )
+    return ContentDetail(**item)
+
+
+@router.get(
+    "/stats",
+    response_model=StatsResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def get_stats(repo: SearchRepository = Depends(_get_repository)) -> StatsResponse:
+    """Return dynamic filter metadata: totals, news media, Twitter handles, Telegram channels, categories."""
+    stats = await run_in_threadpool(repo.get_stats)
+    return StatsResponse(**stats)
+
+
+@router.post(
+    "/sync",
+    response_model=SyncResponse,
+    dependencies=[Depends(verify_app_access), Depends(verify_sync_token)],
+)
+async def trigger_sync(
+    payload: SyncRequest,
+    request: Request,
+) -> SyncResponse:
+    """Trigger incremental sync from local directories or GCS (with optional snapshot upload)."""
+    sync_lock: asyncio.Lock = request.app.state.sync_lock
+    if sync_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another sync operation is already in progress.",
+        )
+
+    settings = _get_settings(request)
+    storage_client = getattr(request.app.state, "storage_client", None)
+
+    async with sync_lock:
+        service = SyncService(settings=settings, storage_client=storage_client)
+        try:
+            if payload.source == "gcs":
+                result = await run_in_threadpool(
+                    service.sync_gcs,
+                    date_from=payload.date_from,
+                    date_to=payload.date_to,
+                    scope=payload.scope,
+                    force=payload.force,
+                    upload_snapshot=payload.upload_snapshot,
+                )
+            else:
+                result = await run_in_threadpool(
+                    service.sync_local,
+                    date_from=payload.date_from,
+                    date_to=payload.date_to,
+                    scope=payload.scope,
+                    force=payload.force,
+                    upload_snapshot=payload.upload_snapshot,
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    return SyncResponse(
+        sync_source=result.sync_source,
+        date_range=result.date_range,
+        content_scope=result.content_scope,
+        scanned_files=result.scanned_files,
+        skipped_files=result.skipped_files,
+        processed_files=result.processed_files,
+        inserted_count=result.inserted_count,
+        updated_count=result.updated_count,
+        upserted_count=result.upserted_count,
+        unchanged_count=result.unchanged_count,
+        skipped_records=result.skipped_records,
+        embedded_count=result.embedded_count,
+        by_source_type=result.by_source_type,
+        snapshot_action=result.snapshot_action,
+        elapsed_ms=result.elapsed_ms,
+        errors=result.errors,
+    )
