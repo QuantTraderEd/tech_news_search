@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import datetime as dt
 import json
 import logging
 import sqlite3
 import sys
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from app.config import Settings, get_settings

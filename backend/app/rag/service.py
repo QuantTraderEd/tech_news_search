@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
 import re
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
 from app.config import Settings, get_settings

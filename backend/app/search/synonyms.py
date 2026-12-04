@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 # Curated bilingual tech/semiconductor/AI synonym groups (matched case-insensitively).
 SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (

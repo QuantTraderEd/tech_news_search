@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import gzip
 import logging
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import zstandard as zstd

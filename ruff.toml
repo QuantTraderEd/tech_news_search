@@ -1,0 +1,15 @@
+line-length = 120
+target-version = "py312"
+src = ["backend"]
+
+[lint]
+select = [
+    "E", "W",  # pycodestyle (PEP 8 스타일)
+    "F",       # pyflakes (미사용 import 등)
+    "I",       # isort (import 순서)
+]
+
+[lint.isort]
+known-first-party = ["app", "tests"]
+force-sort-within-sections = false  # 그룹 안에서 import x 를 먼저, from x import y 를 나중에
+from-first = false
