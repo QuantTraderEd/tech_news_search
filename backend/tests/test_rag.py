@@ -421,3 +421,31 @@ def test_rag_api_returns_503_when_gemini_key_missing(tmp_path: Path) -> None:
         res = client.post("/api/v1/rag/ask", json={"question": "DRAM 가격 추이 및 분석"})
         assert res.status_code == 503
         assert "GEMINI_API_KEY" in res.json()["detail"]
+
+
+def test_embedder_omits_auto_truncate_for_developer_api_mode(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    captured: dict[str, object] = {}
+
+    class _FakeEmbedding:
+        values = [0.5] * 8
+
+    class _FakeResponse:
+        embeddings = [_FakeEmbedding()]
+
+    class _FakeModels:
+        def embed_content(self, *, model, contents, config):
+            captured["model"] = model
+            captured["contents"] = contents
+            captured["config"] = config
+            return _FakeResponse()
+
+    class _FakeClient:
+        models = _FakeModels()
+
+    embedder = GeminiEmbedder(settings=cfg, genai_client=_FakeClient())
+    vec = embedder.embed_query("DRAM 가격 추이")
+    assert vec.size == 8
+    assert getattr(captured["config"], "auto_truncate") is None
+    assert getattr(captured["config"], "task_type") == "RETRIEVAL_QUERY"
+    assert getattr(captured["config"], "output_dimensionality") == 8

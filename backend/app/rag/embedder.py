@@ -174,7 +174,6 @@ class GeminiEmbedder:
         config = types.EmbedContentConfig(
             task_type=task_type,
             output_dimensionality=self.settings.gemini_embedding_dim,
-            auto_truncate=True,
         )
         response = client.models.embed_content(
             model=self.settings.gemini_embedding_model,
