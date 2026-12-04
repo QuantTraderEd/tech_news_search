@@ -1,0 +1,676 @@
+"""Text normalizers and URL/source canonicalizers for News, X(Twitter), and Telegram."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import datetime as dt
+import re
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+from app.config import (
+    resolve_news_source,
+    resolve_telegram_source,
+    resolve_twitter_source,
+)
+
+SourceType = Literal["news", "twitter", "telegram"]
+
+_TRACKING_QUERY_PREFIXES = ("utm_",)
+_TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s", "t"}
+
+# ZDNet title trailing "기자<time/date>" marker, e.g. "기자6시간 전", "기자2026.11.14"
+_ZDNET_REPORTER_TAIL_RE = re.compile(
+    r"\s*기자\s*(?:\d+\s*(?:초|분|시간|일|주|개월)\s*전|\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2})\s*$"
+)
+_ZDNET_TRAILING_NAME_RE = re.compile(r"(?:^|[\s\"'”’\])])(?P<author>[가-힣]{2,4})\s*$")
+
+# Trailing reporter signatures in ZDNet / ETNews bodies
+_ZDNET_BODY_BYLINE_RE = re.compile(r"(?P<author>[가-힣]{2,5})\s*기자\s*기자\s*페이지\s*구독")
+_ETNEWS_BYLINE_RE = re.compile(
+    r"(?:^|\s)(?:[가-힣]{2,4}=)?(?P<author>[가-힣]{2,5})\s*기자\s+[A-Za-z0-9._%+-]+@etnews\.com\s*$"
+)
+
+# Boilerplate UI lines scraped from ZDNet / TheElec pages
+_NEWS_BOILERPLATE_SUBSTRINGS = (
+    "이전 기사보기 다음 기사보기",
+    "기사의 본문 내용은 이 글자크기로 변경됩니다",
+    "스크롤 이동 상태바",
+    "기자 페이지 구독",
+    "삭제한 댓글은 다시 복구할 수 없습니다",
+    "댓글 수정은 작성 후 1분내에만 가능합니다",
+)
+
+# Twitter / Gemini translation noise patterns
+_GEMINI_TRANSLATION_PREAMBLE_RE = re.compile(
+    r"^\s*(?:다음은|아래는)[^\n]{0,80}?번역[^\n]{0,40}?입니다[.:\s]*\n+(?:[-*_]{3,}\s*\n+)*",
+    re.IGNORECASE,
+)
+_DUP_TAG_RE = re.compile(r"^\s*\[중복\]\s*")
+_URL_ONLY_RE = re.compile(r"https?://\S+|(?:www\.)?[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/\S*", re.IGNORECASE)
+_TWEET_URL_PATH_RE = re.compile(r"^/([^/]+)/status/(\d+)")
+
+# Telegram headline extraction helpers
+_TELEGRAM_ARCHIVE_DATE_RE = re.compile(
+    r"^\s*[🗓📅📆]?\s*(?P<date>\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2})\s*원문\s*$"
+)
+_PURE_DIVIDER_RE = re.compile(r"^[\s\-_=*~·•▶▷■□◆◇★☆=|/\\]+$")
+
+_API_ERROR_MARKERS = (
+    "Error during API call.",
+    "요약 실패:",
+)
+
+
+@dataclass
+class NormalizedContent:
+    """Canonical unified content record ready for database upsert."""
+
+    canonical_url: str
+    url: str
+    external_id: str | None
+    source_type: SourceType
+    source: str
+    source_label: str
+    source_group: str
+    categories: list[str]
+    author: str
+    published_date: str
+    published_at: str
+    title: str
+    summary: str | None
+    clean_content: str
+    original_text: str = ""
+    image_urls: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    collected_ymd: str = ""
+    is_translated: bool = True
+
+
+def _normalize_whitespace(text: str) -> str:
+    return re.sub(r"[ \t\r\f\v]+", " ", text.replace("\xa0", " ")).strip()
+
+
+def _is_api_error_text(text: str | None) -> bool:
+    if not text:
+        return True
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return any(stripped.startswith(marker) or stripped == marker for marker in _API_ERROR_MARKERS)
+
+
+def _extract_iso_date(raw_dt: str | None, fallback_ymd: str = "") -> tuple[str, str]:
+    """Return (YYYY-MM-DD, published_at_iso) from ISO datetime or YYYY-MM-DD string."""
+    value = (raw_dt or "").strip()
+    if value:
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", value):
+            return value, value
+        try:
+            parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed.strftime("%Y-%m-%d"), value
+        except ValueError:
+            m = re.search(r"(\d{4})[-./](\d{2})[-./](\d{2})", value)
+            if m:
+                d = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+                return d, value
+
+    if re.match(r"^\d{8}$", fallback_ymd):
+        d = f"{fallback_ymd[:4]}-{fallback_ymd[4:6]}-{fallback_ymd[6:8]}"
+        return d, d
+
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    return today, today
+
+
+def normalize_news_url(url: str) -> str:
+    """Normalize a news article URL by stripping fragments and tracking query params."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parts = urlparse(raw)
+    scheme = (parts.scheme or "https").lower()
+    netloc = parts.netloc.lower()
+    filtered_query = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _TRACKING_QUERY_KEYS
+        and not any(k.lower().startswith(p) for p in _TRACKING_QUERY_PREFIXES)
+    ]
+    clean_path = parts.path or "/"
+    return urlunparse((scheme, netloc, clean_path, "", urlencode(filtered_query), ""))
+
+
+def normalize_twitter_url(
+    url: str,
+    *,
+    fallback_handle: str = "",
+    fallback_id: str | None = None,
+) -> tuple[str, str, str | None, str]:
+    """Return (canonical_url_lower, display_url, tweet_id, extracted_handle)."""
+    raw = (url or "").strip()
+    handle = fallback_handle.strip().lstrip("@")
+    tweet_id = str(fallback_id).strip() if fallback_id else None
+
+    if raw:
+        parts = urlparse(raw)
+        match = _TWEET_URL_PATH_RE.match(parts.path or "")
+        if match:
+            handle = match.group(1)
+            tweet_id = match.group(2)
+
+    if handle and tweet_id:
+        source_lower, _, canonical_handle, _ = resolve_twitter_source(handle)
+        canonical_url = f"https://x.com/{source_lower}/status/{tweet_id}"
+        display_url = f"https://x.com/{canonical_handle}/status/{tweet_id}"
+        return canonical_url, display_url, tweet_id, handle
+
+    normalized = normalize_news_url(raw)
+    return normalized.lower(), normalized, tweet_id, handle
+
+
+def normalize_telegram_url(
+    url: str,
+    *,
+    channel: str,
+    message_id: str | int | None,
+) -> tuple[str, str, str | None]:
+    """Return (canonical_url_lower, display_url, str_message_id)."""
+    source_lower, _, canonical_channel = resolve_telegram_source(channel)
+    msg_id = str(message_id).strip() if message_id is not None and str(message_id).strip() else None
+
+    if not msg_id and url:
+        m = re.search(r"/(\d+)/?$", urlparse(url).path or "")
+        if m:
+            msg_id = m.group(1)
+
+    if source_lower and msg_id:
+        canonical_url = f"https://t.me/{source_lower}/{msg_id}"
+        display_url = f"https://t.me/{canonical_channel}/{msg_id}"
+        return canonical_url, display_url, msg_id
+
+    normalized = normalize_news_url(url)
+    return normalized.lower(), normalized, msg_id
+
+
+def _dedup_doubled_title(text: str) -> str | None:
+    """If text is an exact ABAB repetition (optionally separated by space), return AB; else None."""
+    n = len(text)
+    if n >= 8 and n % 2 == 0 and text[: n // 2] == text[n // 2 :]:
+        return text[: n // 2].strip()
+    if n >= 10:
+        half = n // 2
+        left = text[:half].strip()
+        right = text[half:].strip()
+        if left and left == right:
+            return left
+    return None
+
+
+def clean_zdnet_title(raw_title: str) -> tuple[str, str]:
+    """Restore doubled ZDNet titles (ABAB -> AB) and extract trailing reporter name."""
+    title = _normalize_whitespace(raw_title or "")
+    if not title:
+        return "", ""
+
+    author = ""
+    tail_match = _ZDNET_REPORTER_TAIL_RE.search(title)
+    if tail_match:
+        before_reporter = title[: tail_match.start()].rstrip()
+        # Try 3-, 2-, 4-syllable Korean reporter names and check if remaining text is an exact ABAB double.
+        matched_double = False
+        for name_len in (3, 2, 4):
+            if len(before_reporter) <= name_len + 4:
+                continue
+            cand_author = before_reporter[-name_len:]
+            if not re.fullmatch(r"[가-힣]+", cand_author):
+                continue
+            cand_body = before_reporter[:-name_len].rstrip()
+            deduped = _dedup_doubled_title(cand_body)
+            if deduped is not None:
+                return deduped, cand_author
+
+        # Not a doubled title: extract reporter name cleanly at whitespace/punctuation boundary, else 3 chars.
+        if not matched_double:
+            m_name = _ZDNET_TRAILING_NAME_RE.search(before_reporter)
+            if m_name:
+                author = m_name.group("author")
+                title = before_reporter[: m_name.start("author")].strip()
+            elif len(before_reporter) > 3 and re.fullmatch(r"[가-힣]{3}", before_reporter[-3:]):
+                author = before_reporter[-3:]
+                title = before_reporter[:-3].strip()
+            else:
+                title = before_reporter
+
+    deduped = _dedup_doubled_title(title)
+    if deduped is not None:
+        title = deduped
+
+    return title, author
+
+
+def _is_news_boilerplate_line(line: str, cleaned_title: str) -> bool:
+    if not line:
+        return True
+    if cleaned_title and line == cleaned_title:
+        return True
+    if line in ("가 가", "가", "비밀번호"):
+        return True
+    if any(marker in line for marker in _NEWS_BOILERPLATE_SUBSTRINGS):
+        return True
+    return False
+
+
+def _drop_nested_wrapper_lines(lines: list[str]) -> list[str]:
+    """Remove outer DOM container lines that merely concatenate 2+ child paragraph lines."""
+    if len(lines) < 3:
+        return lines
+
+    # Candidate child paragraphs that are long enough to reliably indicate containment.
+    child_candidates = [line for line in lines if len(line) >= 20]
+    if len(child_candidates) < 2:
+        return lines
+
+    filtered: list[str] = []
+    for line in lines:
+        contained_children = 0
+        for child in child_candidates:
+            if child != line and len(line) > len(child) and child in line:
+                contained_children += 1
+                if contained_children >= 2:
+                    break
+        if contained_children < 2:
+            filtered.append(line)
+
+    return filtered or lines
+
+
+def clean_news_content(
+    raw_content: str,
+    *,
+    media_code: str = "",
+    cleaned_title: str = "",
+) -> tuple[str, str]:
+    """Remove crawled DOM wrapper duplicates and UI boilerplate from news article body.
+
+    Returns (cleaned_content, extracted_author).
+    """
+    if not raw_content:
+        return "", ""
+    if raw_content.strip().startswith("네트워크 오류:"):
+        return "", ""
+
+    extracted_author = ""
+    # Extract author hints before removing boilerplate lines.
+    zdnet_byline = _ZDNET_BODY_BYLINE_RE.search(raw_content)
+    if zdnet_byline:
+        extracted_author = zdnet_byline.group("author").strip()
+
+    raw_lines = [_normalize_whitespace(line) for line in raw_content.splitlines()]
+
+    # Deduplicate exact lines while preserving order.
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for line in raw_lines:
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        deduped.append(line)
+
+    # First eliminate wrapper <div> lines that concatenate multiple <p> children.
+    unwrapped = _drop_nested_wrapper_lines(deduped)
+
+    # Now drop UI boilerplate lines and standalone title repeats.
+    clean_lines: list[str] = []
+    for line in unwrapped:
+        if _is_news_boilerplate_line(line, cleaned_title):
+            continue
+        if not extracted_author and media_code == "etnews":
+            m = _ETNEWS_BYLINE_RE.search(line)
+            if m:
+                extracted_author = m.group("author").strip()
+        clean_lines.append(line)
+
+    # Second pass in case removing boilerplate exposed another wrapper line.
+    clean_lines = _drop_nested_wrapper_lines(clean_lines)
+
+    return "\n".join(clean_lines).strip(), extracted_author
+
+
+def clean_news_summary(raw_summary: str | None) -> str | None:
+    """Clean Gemini news summary, returning None for empty or API error messages."""
+    if _is_api_error_text(raw_summary):
+        return None
+    assert raw_summary is not None
+    cleaned = raw_summary.replace("\xa0", " ").strip()
+    return cleaned or None
+
+
+def clean_tweet_translation(raw_text: str | None) -> str | None:
+    """Strip Gemini translation preambles, [중복] tags, and invalid error placeholders."""
+    if _is_api_error_text(raw_text):
+        return None
+    assert raw_text is not None
+    text = raw_text.replace("\xa0", " ").strip()
+    text = _DUP_TAG_RE.sub("", text).strip()
+    text = _GEMINI_TRANSLATION_PREAMBLE_RE.sub("", text).strip()
+    # Remove trailing markdown divider if Gemini appended one.
+    text = re.sub(r"\n+[-*_]{3,}\s*$", "", text).strip()
+    if _is_api_error_text(text):
+        return None
+    return text
+
+
+def clean_tweet_title_or_summary(raw_value: str | None) -> str | None:
+    """Strip [중복] tag and filter out Gemini API error strings."""
+    if _is_api_error_text(raw_value):
+        return None
+    assert raw_value is not None
+    cleaned = _DUP_TAG_RE.sub("", raw_value.replace("\xa0", " ").strip()).strip()
+    if _is_api_error_text(cleaned):
+        return None
+    return cleaned
+
+
+def derive_short_title(text: str, *, max_len: int = 75) -> str:
+    """Derive a clean single-line headline from body text when no explicit title exists."""
+    if not text:
+        return ""
+    first_line = ""
+    for line in text.splitlines():
+        candidate = _normalize_whitespace(line)
+        if candidate and not _PURE_DIVIDER_RE.match(candidate):
+            first_line = candidate
+            break
+    if not first_line:
+        first_line = _normalize_whitespace(text)
+    if len(first_line) <= max_len:
+        return first_line
+    return first_line[: max_len - 1].rstrip() + "…"
+
+
+def extract_telegram_title(text: str, *, max_len: int = 80) -> str:
+    """Extract a representative headline from Telegram analysis/news text.
+
+    If the first non-empty line is an archive date header (e.g. '🗓 2026.01.13 원문'),
+    combine that date tag with the next meaningful headline line.
+    """
+    meaningful_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = _normalize_whitespace(raw_line)
+        if not line or _PURE_DIVIDER_RE.match(line):
+            continue
+        meaningful_lines.append(line)
+        if len(meaningful_lines) >= 2:
+            break
+
+    if not meaningful_lines:
+        return ""
+
+    first = meaningful_lines[0]
+    date_match = _TELEGRAM_ARCHIVE_DATE_RE.match(first)
+    if date_match and len(meaningful_lines) >= 2:
+        combined = f"[{date_match.group('date')}] {meaningful_lines[1]}"
+    else:
+        combined = first
+
+    if len(combined) <= max_len:
+        return combined
+    return combined[: max_len - 1].rstrip() + "…"
+
+
+def normalize_news_article(
+    raw: dict[str, Any],
+    *,
+    media_code: str,
+    category: str,
+    collected_ymd: str,
+) -> NormalizedContent | None:
+    """Normalize a single news article dictionary from *_articles.json."""
+    raw_url = str(raw.get("url") or "").strip()
+    canonical_url = normalize_news_url(raw_url)
+    if not canonical_url:
+        return None
+
+    source, source_label = resolve_news_source(media_code)
+    raw_title = str(raw.get("title") or "").strip()
+    author = _normalize_whitespace(str(raw.get("author") or ""))
+
+    if source == "zdnet":
+        title, title_author = clean_zdnet_title(raw_title)
+        if not author and title_author:
+            author = title_author
+    else:
+        title = _normalize_whitespace(raw_title)
+
+    raw_content = str(raw.get("content") or "")
+    clean_content, body_author = clean_news_content(
+        raw_content,
+        media_code=source,
+        cleaned_title=title,
+    )
+    if not author and body_author:
+        author = body_author
+
+    if not title and not clean_content:
+        return None
+    if not title:
+        title = derive_short_title(clean_content)
+    if not clean_content:
+        clean_content = title
+
+    published_date, published_at = _extract_iso_date(raw.get("published_date"), fallback_ymd=collected_ymd)
+    categories = [category] if category else []
+
+    return NormalizedContent(
+        canonical_url=canonical_url,
+        url=canonical_url,
+        external_id=None,
+        source_type="news",
+        source=source,
+        source_label=source_label,
+        source_group="media",
+        categories=categories,
+        author=author,
+        published_date=published_date,
+        published_at=published_at,
+        title=title,
+        summary=clean_news_summary(raw.get("summary")),
+        clean_content=clean_content,
+        original_text="",
+        image_urls=[],
+        metadata={},
+        collected_ymd=collected_ymd,
+        is_translated=True,
+    )
+
+
+def normalize_news_summary_record(
+    raw: dict[str, Any],
+    *,
+    collected_ymd: str,
+) -> NormalizedContent | None:
+    """Normalize an entry from summarized_news.json for merge/upsert."""
+    raw_url = str(raw.get("url") or "").strip()
+    canonical_url = normalize_news_url(raw_url)
+    if not canonical_url:
+        return None
+
+    summary = clean_news_summary(raw.get("summary"))
+    host = urlparse(canonical_url).netloc.lower()
+    if "zdnet" in host:
+        media_code = "zdnet"
+    elif "thelec" in host:
+        media_code = "thelec"
+    elif "etnews" in host:
+        media_code = "etnews"
+    else:
+        media_code = "news"
+
+    source, source_label = resolve_news_source(media_code)
+    raw_title = str(raw.get("title") or "").strip()
+    author = ""
+    if source == "zdnet":
+        title, author = clean_zdnet_title(raw_title)
+    else:
+        title = _normalize_whitespace(raw_title)
+
+    if not title and not summary:
+        return None
+
+    published_date, published_at = _extract_iso_date(raw.get("date"), fallback_ymd=collected_ymd)
+    return NormalizedContent(
+        canonical_url=canonical_url,
+        url=canonical_url,
+        external_id=None,
+        source_type="news",
+        source=source,
+        source_label=source_label,
+        source_group="media",
+        categories=[],
+        author=author,
+        published_date=published_date,
+        published_at=published_at,
+        title=title or derive_short_title(summary or ""),
+        summary=summary,
+        clean_content=summary or title,
+        original_text="",
+        image_urls=[],
+        metadata={},
+        collected_ymd=collected_ymd,
+        is_translated=True,
+    )
+
+
+def normalize_twitter_post(
+    raw: dict[str, Any],
+    *,
+    collected_ymd: str,
+    file_username: str | None = None,
+) -> NormalizedContent | None:
+    """Normalize a tweet entry from {username}_posts.json or summarized_posts_agg.json."""
+    raw_url = str(raw.get("url") or "").strip()
+    raw_id = raw.get("id")
+    canonical_url, display_url, tweet_id, url_handle = normalize_twitter_url(
+        raw_url,
+        fallback_handle=file_username or "",
+        fallback_id=str(raw_id) if raw_id is not None else None,
+    )
+    if not canonical_url:
+        return None
+
+    original_text = str(raw.get("text") or "").replace("\xa0", " ").strip()
+    if original_text.lower() == "ft timeout":
+        return None
+
+    translated_text = clean_tweet_translation(raw.get("translated_text"))
+    title = clean_tweet_title_or_summary(raw.get("title"))
+    summary = clean_tweet_title_or_summary(raw.get("summary"))
+
+    # Filter out empty or link-only stubs when no translation/summary exists.
+    meaningful_orig = _URL_ONLY_RE.sub("", original_text).strip(" \n\t….-–—")
+    if not translated_text and not summary and len(meaningful_orig) < 5:
+        return None
+
+    # Use tracked file_username if provided (preserving subscribed account ownership), else URL handle.
+    primary_handle = (file_username or "").strip() or url_handle
+    source, source_label, _, source_group = resolve_twitter_source(primary_handle)
+    _, author_label, _, _ = resolve_twitter_source(url_handle or primary_handle)
+
+    is_translated = bool(translated_text)
+    clean_content = translated_text or original_text
+    if not title:
+        title = derive_short_title(clean_content)
+
+    raw_images = raw.get("image_urls")
+    image_urls: list[str] = []
+    if isinstance(raw_images, list):
+        for img in raw_images:
+            if isinstance(img, str) and img.strip() and img.strip() not in image_urls:
+                image_urls.append(img.strip())
+
+    published_date, published_at = _extract_iso_date(raw.get("created_at"), fallback_ymd=collected_ymd)
+
+    return NormalizedContent(
+        canonical_url=canonical_url,
+        url=display_url,
+        external_id=tweet_id,
+        source_type="twitter",
+        source=source,
+        source_label=source_label,
+        source_group=source_group,
+        categories=[],
+        author=author_label,
+        published_date=published_date,
+        published_at=published_at,
+        title=title,
+        summary=summary,
+        clean_content=clean_content,
+        original_text=original_text,
+        image_urls=image_urls,
+        metadata={},
+        collected_ymd=collected_ymd,
+        is_translated=is_translated,
+    )
+
+
+def normalize_telegram_message(
+    raw: dict[str, Any],
+    *,
+    channel_name: str,
+    collected_ymd: str,
+) -> NormalizedContent | None:
+    """Normalize a Telegram channel message from telegram_{channel}_{YYYYMMDD}.json."""
+    text = str(raw.get("text") or "").replace("\xa0", " ").strip()
+    if not text:
+        # Exclude empty multi-photo album sub-messages.
+        return None
+
+    msg_id = raw.get("id")
+    raw_url = str(raw.get("url") or "").strip()
+    canonical_url, display_url, str_msg_id = normalize_telegram_url(
+        raw_url,
+        channel=channel_name,
+        message_id=msg_id,
+    )
+    if not canonical_url:
+        return None
+
+    source, source_label, canonical_channel = resolve_telegram_source(channel_name)
+    title = extract_telegram_title(text)
+    if not title:
+        return None
+
+    published_date, published_at = _extract_iso_date(raw.get("date"), fallback_ymd=collected_ymd)
+
+    metadata: dict[str, Any] = {}
+    if raw.get("views") is not None:
+        metadata["views"] = int(raw["views"])
+    if raw.get("forwards") is not None:
+        metadata["forwards"] = int(raw["forwards"])
+    if raw.get("has_media") is not None:
+        metadata["has_media"] = bool(raw["has_media"])
+    if raw.get("media_type") is not None:
+        metadata["media_type"] = str(raw["media_type"])
+
+    return NormalizedContent(
+        canonical_url=canonical_url,
+        url=display_url,
+        external_id=str_msg_id,
+        source_type="telegram",
+        source=source,
+        source_label=source_label,
+        source_group="telegram",
+        categories=[],
+        author=f"@{canonical_channel}",
+        published_date=published_date,
+        published_at=published_at,
+        title=title,
+        summary=None,
+        clean_content=text,
+        original_text="",
+        image_urls=[],
+        metadata=metadata,
+        collected_ymd=collected_ymd,
+        is_translated=True,
+    )
