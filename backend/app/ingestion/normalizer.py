@@ -41,9 +41,11 @@ _NEWS_BOILERPLATE_SUBSTRINGS = (
     "댓글 수정은 작성 후 1분내에만 가능합니다",
 )
 
-# Twitter / Gemini translation noise patterns
+# Twitter / Gemini translation noise patterns (Korean and English preambles)
 _GEMINI_TRANSLATION_PREAMBLE_RE = re.compile(
-    r"^\s*(?:다음은|아래는)[^\n]{0,80}?번역[^\n]{0,40}?입니다[.:\s]*\n+(?:[-*_]{3,}\s*\n+)*",
+    r"^\s*(?:(?:다음은|아래는)[^\n]{0,80}?번역[^\n]{0,40}?입니다[.:\s]*|"
+    r"here\s+is\s+(?:the\s+)?[^\n]{0,80}?translation[^\n]{0,40}?[:.\s]*)"
+    r"\n+(?:[-*_]{3,}\s*\n+)*",
     re.IGNORECASE,
 )
 _DUP_TAG_RE = re.compile(r"^\s*\[중복\]\s*")

@@ -1,0 +1,423 @@
+"""Unit & integration tests for Stage 4 Hybrid RAG (float16 embedder, RRF retriever, grounded URL mapping, SSE API)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import numpy as np
+
+from app.config import get_settings
+from app.db.connection import db_session, init_db
+from app.main import create_app
+from app.rag.embedder import GeminiEmbedder, pack_embedding, unpack_embedding
+from app.rag.retriever import HybridRetriever, extract_rag_keywords
+from app.rag.service import RagService, extract_cited_indices
+from app.search.repository import SearchFilters
+
+
+def _topic_embed_fn(texts: list[str], task_type: str) -> list[list[float]]:
+    """Deterministic 8-dim semantic embedder mapping DRAM vs AI-eval topics cleanly."""
+    vectors: list[list[float]] = []
+    for text in texts:
+        low = text.lower()
+        v = [0.05] * 8
+        # Topic 0: DRAM / memory pricing
+        if any(k in low for k in ("dram", "디램", "메모리", "memory", "hbm", "가격", "pricing")):
+            v[0] = 1.0
+            v[1] = 0.6
+        # Topic 1: AI model evaluation / benchmarks / distillation
+        if any(k in low for k in ("평가", "benchmark", "gpqa", "leaderboard", "eval", "모델", "model", "distill")):
+            v[2] = 1.0
+            v[3] = 0.7
+        # Topic 2: Battery / EV
+        if any(k in low for k in ("배터리", "battery", "전고체")):
+            v[4] = 1.0
+        vectors.append(v)
+    return vectors
+
+
+def _seed_rag_db(tmp_path: Path):
+    base = get_settings()
+    cfg = replace(
+        base,
+        storage_mode="local",
+        db_path=tmp_path / "rag_test.db",
+        gemini_api_key=None,
+        gemini_fallback_config_path=None,
+        gemini_embedding_dim=8,
+    )
+    init_db(cfg.db_path, settings=cfg)
+
+    rows = [
+        (
+            "https://t.me/bumgore/55036",
+            "https://t.me/bumgore/55036",
+            "55036",
+            "telegram",
+            "bumgore",
+            "시장이야기 by 제이슨 (@bumgore)",
+            "telegram",
+            "[]",
+            "@bumgore",
+            "2026-10-29",
+            "2026-10-29T23:15:18+00:00",
+            "메모리 마켓 업데이트 — DRAM 수급 타이트",
+            None,
+            "마이크론 4QFY26 리드스루: DRAM 수급은 CY28까지 타이트하며 계약가격 강세가 지속됩니다.",
+            "",
+            "[]",
+            json.dumps({"views": 4360, "forwards": 54}),
+            "20261029",
+        ),
+        (
+            "https://x.com/artificialanlys/status/9002",
+            "https://x.com/artificialanlys/status/9002",
+            "9002",
+            "twitter",
+            "artificialanlys",
+            "@artificialanlys",
+            "1st",
+            "[]",
+            "@artificialanlys",
+            "2026-11-23",
+            "2026-11-23T12:00:00.000Z",
+            "Frontier LLM GPQA benchmark update",
+            None,
+            "GPQA Diamond leaderboard evals show frontier reasoning scores climbing rapidly.",
+            "GPQA Diamond leaderboard evals show frontier reasoning scores climbing rapidly.",
+            "[]",
+            "{}",
+            "20261124",
+        ),
+        (
+            "https://t.me/d_ticker/3941",
+            "https://t.me/d_ticker/3941",
+            "3941",
+            "telegram",
+            "d_ticker",
+            "딘스티커 (@d_ticker)",
+            "telegram",
+            "[]",
+            "@d_ticker",
+            "2026-10-05",
+            "2026-10-05T15:01:31+00:00",
+            "액센츄어 AI 모델 안전성 평가 사업 본격화",
+            None,
+            "앤스로픽과 협력해 기업용 AI 모델 안전성 평가 사업을 확대한다.",
+            "",
+            "[]",
+            json.dumps({"views": 8429, "forwards": 101}),
+            "20261005",
+        ),
+        (
+            "https://www.thelec.kr/news/articleView.html?idxno=99",
+            "https://www.thelec.kr/news/articleView.html?idxno=99",
+            None,
+            "news",
+            "thelec",
+            "디일렉",
+            "media",
+            json.dumps(["배터리"], ensure_ascii=False),
+            "이기종",
+            "2026-11-10",
+            "2026-11-10",
+            "전고체 배터리 파일럿 라인 증설",
+            None,
+            "차세대 전고체 배터리 생산 라인이 내년 가동될 예정이다.",
+            "",
+            "[]",
+            "{}",
+            "20261110",
+        ),
+    ]
+
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        for row in rows:
+            conn.execute(
+                """
+                INSERT INTO contents (
+                    canonical_url, url, external_id, source_type, source, source_label,
+                    source_group, categories, author, published_date, published_at,
+                    title, summary, clean_content, original_text, image_urls, metadata,
+                    collected_ymd, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z'
+                )
+                """,
+                row,
+            )
+
+    return cfg
+
+
+def test_pack_unpack_embedding_float16_normalization() -> None:
+    rng = np.random.default_rng(7)
+    vec = rng.standard_normal(768).astype(np.float32)
+    blob = pack_embedding(vec)
+    assert len(blob) == 768 * 2
+
+    restored = unpack_embedding(blob, dimensions=768)
+    assert restored.dtype == np.float32
+    assert abs(float(np.linalg.norm(restored)) - 1.0) < 0.01
+
+    expected_unit = vec / np.linalg.norm(vec)
+    cos_sim = float(np.dot(restored, expected_unit))
+    assert cos_sim > 0.999
+
+    # Zero vector stays finite (all zeros, no NaNs)
+    zero_restored = unpack_embedding(pack_embedding(np.zeros(8, dtype=np.float32)), dimensions=8)
+    assert np.all(zero_restored == 0.0)
+
+
+def test_extract_rag_keywords_natural_language() -> None:
+    core1, exp1 = extract_rag_keywords("DRAM 가격 추이 및 분석")
+    assert core1 == ["DRAM", "가격"]
+    assert "디램" in exp1 and "DRAM" in exp1 and "가격" in exp1
+
+    core2, _ = extract_rag_keywords("AI 모델 평가 글 분석")
+    assert core2 == ["AI", "모델", "평가"]
+
+    core3, exp3 = extract_rag_keywords("엔비디아의 HBM 공급망 동향 알려줘")
+    assert "엔비디아" in core3
+    assert "HBM" in core3
+    assert "NVIDIA" in exp3
+
+
+def test_embedder_incremental_hash_dedup_and_retry_backoff(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+
+    attempts = {"calls": 0}
+    sleeps: list[float] = []
+
+    class _Fake429Error(Exception):
+        code = 429
+        details = {
+            "error": {
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "2s"}
+                ]
+            }
+        }
+
+    def flaky_embed_fn(texts: list[str], task_type: str) -> list[list[float]]:
+        attempts["calls"] += 1
+        if attempts["calls"] == 1:
+            raise _Fake429Error("quota burst")
+        return _topic_embed_fn(texts, task_type)
+
+    embedder = GeminiEmbedder(
+        settings=cfg,
+        embed_fn=flaky_embed_fn,
+        sleep_fn=lambda sec: sleeps.append(sec),
+    )
+
+    # First pass embeds all 4 docs (batch 1 retries once with server delay 2s + 1s margin = 3.0s)
+    st1 = embedder.embed_pending(batch_size=2)
+    assert st1.embedded_count == 4
+    assert st1.skipped_unchanged == 0
+    assert st1.failed_batches == 0
+    assert sleeps == [3.0]
+
+    # Second pass skips every unchanged row without making any API call
+    calls_before = attempts["calls"]
+    st2 = embedder.embed_pending(batch_size=2)
+    assert st2.embedded_count == 0
+    assert st2.skipped_unchanged == 4
+    assert attempts["calls"] == calls_before
+
+    # Modifying 1 doc's content invalidates only its content_hash
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            "UPDATE contents SET clean_content = ? WHERE source = 'bumgore'",
+            ("DRAM 계약가격이 4분기에도 두 자릿수 상승할 전망입니다.",),
+        )
+    st3 = embedder.embed_pending(batch_size=10)
+    assert st3.embedded_count == 1
+    assert st3.skipped_unchanged == 3
+
+
+def test_hybrid_retriever_semantic_plus_fts_and_filters(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    embedder.embed_pending()
+
+    retriever = HybridRetriever(settings=cfg, embedder=embedder)
+
+    # Korean query "AI 모델 평가 글 분석" must retrieve BOTH English GPQA tweet (via vector!) AND Korean d_ticker telegram
+    docs, kw = retriever.retrieve("AI 모델 평가 글 분석", top_k=3)
+    assert "모델" in kw and "평가" in kw
+    top_two_sources = {d.source for d in docs[:2]}
+    assert top_two_sources == {"artificialanlys", "d_ticker"}
+    assert docs[0].vector_score is not None and docs[0].vector_score > 0.7
+
+    # DRAM query with telegram channel filter restricts strictly to @bumgore
+    dram_docs, _ = retriever.retrieve(
+        "DRAM 가격 추이 및 분석",
+        filters=SearchFilters(source_type="telegram", telegram_channel="bumgore"),
+        top_k=5,
+    )
+    assert len(dram_docs) == 1
+    assert dram_docs[0].source == "bumgore"
+    assert dram_docs[0].url == "https://t.me/bumgore/55036"
+
+
+def test_rag_service_citation_parsing_and_strict_db_url_integrity(tmp_path: Path) -> None:
+    assert extract_cited_indices("분석 [1] 및 [2, 3] 그리고 잘못된 [99] 재인용 [1]", max_index=3) == [1, 2, 3]
+
+    cfg = _seed_rag_db(tmp_path)
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    embedder.embed_pending()
+
+    def fake_generate(system_prompt: str, user_prompt: str) -> str:
+        # Confirm URLs are NOT required in LLM output; LLM only cites [1] and an out-of-range [99]
+        assert "[1]" in user_prompt
+        return "### AI 모델 평가 동향\n- 벤치마크와 안전성 평가가 동시에 확대되고 있습니다 [1][99]."
+
+    rag = RagService(settings=cfg, embedder=embedder, generate_fn=fake_generate)
+    res = rag.ask("AI 모델 평가 글 분석", top_k=3)
+
+    assert res.retrieved_count == 3
+    assert res.cited_count == 1
+    assert res.references[0].ref_index == 1
+    assert res.references[0].cited is True
+    assert res.references[1].cited is False
+    # All URLs strictly match SQLite DB records (zero fabricated links)
+    valid_urls = {
+        "https://t.me/bumgore/55036",
+        "https://x.com/artificialanlys/status/9002",
+        "https://t.me/d_ticker/3941",
+        "https://www.thelec.kr/news/articleView.html?idxno=99",
+    }
+    assert all(ref.url in valid_urls for ref in res.references)
+    assert all(len(ref.relevant_text) > 0 for ref in res.references)
+
+
+def test_rag_api_json_sse_stream_zero_results_auth_and_sync_embed(tmp_path: Path) -> None:
+    base = get_settings()
+    cfg = replace(
+        base,
+        storage_mode="local",
+        db_path=tmp_path / "rag_api.db",
+        mcp_local_data_dir=tmp_path / "mcp_data",
+        telegram_local_data_dir=tmp_path / "tele_data",
+        gemini_api_key=None,
+        gemini_fallback_config_path=None,
+        gemini_embedding_dim=8,
+        app_access_token="rag-secret",
+    )
+    cfg.mcp_local_data_dir.mkdir(parents=True)
+    (cfg.telegram_local_data_dir / "20261029").mkdir(parents=True)
+
+    (cfg.mcp_local_data_dir / "artificialanlys_posts.json").write_text(
+        json.dumps(
+            {
+                "data": [
+                    {
+                        "url": "https://x.com/artificialanlys/status/777",
+                        "id": "777",
+                        "created_at": "2026-11-23T12:00:00.000Z",
+                        "text": "New GPQA benchmark leaderboard compares frontier AI models.",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (cfg.telegram_local_data_dir / "20261029" / "telegram_bumgore_20261029.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": 55036,
+                    "date": "2026-10-29T23:15:18+00:00",
+                    "text": "메모리 마켓 업데이트\n\nDRAM 계약가격 상승 및 CY28까지 수급 타이트.",
+                    "views": 4360,
+                    "forwards": 54,
+                    "url": "https://t.me/bumgore/55036",
+                    "has_media": False,
+                    "media_type": None,
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    rag_service = RagService(
+        settings=cfg,
+        embedder=embedder,
+        generate_fn=lambda sys_p, usr_p: "### DRAM 가격 분석\n- 수급 타이트가 지속됩니다 [1].",
+        stream_fn=lambda sys_p, usr_p: iter(["### DRAM 가격 분석\n", "- 수급 타이트가 지속됩니다 [1]."]),
+    )
+
+    app = create_app(settings=cfg, embedder=embedder, rag_service=rag_service)
+    headers = {"X-Access-Token": "rag-secret"}
+
+    with TestClient(app) as client:
+        # Unauthenticated RAG request blocked with 401
+        assert client.post("/api/v1/rag/ask", json={"question": "DRAM 가격 추이 및 분석"}).status_code == 401
+
+        # Sync + incremental embedding in one call
+        sync_res = client.post("/api/v1/sync", json={"source": "local", "embed": True}, headers=headers)
+        assert sync_res.status_code == 200
+        assert sync_res.json()["inserted_count"] == 2
+        assert sync_res.json()["embedded_count"] == 2
+
+        stats = client.get("/api/v1/stats", headers=headers).json()
+        assert stats["totals"]["embedded"] == 2
+
+        # 1. JSON RAG query
+        rag_res = client.post(
+            "/api/v1/rag/ask",
+            json={"question": "DRAM 가격 추이 및 분석", "source_type": "telegram"},
+            headers=headers,
+        )
+        assert rag_res.status_code == 200
+        data = rag_res.json()
+        assert "DRAM 가격 분석" in data["answer"]
+        assert data["cited_count"] == 1
+        assert data["references"][0]["url"] == "https://t.me/bumgore/55036"
+        assert data["references"][0]["cited"] is True
+        assert "DRAM" in data["references"][0]["relevant_text"]
+
+        # 2. SSE streaming RAG query
+        sse_res = client.post(
+            "/api/v1/rag/ask",
+            json={"question": "DRAM 가격 추이 및 분석", "source_type": "telegram", "stream": True},
+            headers=headers,
+        )
+        assert sse_res.status_code == 200
+        assert "text/event-stream" in sse_res.headers["content-type"]
+        body = sse_res.text
+        assert "event: references" in body
+        assert "https://t.me/bumgore/55036" in body
+        assert "event: delta" in body
+        assert "event: done" in body
+        assert '"cited_indices": [1]' in body
+
+        # 3. Zero-result filter short-circuits cleanly without error
+        empty_res = client.post(
+            "/api/v1/rag/ask",
+            json={"question": "DRAM 가격 추이", "date_from": "2020-01-01", "date_to": "2020-01-02"},
+            headers=headers,
+        )
+        assert empty_res.status_code == 200
+        assert empty_res.json()["retrieved_count"] == 0
+        assert empty_res.json()["references"] == []
+
+
+def test_rag_api_returns_503_when_gemini_key_missing(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    app = create_app(settings=cfg)
+
+    with TestClient(app) as client:
+        res = client.post("/api/v1/rag/ask", json={"question": "DRAM 가격 추이 및 분석"})
+        assert res.status_code == 503
+        assert "GEMINI_API_KEY" in res.json()["detail"]

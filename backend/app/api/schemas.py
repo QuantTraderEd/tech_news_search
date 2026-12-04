@@ -145,6 +145,8 @@ class SyncRequest(BaseModel):
     date_to: str | None = None
     force: bool = False
     upload_snapshot: bool = True
+    embed: bool = False
+    max_embed: int | None = Field(default=None, ge=1, le=20000)
 
 
 class SyncResponse(BaseModel):
@@ -164,3 +166,46 @@ class SyncResponse(BaseModel):
     snapshot_action: str | None = None
     elapsed_ms: float
     errors: list[str] = Field(default_factory=list)
+
+
+class RagAskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=500)
+    source_type: str = "all"
+    media: str = "all"
+    twitter_user: str = "all"
+    telegram_channel: str = "all"
+    category: str = "all"
+    date_from: str | None = None
+    date_to: str | None = None
+    has_summary: bool = False
+    top_k: int = Field(default=12, ge=1, le=25)
+    stream: bool = False
+
+
+class RagReference(BaseModel):
+    ref_index: int
+    id: int
+    cited: bool
+    source_type: Literal["news", "twitter", "telegram"]
+    source: str
+    source_label: str
+    published_date: str
+    published_at: str
+    title: str
+    relevant_text: str
+    url: str
+    categories: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    vector_score: float | None = None
+    rrf_score: float = 0.0
+
+
+class RagAskResponse(BaseModel):
+    question: str
+    answer: str
+    references: list[RagReference]
+    expanded_keywords: list[str] = Field(default_factory=list)
+    retrieved_count: int
+    cited_count: int
+    model: str
+    elapsed_ms: float

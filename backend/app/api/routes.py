@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hmac
-from typing import Literal
+import json
+from typing import Iterator, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.api.schemas import (
     ContentDetail,
     HealthResponse,
+    RagAskRequest,
+    RagAskResponse,
     SearchResponse,
     StatsResponse,
     SyncRequest,
@@ -20,6 +24,7 @@ from app.api.schemas import (
 )
 from app.config import Settings
 from app.ingestion.sync_service import SyncService
+from app.rag.service import RagNotConfiguredError, RagService
 from app.search.repository import SearchFilters, SearchRepository
 
 router = APIRouter(prefix="/api/v1", tags=["search"])
@@ -40,6 +45,10 @@ def _get_settings(request: Request) -> Settings:
 
 def _get_repository(request: Request) -> SearchRepository:
     return request.app.state.repository
+
+
+def _get_rag_service(request: Request) -> RagService:
+    return request.app.state.rag_service
 
 
 def verify_app_access(
@@ -179,6 +188,91 @@ async def get_stats(repo: SearchRepository = Depends(_get_repository)) -> StatsR
 
 
 @router.post(
+    "/rag/ask",
+    response_model=RagAskResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def ask_rag(
+    payload: RagAskRequest,
+    rag_service: RagService = Depends(_get_rag_service),
+):
+    """Run hybrid RAG synthesis returning grounded analysis + DB-verified texts & real URLs."""
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="question must not be empty.",
+        )
+
+    valid_from = _validate_iso_date(payload.date_from, "date_from")
+    valid_to = _validate_iso_date(payload.date_to, "date_to")
+    if valid_from and valid_to and valid_from > valid_to:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"date_from ({valid_from}) must be <= date_to ({valid_to}).",
+        )
+
+    filters = SearchFilters(
+        source_type=payload.source_type,
+        media=payload.media,
+        twitter_user=payload.twitter_user,
+        telegram_channel=payload.telegram_channel,
+        category=payload.category,
+        date_from=valid_from,
+        date_to=valid_to,
+        has_summary=payload.has_summary,
+    )
+
+    if payload.stream:
+        def _sse_iter() -> Iterator[str]:
+            try:
+                for event_name, data in rag_service.ask_stream(
+                    question,
+                    filters=filters,
+                    top_k=payload.top_k,
+                ):
+                    encoded = json.dumps(data, ensure_ascii=False)
+                    yield f"event: {event_name}\ndata: {encoded}\n\n"
+            except RagNotConfiguredError as exc:
+                err_json = json.dumps({"detail": str(exc)}, ensure_ascii=False)
+                yield f"event: error\ndata: {err_json}\n\n"
+            except Exception as exc:
+                err_json = json.dumps({"detail": f"RAG 생성 오류: {exc}"}, ensure_ascii=False)
+                yield f"event: error\ndata: {err_json}\n\n"
+
+        return StreamingResponse(
+            _sse_iter(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        answer = await run_in_threadpool(
+            rag_service.ask,
+            question,
+            filters=filters,
+            top_k=payload.top_k,
+        )
+    except RagNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"RAG 응답 생성 중 오류가 발생했습니다: {exc}",
+        ) from exc
+
+    return RagAskResponse(**answer.to_dict())
+
+
+@router.post(
     "/sync",
     response_model=SyncResponse,
     dependencies=[Depends(verify_app_access), Depends(verify_sync_token)],
@@ -187,7 +281,7 @@ async def trigger_sync(
     payload: SyncRequest,
     request: Request,
 ) -> SyncResponse:
-    """Trigger incremental sync from local directories or GCS (with optional snapshot upload)."""
+    """Trigger incremental sync from local directories or GCS (with optional embedding & snapshot upload)."""
     sync_lock: asyncio.Lock = request.app.state.sync_lock
     if sync_lock.locked():
         raise HTTPException(
@@ -197,9 +291,14 @@ async def trigger_sync(
 
     settings = _get_settings(request)
     storage_client = getattr(request.app.state, "storage_client", None)
+    embedder = getattr(request.app.state, "embedder", None)
 
     async with sync_lock:
-        service = SyncService(settings=settings, storage_client=storage_client)
+        service = SyncService(
+            settings=settings,
+            storage_client=storage_client,
+            embedder=embedder,
+        )
         try:
             if payload.source == "gcs":
                 result = await run_in_threadpool(
@@ -209,6 +308,8 @@ async def trigger_sync(
                     scope=payload.scope,
                     force=payload.force,
                     upload_snapshot=payload.upload_snapshot,
+                    embed=payload.embed,
+                    max_embed=payload.max_embed,
                 )
             else:
                 result = await run_in_threadpool(
@@ -218,6 +319,8 @@ async def trigger_sync(
                     scope=payload.scope,
                     force=payload.force,
                     upload_snapshot=payload.upload_snapshot,
+                    embed=payload.embed,
+                    max_embed=payload.max_embed,
                 )
         except ValueError as exc:
             raise HTTPException(

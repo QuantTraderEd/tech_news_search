@@ -417,9 +417,11 @@ class SyncService:
         settings: Settings | None = None,
         *,
         storage_client: Any | None = None,
+        embedder: Any | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._storage_client = storage_client
+        self._embedder = embedder
 
     def sync_local(
         self,
@@ -429,6 +431,9 @@ class SyncService:
         scope: str = "all",
         force: bool = False,
         upload_snapshot: bool = True,
+        embed: bool = False,
+        max_embed: int | None = None,
+        embed_batch_size: int = 50,
     ) -> SyncResult:
         """Sync data from local tech_news_summary_mcp/data and tech_news_telegram/data."""
         items = discover_local_files(
@@ -446,6 +451,9 @@ class SyncService:
             scope=scope,
             force=force,
             upload_snapshot=upload_snapshot,
+            embed=embed,
+            max_embed=max_embed,
+            embed_batch_size=embed_batch_size,
         )
 
     def sync_gcs(
@@ -456,6 +464,9 @@ class SyncService:
         scope: str = "all",
         force: bool = False,
         upload_snapshot: bool = True,
+        embed: bool = False,
+        max_embed: int | None = None,
+        embed_batch_size: int = 50,
     ) -> SyncResult:
         """Sync data incrementally from GCS news_data/{YYYYMMDD}/ using blob fingerprints."""
         items = discover_gcs_files(
@@ -474,6 +485,9 @@ class SyncService:
             scope=scope,
             force=force,
             upload_snapshot=upload_snapshot,
+            embed=embed,
+            max_embed=max_embed,
+            embed_batch_size=embed_batch_size,
         )
 
     def _run_sync(
@@ -487,6 +501,9 @@ class SyncService:
         scope: str,
         force: bool,
         upload_snapshot: bool,
+        embed: bool,
+        max_embed: int | None,
+        embed_batch_size: int,
     ) -> SyncResult:
         started = time.perf_counter()
         ymd_from = normalize_ymd(date_from)
@@ -583,26 +600,46 @@ class SyncService:
             with conn:
                 if result.upserted_count > 0:
                     optimize_fts(conn)
-                conn.execute(
-                    """
-                    INSERT INTO sync_history (
-                        sync_source, date_range, content_scope,
-                        scanned_files, processed_files, upserted_count, embedded_count, synced_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        result.sync_source,
-                        result.date_range,
-                        result.content_scope,
-                        result.scanned_files,
-                        result.processed_files,
-                        result.upserted_count,
-                        result.embedded_count,
-                        _utc_now_iso(),
-                    ),
-                )
 
-        if upload_snapshot and self.settings.is_cloud_run_snapshot_mode and result.processed_files > 0:
+        if embed:
+            from app.rag.embedder import GeminiEmbedder
+
+            embedder = self._embedder or GeminiEmbedder(settings=self.settings)
+            embed_stats = embedder.embed_pending(
+                db_path=self.settings.db_path,
+                batch_size=embed_batch_size,
+                max_items=max_embed,
+            )
+            result.embedded_count = embed_stats.embedded_count
+            if embed_stats.error:
+                result.errors.append(f"embedder: {embed_stats.error}")
+
+        with db_session(self.settings.db_path, settings=self.settings, commit=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO sync_history (
+                    sync_source, date_range, content_scope,
+                    scanned_files, processed_files, upserted_count, embedded_count, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result.sync_source,
+                    result.date_range,
+                    result.content_scope,
+                    result.scanned_files,
+                    result.processed_files,
+                    result.upserted_count,
+                    result.embedded_count,
+                    _utc_now_iso(),
+                ),
+            )
+
+        should_upload_snap = (
+            upload_snapshot
+            and self.settings.is_cloud_run_snapshot_mode
+            and (result.processed_files > 0 or result.embedded_count > 0)
+        )
+        if should_upload_snap:
             snap_manager = SnapshotManager(self.settings, storage_client=self._storage_client)
             snap_status = snap_manager.upload_snapshot(run_optimize=False)
             result.snapshot_action = snap_status.action
@@ -651,6 +688,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip GCS DB snapshot upload even when STORAGE_MODE=cloud_run_snapshot",
     )
+    parser.add_argument(
+        "--embed",
+        action="store_true",
+        help="Also run incremental Gemini 768d embedding generation after sync",
+    )
+    parser.add_argument(
+        "--max-embed",
+        type=int,
+        default=None,
+        help="Maximum pending documents to embed in this sync run",
+    )
+    parser.add_argument(
+        "--embed-batch-size",
+        type=int,
+        default=50,
+        help="Batch size per Gemini embedding API call (default: 50)",
+    )
     args = parser.parse_args(argv)
 
     service = SyncService()
@@ -661,6 +715,9 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             force=args.force,
             upload_snapshot=not args.no_snapshot,
+            embed=args.embed,
+            max_embed=args.max_embed,
+            embed_batch_size=args.embed_batch_size,
         )
     else:
         res = service.sync_local(
@@ -669,6 +726,9 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             force=args.force,
             upload_snapshot=not args.no_snapshot,
+            embed=args.embed,
+            max_embed=args.max_embed,
+            embed_batch_size=args.embed_batch_size,
         )
 
     summary = {
@@ -682,6 +742,7 @@ def main(argv: list[str] | None = None) -> int:
         "updated_count": res.updated_count,
         "unchanged_count": res.unchanged_count,
         "skipped_records": res.skipped_records,
+        "embedded_count": res.embedded_count,
         "by_source_type": res.by_source_type,
         "snapshot_action": res.snapshot_action,
         "elapsed_ms": res.elapsed_ms,

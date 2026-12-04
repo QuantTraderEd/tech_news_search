@@ -109,6 +109,10 @@ def test_twitter_normalization_case_unification_and_noise_stripping() -> None:
         clean_tweet_translation("다음은 번역된 텍스트입니다:\n\n---\nPhonic의 강점은 에이전틱 통화 기능입니다.")
         == "Phonic의 강점은 에이전틱 통화 기능입니다."
     )
+    assert (
+        clean_tweet_translation("Here is the natural Korean translation of the text:\n\n---\n씨티, DRAM 계약가격 전망 상향")
+        == "씨티, DRAM 계약가격 전망 상향"
+    )
     assert clean_tweet_translation("[중복] 젠슨이 돌아왔다...") == "젠슨이 돌아왔다..."
     assert clean_tweet_translation("Error during API call.") is None
     assert clean_tweet_title_or_summary("[중복] 메모리 수입 급증") == "메모리 수입 급증"

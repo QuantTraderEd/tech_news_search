@@ -13,6 +13,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router as api_v1_router
 from app.config import Settings, get_settings
 from app.db.snapshot import bootstrap_database
+from app.rag.embedder import GeminiEmbedder
+from app.rag.service import RagService
 from app.search.repository import SearchRepository
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,8 @@ def create_app(
     settings: Settings | None = None,
     *,
     storage_client: Any | None = None,
+    embedder: GeminiEmbedder | None = None,
+    rag_service: RagService | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI REST API application."""
     cfg = settings or get_settings()
@@ -40,13 +44,18 @@ def create_app(
     application = FastAPI(
         title="Tech News · X · Telegram Search & RAG API",
         description="Unified Korean/English search and hybrid RAG API for tech news, X(Twitter), and Telegram.",
-        version="0.3.0",
+        version="0.4.0",
         lifespan=lifespan,
     )
+
+    resolved_embedder = embedder or GeminiEmbedder(settings=cfg)
+    resolved_rag = rag_service or RagService(settings=cfg, embedder=resolved_embedder)
 
     application.state.settings = cfg
     application.state.storage_client = storage_client
     application.state.repository = SearchRepository(settings=cfg)
+    application.state.embedder = resolved_embedder
+    application.state.rag_service = resolved_rag
     application.state.sync_lock = asyncio.Lock()
 
     application.add_middleware(
