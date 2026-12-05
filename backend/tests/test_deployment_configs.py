@@ -38,6 +38,7 @@ EXPECTED_SUBSTITUTIONS = {
     "_IMAGE_NAME": "tech-news-search-api",
     "_CLOUD_RUN_SERVICE_NAME": "tech-news-search-api",
     "_CLOUD_RUN_REGION": "asia-northeast3",
+    "_CLOUD_RUN_SERVICE_ACCOUNT": "sa-pvt-pjt-cloudrun-tnsearch",
     "_GCS_BUCKET_NAME": "gcs-private-pjt-data",
     "_GCS_NEWS_DATA_PREFIX": "news_data",
     "_GCS_SNAPSHOT_BLOB": "search_db/news_search.db.zst",
@@ -515,7 +516,7 @@ def test_cloudbuild_cloud_run_deploy_options() -> None:
     for flag in (
         "--region=$_CLOUD_RUN_REGION",
         "--platform=managed",
-        "--allow-unauthenticated",
+        "--service-account=$_CLOUD_RUN_SERVICE_ACCOUNT@$PROJECT_ID.iam.gserviceaccount.com",
         "--port=8080",
         "--min-instances=0",
         "--max-instances=1",
@@ -524,6 +525,10 @@ def test_cloudbuild_cloud_run_deploy_options() -> None:
         "--timeout=600",
     ):
         assert flag in args, f"missing Cloud Run option {flag}"
+
+    # The build SA only has roles/run.developer (no run.services.setIamPolicy): the public invoker
+    # binding is a one-time manual step, so the pipeline must not try to change the IAM policy.
+    assert not any(arg.startswith(("--allow-unauthenticated", "--no-allow-unauthenticated")) for arg in args)
 
     # --set-env-vars would wipe GEMINI_API_KEY / SYNC_API_TOKEN / APP_ACCESS_TOKEN registered on the service.
     assert not any(arg.startswith(("--set-env-vars", "--env-vars-file", "--clear-env-vars")) for arg in args)
