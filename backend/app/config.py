@@ -92,6 +92,19 @@ TELEGRAM_CHANNEL_META: dict[str, tuple[str, str]] = {
     "d_ticker": ("d_ticker", "딘스티커 (@d_ticker)"),
 }
 
+# Channels that re-posted a previous channel's history after a channel migration. Each re-posted message
+# starts with a "🗓 YYYY.MM.DD 원문" or "↪️ {source} 에서 전달 · YYYY.MM.DD" header (KST date), so the
+# original posting date is restored for these channels only (see app/ingestion/telegram_archive.py).
+# new channel key (lowercase) -> previous channel key (lowercase) or None
+TELEGRAM_ARCHIVE_MIGRATIONS: dict[str, str | None] = {
+    "aethersemiconductor": "aetherjapanresearch",
+}
+
+# Previous channels are skipped during sync so the same posts are not indexed twice.
+TELEGRAM_EXCLUDED_CHANNELS: frozenset[str] = frozenset(
+    previous for previous in TELEGRAM_ARCHIVE_MIGRATIONS.values() if previous
+)
+
 
 def resolve_news_source(media_code: str) -> tuple[str, str]:
     """Return (normalized_media_code, display_label)."""

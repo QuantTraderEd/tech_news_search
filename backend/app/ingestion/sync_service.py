@@ -30,6 +30,7 @@ from app.ingestion.normalizer import (
     normalize_telegram_message,
     normalize_twitter_post,
 )
+from app.ingestion.telegram_archive import is_archive_channel, normalize_archive_channel_messages
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,13 @@ def _extract_records_from_payload(item: SourceFileItem, payload: Any) -> tuple[l
     elif item.file_role == "telegram_messages":
         if not isinstance(payload, list):
             raise ValueError(f"Expected list in {item.file_name}, got {type(payload).__name__}")
+        if is_archive_channel(item.channel_or_user):
+            # Migrated channel: restore original dates of re-posted archive messages.
+            return normalize_archive_channel_messages(
+                payload,
+                channel_name=item.channel_or_user or "",
+                collected_ymd=item.base_ymd,
+            )
         for raw in payload:
             if not isinstance(raw, dict):
                 skipped += 1
@@ -334,6 +342,11 @@ def _upsert_content(
     elif rec.source_type == "telegram":
         if rec.source_label:
             merged_source_label = rec.source_label
+        if rec.published_at:
+            # Message dates are immutable, so the incoming value is authoritative; this lets a re-sync
+            # apply restored archive dates (app/ingestion/telegram_archive.py) to existing rows.
+            merged_published_date = rec.published_date
+            merged_published_at = rec.published_at
         if rec.clean_content:
             merged_clean_content = rec.clean_content
         if rec.title:

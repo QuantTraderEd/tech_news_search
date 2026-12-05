@@ -90,7 +90,8 @@ tech_news_search/
 │   │   ├── main.py               # FastAPI 앱 (CORS, 기동 시 DB 초기화/스냅샷 복원)
 │   │   ├── api/                  # routes.py (/api/v1/*), schemas.py (Pydantic v2)
 │   │   ├── db/                   # connection.py, schema.sql, snapshot.py (GCS 스냅샷)
-│   │   ├── ingestion/            # normalizer, local_loader, gcs_loader, sync_service (+ CLI)
+│   │   ├── ingestion/            # normalizer, local_loader, gcs_loader, sync_service (+ CLI),
+│   │   │                         # telegram_archive(+_cli, _overrides/) 채널 이관 아카이브 일자 보정
 │   │   ├── search/               # repository.py (이중 FTS5·패싯·통계), synonyms.py
 │   │   └── rag/                  # embedder.py, retriever.py (RRF), service.py (인용·URL 매핑·SSE)
 │   ├── tests/                    # pytest (정제·동기화·스냅샷·검색·RAG·API·배포 설정)
@@ -109,7 +110,8 @@ tech_news_search/
 │   ├── run_web.sh                # 프론트엔드 단독 실행 (:5173)
 │   ├── run_dev.sh                # 백엔드 + 프론트엔드 동시 실행
 │   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
-│   └── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
+│   ├── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
+│   └── telegram_archive.sh       # 텔레그램 채널 이관 아카이브 일자 보정 도구 (scan / build-overrides / reindex)
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
 ├── docker-compose.yml            # 로컬 통합 컨테이너 (backend + frontend)
@@ -215,7 +217,7 @@ scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --embed 
 2. `synced_files`에 같은 `file_key`·같은 지문이 있으면 건너뛰고, **처음 보는 파일이거나 지문이 바뀐 파일만** 내려받아 정제·Upsert 합니다.
 3. 따라서 뉴스·X가 이미 동기화된 `20261020` 폴더에 며칠 뒤 `tech_news_telegram`을 수동 실행해 `telegram_*_20261020.json`이 추가되거나 덮어써져도, **다음 동기화에서 그 파일만** 자동으로 반영됩니다.
 4. 중복 레코드는 정규화된 `canonical_url` 기준으로 병합되며, 빈 텍스트(앨범 서브 이미지 등) 메시지는 색인에서 제외됩니다.
-5. 대량 아카이브 파일(예: 단일 파일 7,600건+)도 본문·FTS5 색인은 수 초 안에 끝나고, 임베딩은 `--max-embed`로 나눠 처리할 수 있습니다 (429 응답 시 지수 백오프).
+5. 대량 아카이브 파일(예: 단일 파일 7,600건+)도 본문·FTS5 색인은 수 초 안에 끝나고, 임베딩은 `--max-embed`로 나눠 처리할 수 있습니다 (429 응답 시 지수 백오프). 채널 이관으로 과거 글이 한 날짜에 몰린 경우의 게시일 보정은 4.4를 참고하세요.
 
 > 권장 흐름: `tech_news_telegram` 스크립트 실행 → GCS 업로드 확인 → 웹 UI `[데이터 동기화]`에서 **GCS 증분 동기화** 1회 클릭.
 
@@ -228,6 +230,38 @@ scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --embed 
 - **옵션**: 강제 재적재(`force`), 임베딩 생성(`embed`) + 최대 임베딩 수, 스냅샷 업로드(`cloud_run_snapshot` 모드에서만 동작)
 - **토큰 설정**: 서버에 `APP_ACCESS_TOKEN` / `SYNC_API_TOKEN`이 설정된 경우 `X-Access-Token` / `X-Sync-Token` 값을 입력 (이 브라우저 `localStorage`에만 저장)
 - 완료 후 신규·갱신·임베딩 건수가 표시되고 색인 현황 배지가 새로고침됩니다.
+
+### 4.4 텔레그램 채널 이관 아카이브 일자 보정 (`scripts/telegram_archive.sh`)
+
+채널이 막혀 새 채널로 옮기면서 과거 글을 한꺼번에 다시 올리면, 수집기는 그 글들을 모두 **재게시한 날짜**로 저장합니다. 예를 들어 `aethersemiconductor`는 2026-01-13 ~ 11-05 글 7,600여 건이 `20261106` 파일 하나에 들어 있었습니다. 재게시된 메시지 첫 줄에는 원래 날짜(KST)가 있으므로, `config.py`의 `TELEGRAM_ARCHIVE_MIGRATIONS`에 등록한 채널만 동기화할 때 아래처럼 보정합니다. 분석 근거는 [`doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md`](doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md)에 있습니다.
+
+| 항목 | 처리 |
+| --- | --- |
+| 날짜 헤더 | `🗓 YYYY.MM.DD 원문` / `↪️ {채널} 에서 전달 · YYYY.MM.DD` → 헤더 날짜(KST)로 게시일 복원. 헤더 줄은 본문·제목에서 빼고 `metadata`에 보관 |
+| 분할 조각 | 헤더 없이 60초 안에 이어 올라온 메시지(길이 제한으로 잘린 글)는 앞 글 본문에 병합 |
+| 본문 없는 글 | 헤더만 있는 글(사진·영상만 있던 글)은 색인 제외 |
+| 게시 시각 | ① 구 채널·타 채널 원본과 대조한 정확한 시각(`telegram_archive_overrides/{채널}.json`) ② 같은 날 정확한 시각 사이 보간 ③ 없으면 KST 정오 + 순번 초 (하루 안 순서 유지) |
+| 구 채널 | `TELEGRAM_ARCHIVE_MIGRATIONS`의 이전 채널 파일은 동기화에서 제외 (중복 색인 방지) |
+
+`metadata`에 추가되는 키: `date_source`(`origin_match` / `archive_interpolated` / `archive_header`), `archive_header_type`, `archive_header_date`, `archive_header_raw`, `forwarded_from`, `merged_message_ids`, `origin_url`, `migrated_at`(재게시 시각).
+
+새 채널이 같은 방식으로 이관됐을 때의 절차:
+
+```bash
+# 1) 헤더 패턴·시간순·복원 결과 미리 점검 (DB 변경 없음)
+scripts/telegram_archive.sh scan --channel <새채널>
+
+# 2) backend/app/config.py: TELEGRAM_ARCHIVE_MIGRATIONS 에 "<새채널>": "<구채널>" 추가
+
+# 3) (선택) 구 채널 GCS 원본 + 로컬 타 채널 원본과 대조해 정확한 시각 파일 생성 → 커밋 대상
+scripts/telegram_archive.sh build-overrides --channel <새채널> --gcs-channel <구채널> [--dry-run]
+
+# 4) 해당 채널(+구 채널) 레코드 삭제 후 재적재 (--dry-run 으로 삭제 대상 먼저 확인)
+scripts/telegram_archive.sh reindex --channel <새채널> --dry-run
+scripts/telegram_archive.sh reindex --channel <새채널> [--source gcs] [--embed]
+```
+
+> `reindex`는 로컬 DB만 바꿉니다. Cloud Run에 반영하려면 7.2의 스냅샷 업로드를 다시 실행하세요.
 
 ---
 
@@ -438,6 +472,7 @@ docker compose -p tech_news_search_verify down
 | --- | --- |
 | `test_normalizer.py` | 뉴스·트윗·텔레그램 정제 (반복 제목, 번역 사족, 빈 캡션, 날짜 헤더 제목, 밑줄 채널명) |
 | `test_sync_service.py` | URL 병합, 과거 일자 수동 텔레그램 추가분 증분 감지, 스냅샷 업로드 |
+| `test_telegram_archive.py` | 채널 이관 아카이브 날짜 헤더 파싱, 분할 조각 병합, KST 일자·시각 복원, 원본 대조, 구 채널 제외, `reindex` |
 | `test_snapshot.py` | GCS 압축 스냅샷(zstd/gzip) 복원·업로드, 모드 전환 |
 | `test_db_schema.py` | 스키마·이중 FTS5 트리거·1~2글자 정밀 검색 |
 | `test_search_repository.py` | 한/영·동의어 검색, 3원천 2계층 필터·패싯·통계 |

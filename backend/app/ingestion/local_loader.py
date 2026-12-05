@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from app.config import NEWS_FILE_METADATA, Settings, get_settings
+from app.config import NEWS_FILE_METADATA, TELEGRAM_EXCLUDED_CHANNELS, Settings, get_settings
 
 FileRole = Literal[
     "news_articles",
@@ -104,6 +104,9 @@ def classify_data_filename(
     if tele_match:
         channel = tele_match.group(1)
         ymd = tele_match.group(2)
+        if channel.lower() in TELEGRAM_EXCLUDED_CHANNELS:
+            # Superseded by a migrated channel's archive; indexing it would duplicate posts.
+            return None
         return ("telegram", "telegram_messages", 10, ymd, None, None, channel)
 
     return None
