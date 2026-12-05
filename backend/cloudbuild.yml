@@ -58,7 +58,9 @@ steps:
       - '--min-instances=0'
       - '--max-instances=1'
       - '--cpu-boost' # 콜드스타트(스냅샷 다운로드·압축 해제) 가속
-      - '--memory=1Gi' # /tmp(RAM) SQLite 포함. 장기 누적 시 2Gi 로 상향
+      # /tmp 는 RAM: DB(약 450MB) + 기동 시 압축본, 동기화 후 스냅샷 업로드 시 백업 사본·압축본까지 수용.
+      # 1 vCPU 의 최대 메모리가 4Gi 이므로 더 올리려면 --cpu=2 이상이 필요하다.
+      - '--memory=4Gi'
       - '--timeout=600' # 대량 동기화·임베딩 요청 허용 (Firebase Hosting 경유 시 60초 제한 별도)
       # --set-env-vars 가 아닌 --update-env-vars 를 사용해 콘솔/CLI 로 등록해 둔
       # GEMINI_API_KEY, SYNC_API_TOKEN, APP_ACCESS_TOKEN 등이 재배포 시 지워지지 않도록 한다.

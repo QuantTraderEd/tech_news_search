@@ -521,7 +521,7 @@ def test_cloudbuild_cloud_run_deploy_options() -> None:
         "--min-instances=0",
         "--max-instances=1",
         "--cpu-boost",
-        "--memory=1Gi",
+        "--memory=4Gi",
         "--timeout=600",
     ):
         assert flag in args, f"missing Cloud Run option {flag}"
