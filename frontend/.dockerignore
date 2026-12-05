@@ -1,8 +1,22 @@
+# 프론트엔드 Docker 빌드 컨텍스트 제외 목록 (컨테이너 내부에서 npm ci + vite build 수행)
+
+# 의존성·빌드 산출물·캐시
 node_modules
 dist
 .vite
 coverage
-*.log
+*.tsbuildinfo
+.eslintcache
+.firebase
+
+# 환경변수 (VITE_API_BASE_URL 은 docker build --build-arg 로 주입)
 .env
 .env.*
 !.env.example
+*.local
+
+# 로그·IDE·OS 잡파일
+*.log
+.vscode
+.idea
+.DS_Store

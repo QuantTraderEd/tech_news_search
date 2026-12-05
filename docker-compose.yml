@@ -1,0 +1,73 @@
+# tech_news_search 로컬 통합 컨테이너 구성 (backend :8080 + frontend nginx :80)
+#
+#   docker compose up --build -d        # 빌드 후 백그라운드 기동
+#   docker compose logs -f backend      # 로그 확인
+#   docker compose down                 # 종료 및 컨테이너·네트워크 정리
+#
+# 호스트 포트는 API_PORT(기본 8080) / WEB_PORT(기본 5173)로 변경할 수 있으며,
+# 프로젝트 루트 .env 파일의 값도 자동으로 읽는다 (.env.example 참고).
+#
+# 환경변수 패스스루 규칙: 값이 비어 있는 키(예: `GEMINI_API_KEY:`)는 호스트 셸 또는 .env 의 값을
+# 그대로 전달하고, 어디에도 없으면 컨테이너에 설정하지 않아 backend/app/config.py 기본값을 사용한다.
+
+services:
+  backend:
+    build:
+      context: ./backend
+    image: tech-news-search-api:local
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-8080}:8080"
+    environment:
+      STORAGE_MODE: ${STORAGE_MODE:-local}
+      DB_PATH: /app/data/news_search.db
+      # 로컬 수집 폴더(선택) — 아래 volumes 주석을 해제하면 웹 UI [데이터 동기화] > 로컬 동기화에 사용된다.
+      # 마운트하지 않아도 기동에는 영향이 없다 (로컬 동기화 시 스캔 파일 0건).
+      MCP_LOCAL_DATA_DIR: /mnt/collectors/tech_news_summary_mcp/data
+      TELEGRAM_LOCAL_DATA_DIR: /mnt/collectors/tech_news_telegram/data
+      # GCS 증분 동기화 / Cloud Run 스냅샷
+      GCS_BUCKET_NAME:
+      GCS_NEWS_DATA_PREFIX:
+      GCS_SNAPSHOT_BLOB:
+      # GCS 인증(선택): 아래 ADC volumes 주석 해제 시 함께 설정
+      # GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp/application_default_credentials.json
+      # Gemini 임베딩 / RAG
+      GEMINI_API_KEY:
+      GEMINI_EMBEDDING_MODEL:
+      GEMINI_RAG_MODEL:
+      # 선택적 경량 인증 토큰 및 CORS
+      SYNC_API_TOKEN:
+      APP_ACCESS_TOKEN:
+      CORS_ORIGINS:
+    volumes:
+      # SQLite 검색 DB (호스트 ./data/news_search.db 를 그대로 사용 — 컨테이너는 ./data 소유자 권한으로 실행)
+      - ./data:/app/data
+      # [선택] 로컬 수집 프로젝트 데이터 읽기 전용 마운트 (호스트에 폴더가 있을 때만 주석 해제)
+      # - ${HOME}/tech_news_summary_mcp/data:/mnt/collectors/tech_news_summary_mcp/data:ro
+      # - ${HOME}/tech_news_telegram/data:/mnt/collectors/tech_news_telegram/data:ro
+      # [선택] GCS 동기화용 gcloud ADC 자격증명 (gcloud auth application-default login 이후)
+      # - ${HOME}/.config/gcloud/application_default_credentials.json:/run/secrets/gcp/application_default_credentials.json:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/v1/health', timeout=4).read()"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+    image: tech-news-search-web:local
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-5173}:80"
+    environment:
+      # frontend/nginx.conf 템플릿의 /api/ (REST + SSE 스트리밍) 프록시 대상
+      API_UPSTREAM: http://backend:8080
+    depends_on:
+      backend:
+        condition: service_healthy

@@ -1,0 +1,51 @@
+# 백엔드 Docker 빌드 컨텍스트 제외 목록 (이미지에는 requirements.txt, app/, docker-entrypoint.sh 만 필요)
+
+# Python 캐시·가상환경
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+.venv
+venv
+env
+*.egg-info
+
+# 테스트·린터 캐시 및 테스트 코드
+.pytest_cache
+**/.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+tests
+pytest.ini
+
+# 환경변수·시크릿 (Cloud Run 환경변수 / Compose 패스스루로만 주입)
+**/.env
+**/.env.*
+**/config.json
+**/*credentials*.json
+**/*service-account*.json
+**/*.pem
+**/*.key
+
+# 로컬 SQLite DB 및 스냅샷 (이미지에 데이터를 굽지 않음)
+data
+**/*.db
+**/*.db-*
+**/*.db.*
+**/*.sqlite
+**/*.sqlite3
+
+# 배포·빌드 메타 파일
+Dockerfile
+.dockerignore
+.gcloudignore
+cloudbuild.yml
+
+# 로그·IDE·OS 잡파일
+**/*.log
+**/*.swp
+**/*~
+.vscode
+.idea
+**/.DS_Store

@@ -1,0 +1,25 @@
+# `cd backend && gcloud builds submit --config=cloudbuild.yml .` 실행 시 업로드 제외 목록
+# (프로젝트 루트에서 제출할 때는 루트 .gitignore 기준으로 자동 제외된다)
+.gcloudignore
+.git
+.gitignore
+
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+
+# 시크릿·로컬 DB가 Cloud Build 소스 버킷에 업로드되지 않도록 제외
+.env
+.env.*
+config.json
+*credentials*.json
+*service-account*.json
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite3
+*.log
