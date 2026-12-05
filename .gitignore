@@ -58,3 +58,7 @@ tmp/
 *~
 .DS_Store
 Thumbs.db
+
+# Documentation
+doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md
+doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md
