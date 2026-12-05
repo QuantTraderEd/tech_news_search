@@ -324,3 +324,66 @@ def test_gcs_incremental_sync_catches_late_manual_telegram_uploads_and_snapshot_
             conn.execute("SELECT metadata FROM contents WHERE external_id = '4100'").fetchone()["metadata"]
         )["views"]
         assert views == 5900
+
+
+def test_sync_refreshes_stale_source_labels_on_incremental_and_force_sync(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    cfg.mcp_local_data_dir.mkdir(parents=True)
+    (cfg.telegram_local_data_dir / "20261001").mkdir(parents=True)
+
+    (cfg.telegram_local_data_dir / "20261001" / "telegram_bornlupin_20261001.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": 9001,
+                    "date": "2026-10-01T12:00:00+00:00",
+                    "text": "반도체 업황 메모\n\nHBM 수요가 견조합니다.",
+                    "views": 1200,
+                    "forwards": 10,
+                    "url": "https://t.me/bornlupin/9001",
+                    "has_media": False,
+                    "media_type": None,
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    service = SyncService(cfg)
+    first = service.sync_local(scope="telegram")
+    assert first.inserted_count == 1
+
+    # Simulate an older DB row ingested before TELEGRAM_CHANNEL_META was updated.
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            "UPDATE contents SET source_label = '@bornlupin' WHERE source_type = 'telegram' AND source = 'bornlupin'"
+        )
+
+    # Even when the source file fingerprint is unchanged (skipped), sync aligns stale source_label.
+    second = service.sync_local(scope="telegram")
+    assert second.skipped_files == 1
+    assert second.processed_files == 0
+    assert second.updated_count == 1
+    assert second.by_source_type["telegram"] == 1
+
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        label = conn.execute("SELECT source_label FROM contents WHERE source = 'bornlupin'").fetchone()["source_label"]
+        assert label == "루팡 (@bornlupin)"
+
+    # Subsequent sync without changes is a pure no-op (0 updates).
+    third = service.sync_local(scope="telegram")
+    assert third.skipped_files == 1
+    assert third.updated_count == 0
+
+    # Force upsert also updates source_label directly in _upsert_content.
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            "UPDATE contents SET source_label = '@bornlupin' WHERE source_type = 'telegram' AND source = 'bornlupin'"
+        )
+    forced = service.sync_local(scope="telegram", force=True)
+    assert forced.processed_files == 1
+    assert forced.updated_count == 1
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        label = conn.execute("SELECT source_label FROM contents WHERE source = 'bornlupin'").fetchone()["source_label"]
+        assert label == "루팡 (@bornlupin)"

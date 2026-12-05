@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
-from app.config import Settings, get_settings
+from app.config import NEWS_MEDIA_LABELS, TELEGRAM_CHANNEL_META, Settings, get_settings
 from app.db.connection import db_session, init_db, optimize_fts
 from app.db.snapshot import SnapshotManager
 from app.ingestion.gcs_loader import discover_gcs_files, load_gcs_json
@@ -21,6 +21,7 @@ from app.ingestion.local_loader import (
     discover_local_files,
     load_local_json,
     normalize_ymd,
+    parse_scope,
 )
 from app.ingestion.normalizer import (
     NormalizedContent,
@@ -282,6 +283,8 @@ def _upsert_content(
     merged_collected_ymd = max(existing["collected_ymd"] or "", rec.collected_ymd or "")
 
     if rec.source_type == "news":
+        if rec.source_label:
+            merged_source_label = rec.source_label
         if file_role == "news_summary":
             # Keep full article content if already stored; only upgrade if existing was placeholder.
             if not existing["clean_content"] or existing["clean_content"] == existing["summary"]:
@@ -329,6 +332,8 @@ def _upsert_content(
                 merged_title = rec.title
 
     elif rec.source_type == "telegram":
+        if rec.source_label:
+            merged_source_label = rec.source_label
         if rec.clean_content:
             merged_clean_content = rec.clean_content
         if rec.title:
@@ -407,6 +412,44 @@ def _upsert_content(
         ),
     )
     return "updated"
+
+
+def refresh_source_labels(
+    conn: sqlite3.Connection,
+    *,
+    scope: str | None = "all",
+    now_iso: str | None = None,
+) -> dict[str, int]:
+    """Synchronize stored news/telegram source_label values with current config.py metadata."""
+    allowed_scopes = parse_scope(scope)
+    ts = now_iso or _utc_now_iso()
+    updated: dict[str, int] = {"news": 0, "telegram": 0}
+
+    if "news" in allowed_scopes:
+        for media_code, label in NEWS_MEDIA_LABELS.items():
+            cur = conn.execute(
+                """
+                UPDATE contents
+                SET source_label = ?, updated_at = ?
+                WHERE source_type = 'news' AND source = ? AND source_label != ?
+                """,
+                (label, ts, media_code, label),
+            )
+            updated["news"] += cur.rowcount
+
+    if "telegram" in allowed_scopes:
+        for channel_key, (_canonical, label) in TELEGRAM_CHANNEL_META.items():
+            cur = conn.execute(
+                """
+                UPDATE contents
+                SET source_label = ?, updated_at = ?
+                WHERE source_type = 'telegram' AND source = ? AND source_label != ?
+                """,
+                (label, ts, channel_key, label),
+            )
+            updated["telegram"] += cur.rowcount
+
+    return updated
 
 
 class SyncService:
@@ -598,6 +641,11 @@ class SyncService:
                     result.errors.append(msg)
 
             with conn:
+                label_updates = refresh_source_labels(conn, scope=scope)
+                for st, cnt in label_updates.items():
+                    if cnt > 0:
+                        result.updated_count += cnt
+                        result.by_source_type[st] += cnt
                 if result.upserted_count > 0:
                     optimize_fts(conn)
 
