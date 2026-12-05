@@ -108,6 +108,7 @@ tech_news_search/
 │   ├── run_api.sh                # 백엔드 단독 실행 (:8080)
 │   ├── run_web.sh                # 프론트엔드 단독 실행 (:5173)
 │   ├── run_dev.sh                # 백엔드 + 프론트엔드 동시 실행
+│   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
 │   └── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
@@ -166,6 +167,7 @@ scripts/sync_data.sh --embed            # 색인 + 하이브리드 RAG용 임베
 
 ```bash
 scripts/run_dev.sh      # 백엔드 :8080 + 프론트엔드 :5173 동시 실행 (Ctrl+C 로 함께 종료)
+scripts/stop_dev.sh     # 백그라운드로 띄운 run_dev.sh 및 서버 프로세스 종료
 
 # 또는 각각 실행
 scripts/run_api.sh      # http://localhost:8080  (Swagger: /docs)
