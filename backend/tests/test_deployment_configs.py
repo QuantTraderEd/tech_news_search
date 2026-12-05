@@ -24,6 +24,7 @@ BACKEND_DOCKERFILE = BACKEND_DIR / "Dockerfile"
 BACKEND_DOCKERIGNORE = BACKEND_DIR / ".dockerignore"
 BACKEND_ENTRYPOINT = BACKEND_DIR / "docker-entrypoint.sh"
 CLOUDBUILD_YML = BACKEND_DIR / "cloudbuild.yml"
+FRONTEND_CLOUDBUILD_YML = FRONTEND_DIR / "cloudbuild.yml"
 FIREBASE_JSON = PROJECT_ROOT / "firebase.json"
 COMPOSE_YML = PROJECT_ROOT / "docker-compose.yml"
 ENV_EXAMPLE = PROJECT_ROOT / ".env.example"
@@ -31,6 +32,11 @@ FRONTEND_DOCKERFILE = FRONTEND_DIR / "Dockerfile"
 FRONTEND_DOCKERIGNORE = FRONTEND_DIR / ".dockerignore"
 NGINX_CONF = FRONTEND_DIR / "nginx.conf"
 VITE_CONFIG = FRONTEND_DIR / "vite.config.ts"
+FRONTEND_PACKAGE_JSON = FRONTEND_DIR / "package.json"
+
+FIREBASE_CLI_IMAGE = "us-docker.pkg.dev/firebase-cli/us/firebase"
+# Every non-API, non-asset path: "/", "/index.html", SPA routes served by the "**" fallback, favicon.
+SPA_NO_CACHE_SOURCE = "!/@(api|assets)/**"
 
 IMAGE_URI = "asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:latest"
 EXPECTED_SUBSTITUTIONS = {
@@ -118,8 +124,8 @@ def _iter_strings(node: Any) -> Iterator[str]:
             yield from _iter_strings(value)
 
 
-def _cloudbuild_steps_by_id() -> dict[str, dict[str, Any]]:
-    steps = _load_yaml(CLOUDBUILD_YML)["steps"]
+def _cloudbuild_steps_by_id(path: Path = CLOUDBUILD_YML) -> dict[str, dict[str, Any]]:
+    steps = _load_yaml(path)["steps"]
     return {step["id"]: step for step in steps}
 
 
@@ -485,9 +491,10 @@ def test_cloudbuild_substitutions_logging_and_images() -> None:
     assert [step["id"] for step in config["steps"]] == ["Build", "Push", "Deploy"]
 
 
-def test_cloudbuild_references_only_declared_substitutions() -> None:
+@pytest.mark.parametrize("path", [CLOUDBUILD_YML, FRONTEND_CLOUDBUILD_YML], ids=["backend", "frontend"])
+def test_cloudbuild_references_only_declared_substitutions(path: Path) -> None:
     """Unescaped $VARs must be built-ins or declared; every declared substitution must be used."""
-    config = _load_yaml(CLOUDBUILD_YML)
+    config = _load_yaml(path)
     referenced: set[str] = set()
     for text in _iter_strings(config):
         unescaped = text.replace("$$", "")
@@ -590,6 +597,69 @@ def test_cloudbuild_build_step_autodetects_context(tmp_path: Path, layout: str) 
 
 
 # ---------------------------------------------------------------------------------------------
+# frontend/cloudbuild.yml
+# ---------------------------------------------------------------------------------------------
+
+
+def test_frontend_cloudbuild_installs_tests_and_builds_before_deploy() -> None:
+    config = _load_yaml(FRONTEND_CLOUDBUILD_YML)
+    assert [step["id"] for step in config["steps"]] == ["Install", "Test", "Build", "Deploy"]
+    assert config["options"]["logging"] == "CLOUD_LOGGING_ONLY"
+    assert "images" not in config, "Hosting deploys push nothing to Artifact Registry"
+
+    steps = _cloudbuild_steps_by_id(FRONTEND_CLOUDBUILD_YML)
+    container_build_image = _instruction_args(_dockerfile_instructions(FRONTEND_DOCKERFILE), "FROM")[0].split()[0]
+    for step_id in ("Install", "Test", "Build"):
+        step = steps[step_id]
+        assert step["name"] == container_build_image, "CI must use the same Node toolchain as frontend/Dockerfile"
+        assert step["dir"] == "frontend"
+        assert step["entrypoint"] == "npm"
+    assert steps["Install"]["args"] == ["ci", "--no-audit", "--no-fund"]
+    assert steps["Test"]["args"] == ["test"]
+    assert steps["Build"]["args"] == ["run", "build"]
+
+
+def test_frontend_npm_scripts_are_ci_safe_and_node_image_satisfies_engines() -> None:
+    package = json.loads(FRONTEND_PACKAGE_JSON.read_text(encoding="utf-8"))
+    assert package["scripts"]["test"] == "vitest run", "watch mode would hang the Cloud Build Test step"
+    assert package["scripts"]["build"] == "tsc --noEmit && vite build"
+
+    engines = re.fullmatch(r">=(\d+)\.\d+\.\d+", package["engines"]["node"])
+    assert engines, "engines.node must be a >=MAJOR.MINOR.PATCH range"
+    node_image = _cloudbuild_steps_by_id(FRONTEND_CLOUDBUILD_YML)["Build"]["name"]
+    image_major = re.fullmatch(r"node:(\d+)(?:-alpine)?", node_image)
+    assert image_major and image_major.group(1) == engines.group(1)
+
+
+def test_frontend_cloudbuild_build_output_feeds_firebase_hosting() -> None:
+    config = _load_yaml(FRONTEND_CLOUDBUILD_YML)
+    build = _cloudbuild_steps_by_id(FRONTEND_CLOUDBUILD_YML)["Build"]
+    hosting = json.loads(FIREBASE_JSON.read_text(encoding="utf-8"))["hosting"]
+    assert f"{build['dir']}/dist" == hosting["public"]
+
+    # Empty by default: the bundle calls relative /api/v1 and relies on the /api/** -> Cloud Run rewrite.
+    assert build["env"] == ["VITE_API_BASE_URL=$_VITE_API_BASE_URL"]
+    assert config["substitutions"]["_VITE_API_BASE_URL"] == ""
+
+
+def test_frontend_cloudbuild_deploys_hosting_with_pinned_cli_and_build_sa_credentials() -> None:
+    config = _load_yaml(FRONTEND_CLOUDBUILD_YML)
+    deploy = _cloudbuild_steps_by_id(FRONTEND_CLOUDBUILD_YML)["Deploy"]
+    assert deploy["name"] == f"{FIREBASE_CLI_IMAGE}:$_FIREBASE_CLI_VERSION"
+    assert "entrypoint" not in deploy, "the firebase builder image's entrypoint is the firebase CLI"
+    assert "dir" not in deploy, "firebase.json lives at the repository root"
+    assert deploy["args"] == ["deploy", "--only=hosting", "--project=$PROJECT_ID", "--non-interactive"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", config["substitutions"]["_FIREBASE_CLI_VERSION"])
+
+    # The build service account authenticates through ADC: no CI token, key file or secret wiring.
+    values = list(_iter_strings(config))
+    for forbidden in ("FIREBASE_TOKEN", "--token", "GOOGLE_APPLICATION_CREDENTIALS"):
+        assert not any(forbidden in value for value in values), forbidden
+    assert "availableSecrets" not in config
+    assert not any("secretEnv" in step for step in config["steps"])
+
+
+# ---------------------------------------------------------------------------------------------
 # firebase.json
 # ---------------------------------------------------------------------------------------------
 
@@ -618,13 +688,21 @@ def test_firebase_rewrites_api_to_cloud_run_before_spa_fallback() -> None:
 
 
 def test_firebase_cache_headers_match_nginx() -> None:
+    # Hosting matches header rules against the original request path (before rewrites), so a rule for
+    # "/index.html" alone misses "/" and SPA routes, which then get the default 1-hour browser cache.
+    # Use two complementary rules that never overlap (the docs do not define which of two matching
+    # rules wins) and leave /api/** to the backend's own headers (e.g. SSE Cache-Control: no-cache).
+    headers = json.loads(FIREBASE_JSON.read_text(encoding="utf-8"))["hosting"]["headers"]
+    assert [rule["source"] for rule in headers] == ["/assets/**", SPA_NO_CACHE_SOURCE]
+
     nginx = NGINX_CONF.read_text(encoding="utf-8")
     assets_value = _firebase_header("/assets/**", "Cache-Control")
-    index_value = _firebase_header("/index.html", "Cache-Control")
+    spa_value = _firebase_header(SPA_NO_CACHE_SOURCE, "Cache-Control")
     assert assets_value == "public, max-age=31536000, immutable"
-    assert index_value == "no-cache, no-store, must-revalidate"
+    assert spa_value == "no-cache, no-store, must-revalidate"
     assert _nginx_cache_control(_nginx_location_block(nginx, "/assets/")) == assets_value
-    assert _nginx_cache_control(_nginx_location_block(nginx, "= /index.html")) == index_value
+    # nginx serves "/" and SPA routes through an internal redirect to /index.html, so this block covers them.
+    assert _nginx_cache_control(_nginx_location_block(nginx, "= /index.html")) == spa_value
 
 
 # ---------------------------------------------------------------------------------------------

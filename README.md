@@ -4,7 +4,7 @@
 
 - 백엔드: `backend/` — Python 3.12 · FastAPI REST/SSE API (`:8080`)
 - 프론트엔드: `frontend/` — React 18 · TypeScript · Vite · Tailwind CSS SPA (`:5173`)
-- 배포: Firebase Hosting(정적 SPA) + Cloud Run 서울 리전(`min=0, max=1`) + GCS 압축 DB 스냅샷
+- 배포: Firebase Hosting(정적 SPA) + Cloud Run 서울 리전(`min=0, max=1`) + GCS 압축 DB 스냅샷 — GitHub `main` push 시 Cloud Build 트리거가 백엔드·프론트엔드를 각각 자동 배포
 
 > 상세 설계는 [`doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md`](doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)를 참고하세요.
 
@@ -104,7 +104,8 @@ tech_news_search/
 │   ├── src/                      # components/, hooks/, api/, utils/, types/
 │   ├── vite.config.ts            # 개발 서버 :5173 + /api 프록시, Vitest 설정
 │   ├── nginx.conf                # 컨테이너용 SPA 서빙 + /api/ (SSE) 프록시 템플릿
-│   └── Dockerfile                # node:22 빌드 → nginx 런타임
+│   ├── Dockerfile                # node:22 빌드 → nginx 런타임
+│   └── cloudbuild.yml            # Cloud Build(트리거: main push) → 테스트·빌드 → Firebase Hosting
 ├── scripts/
 │   ├── run_api.sh                # 백엔드 단독 실행 (:8080)
 │   ├── run_web.sh                # 프론트엔드 단독 실행 (:5173)
@@ -115,7 +116,7 @@ tech_news_search/
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
 ├── docker-compose.yml            # 로컬 통합 컨테이너 (backend + frontend)
-├── firebase.json                 # Firebase Hosting + /api/** → Cloud Run 리라이트
+├── firebase.json                 # Firebase Hosting + /api/** → Cloud Run 리라이트, 캐시 헤더
 ├── .env.example                  # 환경변수 예시
 └── README.md
 ```

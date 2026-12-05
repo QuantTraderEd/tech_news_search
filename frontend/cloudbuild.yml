@@ -1,0 +1,46 @@
+# tech_news_search 프론트엔드 SPA: Cloud Build -> Firebase Hosting 배포 템플릿
+#
+# 실행 경로 (firebase.json 이 저장소 루트에 있으므로 항상 프로젝트 루트를 빌드 소스로 사용):
+#   0) 트리거(자동):   trigger-tech-news-search-web — GitHub main 브랜치에 frontend/** 또는 firebase.json 변경이 push 되면 실행
+#                      (리전 asia-northeast3, 빌드 SA sa-pvt-pjt-cloudbuild, doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md 11.5 참고)
+#   1) 프로젝트 루트:  gcloud builds submit --region=asia-northeast3 --config=frontend/cloudbuild.yml \
+#                        --service-account=projects/<PROJECT_ID>/serviceAccounts/sa-pvt-pjt-cloudbuild@<PROJECT_ID>.iam.gserviceaccount.com .
+#
+# 인증: 배포 토큰·서비스 계정 키 없이 빌드 SA 의 기본 사용자 인증 정보(ADC)로 배포한다.
+#       빌드 SA 에 roles/firebasehosting.admin, roles/serviceusage.apiKeysViewer, roles/serviceusage.serviceUsageConsumer 가
+#       필요하다 (/api/** 리라이트 대상 Cloud Run 서비스 조회는 기존 roles/run.developer 로 충분).
+# 대상: .firebaserc 없이 --project=$PROJECT_ID 로 지정한다 -> 프로젝트 기본 Hosting 사이트(<PROJECT_ID>.web.app).
+steps:
+  # node:22-alpine: frontend/Dockerfile 빌드 스테이지와 같은 이미지 (package.json engines: node >=22.12.0)
+  - name: node:22-alpine
+    id: Install
+    dir: frontend
+    entrypoint: npm
+    args: ['ci', '--no-audit', '--no-fund']
+
+  - name: node:22-alpine
+    id: Test
+    dir: frontend
+    entrypoint: npm
+    args: ['test'] # vitest run — 실패하면 배포 단계로 넘어가지 않는다
+
+  - name: node:22-alpine
+    id: Build
+    dir: frontend
+    entrypoint: npm
+    args: ['run', 'build'] # tsc --noEmit && vite build -> frontend/dist (= firebase.json hosting.public)
+    env:
+      # 기본값(빈 값)이면 번들이 상대 경로 /api/v1 을 호출하고 firebase.json 의 /api/** -> Cloud Run 리라이트를 탄다.
+      - 'VITE_API_BASE_URL=$_VITE_API_BASE_URL'
+
+  # Google 이 제공하는 firebase CLI 빌더 이미지 (엔트리포인트: firebase)
+  - name: us-docker.pkg.dev/firebase-cli/us/firebase:$_FIREBASE_CLI_VERSION
+    id: Deploy
+    args: ['deploy', '--only=hosting', '--project=$PROJECT_ID', '--non-interactive']
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+substitutions:
+  _FIREBASE_CLI_VERSION: '15.38.1' # firebase CLI 버전 고정 (2026-12-05 기준 최신 태그)
+  _VITE_API_BASE_URL: ''
