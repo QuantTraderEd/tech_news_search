@@ -99,7 +99,7 @@ tech_news_search/
 │   ├── Dockerfile                # python:3.12-slim, WORKDIR /app/backend → PROJECT_ROOT=/app
 │   ├── docker-entrypoint.sh      # DB 디렉토리 소유자 권한으로 실행 (root 소유 파일 방지)
 │   ├── .dockerignore / .gcloudignore
-│   └── cloudbuild.yml            # Cloud Build → Artifact Registry → Cloud Run(asia-northeast3)
+│   └── cloudbuild.yml            # Cloud Build(트리거: main push) → Artifact Registry → Cloud Run(asia-northeast3)
 ├── frontend/                     # 독립 프론트엔드 (React + TypeScript + Vite + Tailwind)
 │   ├── src/                      # components/, hooks/, api/, utils/, types/
 │   ├── vite.config.ts            # 개발 서버 :5173 + /api 프록시, Vitest 설정
@@ -358,13 +358,15 @@ export PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(
 
 gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
 
-# Cloud Run 런타임 서비스 계정(기본: Compute Engine 기본 SA)에 버킷 읽기/쓰기 권한 부여
+# Cloud Run 런타임 전용 서비스 계정 생성 + 버킷에만 객체 읽기/쓰기 권한 부여 (스냅샷 다운로드·업로드)
+gcloud iam service-accounts create sa-pvt-pjt-cloudrun-tnsearch \
+  --display-name="sa-pvt-pjt-cloudrun-tnsearch"
 gcloud storage buckets add-iam-policy-binding gs://gcs-private-pjt-data \
-  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
-  --role="roles/storage.objectAdmin"
+  --member="serviceAccount:sa-pvt-pjt-cloudrun-tnsearch@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role="roles/storage.objectUser"
 ```
 
-> Cloud Build 서비스 계정에는 Cloud Run 배포 권한(`roles/run.admin`, `roles/iam.serviceAccountUser`)이 필요합니다. 기존 `tech_news_summary_mcp` 배포에서 이미 설정했다면 그대로 사용할 수 있습니다.
+> 빌드는 `tech_news_summary_mcp` 트리거와 같은 Cloud Build 서비스 계정 `sa-pvt-pjt-cloudbuild`로 실행합니다. 필요한 권한은 `roles/cloudbuild.builds.builder`(Artifact Registry 푸시), `roles/run.developer`(Cloud Run 배포), `roles/iam.serviceAccountUser`(런타임 SA로 배포)이며 이미 부여되어 있습니다. `roles/run.developer`는 IAM 정책을 바꿀 수 없으므로 공개 접근 설정은 7.3의 최초 1회 단계에서 직접 합니다.
 
 ### 7.2 초기 DB 스냅샷 업로드
 
@@ -385,6 +387,38 @@ gcloud storage ls -l gs://gcs-private-pjt-data/search_db/
 
 ### 7.3 백엔드 배포 (Cloud Build → Artifact Registry → Cloud Run)
 
+#### 자동 배포: Cloud Build 트리거 (GitHub `main` push)
+
+`tech_news_summary_mcp`의 `trigger-tech-news-summary-mcp`와 같은 방식(1세대 GitHub App 연결, `asia-northeast3`, `sa-pvt-pjt-cloudbuild`)입니다. `main`에 `backend/**` 변경이 push 되면 `backend/cloudbuild.yml`로 빌드·배포합니다. 테스트(`backend/tests/**`, `backend/pytest.ini`)나 `*.md`만 바뀐 push는 무시합니다.
+
+1. **저장소 연결 (최초 1회, 콘솔)**: [Cloud Build > 트리거 > 저장소 연결](https://console.cloud.google.com/cloud-build/triggers;region=asia-northeast3/connect)에서 리전 `asia-northeast3`, 소스 **GitHub (Cloud Build GitHub 앱)**을 고르고 `QuantTraderEd/tech_news_search`를 연결합니다. GitHub 앱을 "선택한 저장소만"으로 설치했다면 GitHub 설정 > Applications > Google Cloud Build에서 이 저장소를 추가하세요.
+2. **트리거 생성 (최초 1회)**:
+
+   ```bash
+   gcloud builds triggers create github \
+     --name=trigger-tech-news-search-api \
+     --region=asia-northeast3 \
+     --description="tech_news_search backend -> Artifact Registry -> Cloud Run(tech-news-search-api)" \
+     --repo-owner=QuantTraderEd --repo-name=tech_news_search \
+     --branch-pattern='^main$' \
+     --build-config=backend/cloudbuild.yml \
+     --included-files='backend/**' \
+     --ignored-files='backend/tests/**,backend/pytest.ini,**/*.md' \
+     --service-account="projects/${PROJECT_ID}/serviceAccounts/sa-pvt-pjt-cloudbuild@${PROJECT_ID}.iam.gserviceaccount.com"
+
+   # push 없이 바로 실행하려면
+   gcloud builds triggers run trigger-tech-news-search-api --region=asia-northeast3 --branch=main
+   ```
+
+3. **공개 접근 허용 (서비스 최초 생성 후 1회)**: 빌드 SA는 IAM 정책을 바꿀 수 없어 `cloudbuild.yml`에 `--allow-unauthenticated`를 넣지 않았습니다. 첫 배포로 서비스가 생긴 뒤 한 번만 실행하면, 이후 재배포에도 유지됩니다. 실제 보호는 7.4의 `APP_ACCESS_TOKEN` / `SYNC_API_TOKEN`이 맡습니다.
+
+   ```bash
+   gcloud run services add-iam-policy-binding tech-news-search-api --region=asia-northeast3 \
+     --member=allUsers --role=roles/run.invoker
+   ```
+
+#### 수동 배포: `gcloud builds submit`
+
 ```bash
 # 프로젝트 루트에서 (루트 .gitignore 기준으로 data/, node_modules/, .env 등은 업로드되지 않음)
 gcloud builds submit --config=backend/cloudbuild.yml .
@@ -394,7 +428,7 @@ cd backend && gcloud builds submit --config=cloudbuild.yml .
 ```
 
 - 이미지: `asia-northeast3-docker.pkg.dev/$PROJECT_ID/gar-pvt-pjt-repository/tech-news-search-api:latest`
-- 기본 substitutions(`_REPO_NAME`, `_IMAGE_NAME`, `_CLOUD_RUN_SERVICE_NAME`, `_CLOUD_RUN_REGION`, `_GCS_BUCKET_NAME`, `_GCS_NEWS_DATA_PREFIX`, `_GCS_SNAPSHOT_BLOB`)는 `--substitutions=_GCS_SNAPSHOT_BLOB=search_db/news_search.db.gz` 처럼 바꿀 수 있습니다.
+- 기본 substitutions(`_REPO_NAME`, `_IMAGE_NAME`, `_CLOUD_RUN_SERVICE_NAME`, `_CLOUD_RUN_REGION`, `_CLOUD_RUN_SERVICE_ACCOUNT`, `_GCS_BUCKET_NAME`, `_GCS_NEWS_DATA_PREFIX`, `_GCS_SNAPSHOT_BLOB`)는 `--substitutions=_GCS_SNAPSHOT_BLOB=search_db/news_search.db.gz` 처럼 바꿀 수 있습니다.
 - 배포 단계는 `--update-env-vars`로 `STORAGE_MODE=cloud_run_snapshot`과 `GCS_*`만 갱신하므로, 아래에서 등록한 **Gemini 키·토큰은 재배포해도 지워지지 않습니다.**
 - DB가 커지면(장기 누적) `backend/cloudbuild.yml`의 `--memory=1Gi`를 `2Gi`로 올리세요.
 

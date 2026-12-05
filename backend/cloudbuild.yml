@@ -1,8 +1,13 @@
 # tech_news_search 백엔드 API: Cloud Build -> Artifact Registry -> Cloud Run(asia-northeast3) 배포 템플릿
 #
-# 실행 경로 (두 방식 모두 지원 — Build 스텝이 빌드 컨텍스트를 자동 판별):
+# 실행 경로 (모두 지원 — Build 스텝이 빌드 컨텍스트를 자동 판별):
+#   0) 트리거(자동):   trigger-tech-news-search-api — GitHub main 브랜치에 backend/** 변경이 push 되면 실행
+#                      (리전 asia-northeast3, 빌드 SA sa-pvt-pjt-cloudbuild, README 7.3 참고)
 #   1) 프로젝트 루트:  gcloud builds submit --config=backend/cloudbuild.yml .
 #   2) backend 폴더:   cd backend && gcloud builds submit --config=cloudbuild.yml .
+#
+# 공개 접근(allUsers -> roles/run.invoker)은 서비스 최초 생성 후 1회만 수동 바인딩한다.
+# 빌드 SA 는 roles/run.developer 라 IAM 정책을 바꿀 수 없으므로 --allow-unauthenticated 를 넣지 않는다.
 #
 # 주의: 스크립트 내부 bash 변수는 Cloud Build 치환($VAR)과 충돌하지 않도록 $$VAR 로 이스케이프한다.
 steps:
@@ -46,7 +51,8 @@ steps:
       - '--image=asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:latest'
       - '--region=$_CLOUD_RUN_REGION' # GCS 버킷과 동일 리전(서울) 유지 -> 네트워크 Egress $0
       - '--platform=managed'
-      - '--allow-unauthenticated' # 공개 접근 (APP_ACCESS_TOKEN / SYNC_API_TOKEN 으로 경량 보호)
+      # 런타임 전용 SA: GCS 버킷(gs://$_GCS_BUCKET_NAME)에만 roles/storage.objectUser 부여 (스냅샷 다운로드·업로드)
+      - '--service-account=$_CLOUD_RUN_SERVICE_ACCOUNT@$PROJECT_ID.iam.gserviceaccount.com'
       - '--port=8080'
       # 개인용 비용 최적화: 유휴 시 0대(과금 $0), 단일 인스턴스(/tmp SQLite 스냅샷 충돌 방지)
       - '--min-instances=0'
@@ -69,6 +75,7 @@ substitutions:
   _IMAGE_NAME: tech-news-search-api
   _CLOUD_RUN_SERVICE_NAME: tech-news-search-api
   _CLOUD_RUN_REGION: asia-northeast3
+  _CLOUD_RUN_SERVICE_ACCOUNT: sa-pvt-pjt-cloudrun-tnsearch
   _GCS_BUCKET_NAME: gcs-private-pjt-data
   _GCS_NEWS_DATA_PREFIX: news_data
   _GCS_SNAPSHOT_BLOB: search_db/news_search.db.zst
