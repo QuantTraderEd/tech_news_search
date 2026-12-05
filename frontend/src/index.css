@@ -1,0 +1,127 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans:
+    'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR',
+    'Malgun Gothic', 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
+    'Noto Color Emoji';
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;
+
+  --animate-fade-in: fade-in 160ms ease-out both;
+  --animate-pop-in: pop-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-slide-in-right: slide-in-right 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+  @keyframes slide-in-right {
+    from {
+      transform: translateX(100%);
+    }
+    to {
+      transform: translateX(0);
+    }
+  }
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+  }
+  body {
+    @apply bg-slate-50 font-sans text-slate-800 antialiased;
+    background-image:
+      radial-gradient(1200px 400px at 10% -10%, rgb(99 102 241 / 0.07), transparent 60%),
+      radial-gradient(900px 360px at 100% 0%, rgb(14 165 233 / 0.06), transparent 60%);
+    background-attachment: fixed;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
+  ::selection {
+    background: rgb(165 180 252 / 0.45);
+  }
+  button:not(:disabled),
+  [role='button']:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  /* Search-term highlight (HighlightText) */
+  .search-hit {
+    @apply rounded-[3px] bg-amber-200/80 px-0.5 text-inherit;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
+  .search-hit-dark {
+    @apply rounded-[3px] bg-amber-400/90 px-0.5 text-slate-900;
+  }
+
+  /* Inline [n] citation badge in RAG reports */
+  .cite-badge {
+    @apply inline-flex h-[1.15rem] min-w-[1.15rem] -translate-y-[1px] items-center justify-center rounded-[5px] bg-indigo-100 px-1 align-middle text-[11px] leading-none font-bold text-indigo-700 tabular-nums ring-1 ring-indigo-200 transition;
+  }
+  .cite-badge:hover {
+    @apply bg-indigo-600 text-white ring-indigo-600;
+  }
+  .cite-badge:focus-visible {
+    @apply ring-2 ring-indigo-500 outline-none;
+  }
+
+  /* Blinking caret appended while streaming */
+  .stream-caret {
+    @apply ml-0.5 inline-block h-[1.1em] w-[2px] translate-y-[3px] bg-indigo-500;
+    animation: caret-blink 1s steps(2, start) infinite;
+  }
+
+  /* Loading placeholders */
+  .skeleton {
+    @apply rounded-md bg-slate-200/70;
+    background-image: linear-gradient(90deg, transparent 0, rgb(255 255 255 / 0.55) 50%, transparent 100%);
+    background-size: 200% 100%;
+    animation: shimmer 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes caret-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

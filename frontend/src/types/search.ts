@@ -1,0 +1,359 @@
+/**
+ * Strict TypeScript mirrors of backend/app/api/schemas.py (Pydantic v2).
+ *
+ * Conventions:
+ * - Response models: every field is always serialized by FastAPI (defaults included), so fields are
+ *   required here; `X | None` in Python becomes `X | null`.
+ * - Request models: fields that carry a Python default are optional (`?`) because the backend fills them.
+ * - `dict[str, Any]` becomes `Record<string, unknown>` (narrow with helpers before use).
+ */
+
+// ---------------------------------------------------------------------------------------------
+// Shared literals
+// ---------------------------------------------------------------------------------------------
+
+export type SourceType = 'news' | 'twitter' | 'telegram';
+export type SourceTypeFilter = 'all' | SourceType;
+export type SortOrder = 'relevance' | 'latest' | 'oldest';
+export type SyncSource = 'local' | 'gcs';
+export type SyncScope = 'all' | SourceType;
+
+export const SOURCE_TYPES: readonly SourceType[] = ['news', 'twitter', 'telegram'] as const;
+
+// ---------------------------------------------------------------------------------------------
+// GET /api/v1/health
+// ---------------------------------------------------------------------------------------------
+
+/** schemas.TotalsModel */
+export interface TotalsModel {
+  all: number;
+  news: number;
+  twitter: number;
+  telegram: number;
+  embedded: number;
+}
+
+/** schemas.HealthResponse */
+export interface HealthResponse {
+  status: string;
+  storage_mode: string;
+  totals: TotalsModel;
+  last_synced_at: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /api/v1/search
+// ---------------------------------------------------------------------------------------------
+
+/** schemas.SearchFacets */
+export interface SearchFacets {
+  all: number;
+  news: number;
+  twitter: number;
+  telegram: number;
+}
+
+/** schemas.SearchQueryEcho */
+export interface SearchQueryEcho {
+  q: string;
+  expanded_terms: string[];
+  source_type: string;
+  media: string;
+  twitter_user: string;
+  telegram_channel: string;
+  category: string;
+  date_from: string | null;
+  date_to: string | null;
+  has_summary: boolean;
+  expand_synonyms: boolean;
+  sort: SortOrder;
+}
+
+/** schemas.SearchItem */
+export interface SearchItem {
+  id: number;
+  source_type: SourceType;
+  source: string;
+  source_label: string;
+  source_group: string;
+  categories: string[];
+  author: string;
+  published_date: string;
+  published_at: string;
+  title: string;
+  url: string;
+  snippet: string;
+  has_summary: boolean;
+  summary: string | null;
+  image_count: number;
+  metadata: Record<string, unknown>;
+}
+
+/** schemas.SearchResponse */
+export interface SearchResponse {
+  total: number;
+  facets: SearchFacets;
+  page: number;
+  size: number;
+  total_pages: number;
+  query: SearchQueryEcho;
+  elapsed_ms: number;
+  items: SearchItem[];
+}
+
+/** Query parameters accepted by GET /api/v1/search (routes.search_contents). */
+export interface SearchParams {
+  q?: string;
+  source_type?: string;
+  media?: string;
+  twitter_user?: string;
+  telegram_channel?: string;
+  category?: string;
+  date_from?: string | null;
+  date_to?: string | null;
+  has_summary?: boolean;
+  expand_synonyms?: boolean;
+  sort?: SortOrder | null;
+  page?: number;
+  size?: number;
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /api/v1/contents/{content_id}
+// ---------------------------------------------------------------------------------------------
+
+/** schemas.ContentDetail */
+export interface ContentDetail {
+  id: number;
+  canonical_url: string;
+  url: string;
+  external_id: string | null;
+  source_type: SourceType;
+  source: string;
+  source_label: string;
+  source_group: string;
+  categories: string[];
+  author: string;
+  published_date: string;
+  published_at: string;
+  title: string;
+  has_summary: boolean;
+  summary: string | null;
+  clean_content: string;
+  original_text: string;
+  image_urls: string[];
+  metadata: Record<string, unknown>;
+  collected_ymd: string;
+  created_at: string;
+  updated_at: string;
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /api/v1/stats
+// ---------------------------------------------------------------------------------------------
+
+/** schemas.NewsSourceStat */
+export interface NewsSourceStat {
+  source: string;
+  label: string;
+  count: number;
+}
+
+/** schemas.TwitterUserStat */
+export interface TwitterUserStat {
+  source: string;
+  label: string;
+  group: string;
+  count: number;
+}
+
+/** schemas.TelegramChannelStat */
+export interface TelegramChannelStat {
+  source: string;
+  label: string;
+  count: number;
+}
+
+/** schemas.CategoryStat */
+export interface CategoryStat {
+  category: string;
+  count: number;
+}
+
+/** schemas.DateRangeModel */
+export interface DateRangeModel {
+  min_date: string | null;
+  max_date: string | null;
+}
+
+/** schemas.StatsResponse */
+export interface StatsResponse {
+  totals: TotalsModel;
+  news_sources: NewsSourceStat[];
+  twitter_users: TwitterUserStat[];
+  telegram_channels: TelegramChannelStat[];
+  categories: CategoryStat[];
+  date_range: DateRangeModel;
+  last_synced_at: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /api/v1/sync
+// ---------------------------------------------------------------------------------------------
+
+/** schemas.SyncRequest (fields with backend defaults are optional). */
+export interface SyncRequest {
+  source?: SyncSource;
+  scope?: string;
+  date_from?: string | null;
+  date_to?: string | null;
+  force?: boolean;
+  upload_snapshot?: boolean;
+  embed?: boolean;
+  /** 1 ≤ max_embed ≤ 20000 */
+  max_embed?: number | null;
+}
+
+/** schemas.SyncResponse */
+export interface SyncResponse {
+  sync_source: SyncSource;
+  date_range: string;
+  content_scope: string;
+  scanned_files: number;
+  skipped_files: number;
+  processed_files: number;
+  inserted_count: number;
+  updated_count: number;
+  upserted_count: number;
+  unchanged_count: number;
+  skipped_records: number;
+  embedded_count: number;
+  by_source_type: Record<string, number>;
+  snapshot_action: string | null;
+  elapsed_ms: number;
+  errors: string[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /api/v1/rag/ask
+// ---------------------------------------------------------------------------------------------
+
+/** schemas.RagAskRequest (fields with backend defaults are optional). */
+export interface RagAskRequest {
+  /** 1..500 chars */
+  question: string;
+  source_type?: string;
+  media?: string;
+  twitter_user?: string;
+  telegram_channel?: string;
+  category?: string;
+  date_from?: string | null;
+  date_to?: string | null;
+  has_summary?: boolean;
+  /** 1 ≤ top_k ≤ 25 (default 12) */
+  top_k?: number;
+  stream?: boolean;
+}
+
+/** schemas.RagReference */
+export interface RagReference {
+  ref_index: number;
+  id: number;
+  cited: boolean;
+  source_type: SourceType;
+  source: string;
+  source_label: string;
+  published_date: string;
+  published_at: string;
+  title: string;
+  relevant_text: string;
+  url: string;
+  categories: string[];
+  metadata: Record<string, unknown>;
+  vector_score: number | null;
+  rrf_score: number;
+}
+
+/** schemas.RagAskResponse */
+export interface RagAskResponse {
+  question: string;
+  answer: string;
+  references: RagReference[];
+  expanded_keywords: string[];
+  retrieved_count: number;
+  cited_count: number;
+  model: string;
+  elapsed_ms: number;
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /api/v1/rag/ask (stream: true) — SSE event payloads (backend/app/rag/service.ask_stream)
+// ---------------------------------------------------------------------------------------------
+
+/** `event: references` — DB-verified references emitted before generation starts. */
+export interface RagStreamReferencesData {
+  question: string;
+  expanded_keywords: string[];
+  retrieved_count: number;
+  references: RagReference[];
+}
+
+/** `event: delta` — incremental answer text chunk. */
+export interface RagStreamDeltaData {
+  text: string;
+}
+
+/** `event: done` — final citation summary. */
+export interface RagStreamDoneData {
+  cited_indices: number[];
+  cited_count: number;
+  model: string;
+  elapsed_ms: number;
+}
+
+/** `event: error` — generation / configuration failure. */
+export interface RagStreamErrorData {
+  detail: string;
+}
+
+export type RagStreamEvent =
+  | { event: 'references'; data: RagStreamReferencesData }
+  | { event: 'delta'; data: RagStreamDeltaData }
+  | { event: 'done'; data: RagStreamDoneData }
+  | { event: 'error'; data: RagStreamErrorData };
+
+// ---------------------------------------------------------------------------------------------
+// Error body (FastAPI HTTPException / validation error)
+// ---------------------------------------------------------------------------------------------
+
+export interface ApiErrorBody {
+  detail?: string | Array<{ msg?: string; loc?: Array<string | number> }>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Narrowed metadata helpers
+// ---------------------------------------------------------------------------------------------
+
+/** Telegram `metadata` JSON preserved by the normalizer. */
+export interface TelegramMetadata {
+  views: number | null;
+  forwards: number | null;
+  has_media: boolean;
+  media_type: string | null;
+}
+
+function asFiniteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** Safely narrow an untyped `metadata` dict to the Telegram shape. */
+export function readTelegramMetadata(metadata: Record<string, unknown> | null | undefined): TelegramMetadata {
+  const meta = metadata ?? {};
+  const mediaType = meta.media_type;
+  return {
+    views: asFiniteNumber(meta.views),
+    forwards: asFiniteNumber(meta.forwards),
+    has_media: meta.has_media === true,
+    media_type: typeof mediaType === 'string' && mediaType.trim() ? mediaType : null,
+  };
+}

@@ -1,0 +1,265 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { RagStreamDeltaData, RagStreamDoneData, RagStreamReferencesData } from '../types/search';
+import {
+  ApiError,
+  buildApiUrl,
+  buildHeaders,
+  fetchContentDetail,
+  getStoredToken,
+  isAbortError,
+  resolveApiBase,
+  searchContents,
+  setStoredToken,
+  streamRagAnswer,
+  triggerSync,
+} from './client';
+
+function sseResponse(body: string, sliceSize = 9): Response {
+  const bytes = new TextEncoder().encode(body);
+  let offset = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(bytes.slice(offset, offset + sliceSize));
+      offset += sliceSize;
+    },
+  });
+  return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+const fetchMock = vi.fn<typeof fetch>();
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  vi.stubGlobal('fetch', fetchMock);
+  window.localStorage.clear();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.localStorage.clear();
+});
+
+describe('base URL handling', () => {
+  it('normalizes VITE_API_BASE_URL values', () => {
+    expect(resolveApiBase(undefined)).toBe('');
+    expect(resolveApiBase('  ')).toBe('');
+    expect(resolveApiBase('https://api.example.com/')).toBe('https://api.example.com');
+    expect(resolveApiBase('https://api.example.com/api/v1/')).toBe('https://api.example.com');
+    expect(resolveApiBase('http://127.0.0.1:8080//')).toBe('http://127.0.0.1:8080');
+  });
+
+  it('builds relative /api/v1 URLs by default and absolute URLs with a base', () => {
+    expect(buildApiUrl('/health')).toBe('/api/v1/health');
+    expect(buildApiUrl('stats', undefined, 'https://api.example.com')).toBe('https://api.example.com/api/v1/stats');
+  });
+
+  it('encodes query params and skips null / undefined / empty values', () => {
+    const url = buildApiUrl('/search', { q: '엔비디아 HBM', media: 'zdnet,etnews', date_from: null, date_to: undefined, sort: '', page: 2, has_summary: false });
+    const [path, qs] = url.split('?');
+    expect(path).toBe('/api/v1/search');
+    const params = new URLSearchParams(qs);
+    expect(Object.fromEntries(params)).toEqual({ q: '엔비디아 HBM', media: 'zdnet,etnews', page: '2', has_summary: 'false' });
+  });
+});
+
+describe('token headers', () => {
+  it('sends no auth headers when tokens are not configured', () => {
+    const headers = buildHeaders({ includeSyncToken: true });
+    expect(headers.has('X-Access-Token')).toBe(false);
+    expect(headers.has('X-Sync-Token')).toBe(false);
+  });
+
+  it('stores tokens in localStorage and attaches them (sync token only when requested)', () => {
+    setStoredToken('access', '  acc-123 ');
+    setStoredToken('sync', 'sync-456');
+    expect(getStoredToken('access')).toBe('acc-123');
+    expect(buildHeaders().get('X-Access-Token')).toBe('acc-123');
+    expect(buildHeaders().has('X-Sync-Token')).toBe(false);
+    expect(buildHeaders({ includeSyncToken: true }).get('X-Sync-Token')).toBe('sync-456');
+    setStoredToken('access', '');
+    expect(getStoredToken('access')).toBe('');
+  });
+
+  it('passes X-Access-Token on search and X-Sync-Token on sync requests', async () => {
+    setStoredToken('access', 'acc');
+    setStoredToken('sync', 'syn');
+    fetchMock.mockResolvedValueOnce(jsonResponse({ total: 0, items: [] }));
+    await searchContents({ q: 'HBM', telegram_channel: 'bumgore' });
+    const [searchUrl, searchInit] = fetchMock.mock.calls[0]!;
+    expect(String(searchUrl)).toBe('/api/v1/search?q=HBM&telegram_channel=bumgore');
+    const searchHeaders = new Headers(searchInit?.headers);
+    expect(searchHeaders.get('X-Access-Token')).toBe('acc');
+    expect(searchHeaders.has('X-Sync-Token')).toBe(false);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ sync_source: 'gcs' }));
+    await triggerSync({ source: 'gcs', scope: 'telegram', embed: true });
+    const [syncUrl, syncInit] = fetchMock.mock.calls[1]!;
+    expect(String(syncUrl)).toBe('/api/v1/sync');
+    expect(syncInit?.method).toBe('POST');
+    expect(JSON.parse(String(syncInit?.body))).toEqual({ source: 'gcs', scope: 'telegram', embed: true });
+    const syncHeaders = new Headers(syncInit?.headers);
+    expect(syncHeaders.get('X-Sync-Token')).toBe('syn');
+    expect(syncHeaders.get('Content-Type')).toBe('application/json');
+  });
+});
+
+describe('error handling', () => {
+  it('maps FastAPI string details to ApiError', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: 'Content 99 not found.' }, 404));
+    const error = await fetchContentDetail(99).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(404);
+    expect((error as ApiError).detail).toBe('Content 99 not found.');
+  });
+
+  it('flattens validation error arrays and flags auth errors', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: [{ loc: ['query', 'page'], msg: 'Input should be greater than 0' }] }, 422));
+    await expect(searchContents({ page: 0 })).rejects.toMatchObject({ status: 422, detail: 'page: Input should be greater than 0' });
+
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 401 }));
+    const authError = (await searchContents({}).catch((e: unknown) => e)) as ApiError;
+    expect(authError.isAuthError).toBe(true);
+    expect(authError.detail).toContain('토큰');
+  });
+
+  it('converts network failures into a friendly ApiError but rethrows aborts untouched', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(searchContents({})).rejects.toMatchObject({ status: 0 });
+
+    fetchMock.mockRejectedValueOnce(new DOMException('The operation was aborted.', 'AbortError'));
+    const aborted = await searchContents({}).catch((e: unknown) => e);
+    expect(isAbortError(aborted)).toBe(true);
+  });
+});
+
+describe('streamRagAnswer', () => {
+  const references = [
+    {
+      ref_index: 1,
+      id: 512,
+      cited: false,
+      source_type: 'telegram',
+      source: 'bumgore',
+      source_label: '시장이야기 by 제이슨 (@bumgore)',
+      published_date: '2026-10-01',
+      published_at: '2026-10-01T23:15:18+00:00',
+      title: '메모리 마켓 업데이트',
+      relevant_text: 'DRAM/NAND 계약가격 강세 지속',
+      url: 'https://t.me/bumgore/55036',
+      categories: [],
+      metadata: { views: 4360, forwards: 54 },
+      vector_score: 0.8,
+      rrf_score: 0.03,
+    },
+  ];
+  const body =
+    `event: references\ndata: ${JSON.stringify({ question: 'DRAM 가격', expanded_keywords: ['DRAM'], retrieved_count: 1, references })}\n\n` +
+    `event: delta\ndata: ${JSON.stringify({ text: '### 요약\n' })}\n\n` +
+    `event: delta\ndata: ${JSON.stringify({ text: '- 계약가 상승세 [1]' })}\n\n` +
+    `event: done\ndata: ${JSON.stringify({ cited_indices: [1], cited_count: 1, model: 'gemini-3.8-flash', elapsed_ms: 980 })}\n\n`;
+
+  it('POSTs stream:true and dispatches references → delta → done in order', async () => {
+    setStoredToken('access', 'acc');
+    fetchMock.mockResolvedValueOnce(sseResponse(body, 7));
+    const calls: string[] = [];
+    let refs: RagStreamReferencesData | null = null;
+    const deltas: Array<[RagStreamDeltaData, string]> = [];
+    let done: RagStreamDoneData | null = null;
+
+    const result = await streamRagAnswer(
+      { question: 'DRAM 가격', telegram_channel: 'bumgore', top_k: 8 },
+      {
+        onReferences: (d) => {
+          calls.push('references');
+          refs = d;
+        },
+        onDelta: (d, full) => {
+          calls.push('delta');
+          deltas.push([d, full]);
+        },
+        onDone: (d) => {
+          calls.push('done');
+          done = d;
+        },
+        onError: () => calls.push('error'),
+      },
+    );
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe('/api/v1/rag/ask');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ question: 'DRAM 가격', telegram_channel: 'bumgore', top_k: 8, stream: true });
+    const headers = new Headers(init?.headers);
+    expect(headers.get('Accept')).toBe('text/event-stream');
+    expect(headers.get('X-Access-Token')).toBe('acc');
+
+    expect(calls).toEqual(['references', 'delta', 'delta', 'done']);
+    expect(refs!.references[0]!.url).toBe('https://t.me/bumgore/55036');
+    expect(deltas.map(([, full]) => full)).toEqual(['### 요약\n', '### 요약\n- 계약가 상승세 [1]']);
+    expect(done!.cited_indices).toEqual([1]);
+    expect(result.answer).toBe('### 요약\n- 계약가 상승세 [1]');
+    expect(result.error).toBeNull();
+  });
+
+  it('reports `event: error` frames through onError and the result', async () => {
+    fetchMock.mockResolvedValueOnce(sseResponse(`event: error\ndata: {"detail":"RAG 생성 오류: quota"}\n\n`));
+    const errors: string[] = [];
+    const result = await streamRagAnswer({ question: 'x' }, { onError: (d) => errors.push(d.detail) });
+    expect(errors).toEqual(['RAG 생성 오류: quota']);
+    expect(result.error?.detail).toBe('RAG 생성 오류: quota');
+    expect(result.done).toBeNull();
+  });
+
+  it('rejects with ApiError on HTTP errors before streaming', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: 'question must not be empty.' }, 422));
+    await expect(streamRagAnswer({ question: ' ' })).rejects.toMatchObject({ status: 422, detail: 'question must not be empty.' });
+  });
+
+  it('falls back to a JSON (non-stream) response', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        question: 'q',
+        answer: '답변 [1]',
+        references: [{ ...references[0], cited: true }],
+        expanded_keywords: [],
+        retrieved_count: 1,
+        cited_count: 1,
+        model: 'm',
+        elapsed_ms: 5,
+      }),
+    );
+    const result = await streamRagAnswer({ question: 'q' });
+    expect(result.answer).toBe('답변 [1]');
+    expect(result.done?.cited_indices).toEqual([1]);
+  });
+
+  it('honours AbortController cancellation', async () => {
+    const controller = new AbortController();
+    fetchMock.mockImplementationOnce((_input, init) => {
+      const signal = init?.signal;
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new TextEncoder().encode(`event: delta\ndata: {"text":"부분"}\n\n`));
+          signal?.addEventListener('abort', () => ctrl.error(new DOMException('The operation was aborted.', 'AbortError')));
+        },
+      });
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }));
+    });
+
+    const deltas: string[] = [];
+    const promise = streamRagAnswer({ question: 'q' }, { onDelta: (d) => deltas.push(d.text) }, controller.signal);
+    await vi.waitFor(() => expect(deltas).toEqual(['부분']));
+    controller.abort();
+    const error = await promise.catch((e: unknown) => e);
+    expect(isAbortError(error)).toBe(true);
+  });
+});

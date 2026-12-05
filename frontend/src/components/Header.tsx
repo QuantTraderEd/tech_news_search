@@ -1,0 +1,135 @@
+import { Brain, Clock, Newspaper, RefreshCw, Search, WifiOff } from 'lucide-react';
+import type { ReactNode } from 'react';
+
+import type { ApiError } from '../api/client';
+import type { HealthResponse, StatsResponse, SyncResponse } from '../types/search';
+import { formatDateTime, formatNumber, formatRelativeTime } from '../utils/format';
+import { SyncModal, type SyncModalSection } from './SyncModal';
+
+export interface HeaderProps {
+  health: HealthResponse | null;
+  stats: StatsResponse | null;
+  healthError: ApiError | null;
+  loading: boolean;
+  syncOpen: boolean;
+  syncSection: SyncModalSection;
+  onOpenSync: (section?: SyncModalSection) => void;
+  onCloseSync: () => void;
+  onSynced: (result: SyncResponse) => void;
+  onTokensSaved: () => void;
+  onHome: () => void;
+}
+
+function CountBadge({ icon, label, value, className }: { icon: ReactNode; label: string; value: number | null; className: string }) {
+  return (
+    <span className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium ring-1 ring-inset ${className}`} title={`${label} 색인 건수`}>
+      {icon}
+      <span className="hidden sm:inline">{label}</span>
+      <b className="tabular-nums">{value === null ? '–' : formatNumber(value)}</b>
+    </span>
+  );
+}
+
+/** Service title, 3-source index + embedding counts, last sync time, and the `[데이터 동기화]` modal trigger. */
+export function Header({
+  health,
+  stats,
+  healthError,
+  loading,
+  syncOpen,
+  syncSection,
+  onOpenSync,
+  onCloseSync,
+  onSynced,
+  onTokensSaved,
+  onHome,
+}: HeaderProps) {
+  const totals = stats?.totals ?? health?.totals ?? null;
+  const lastSynced = stats?.last_synced_at ?? health?.last_synced_at ?? null;
+  const online = health !== null && !healthError;
+
+  return (
+    <>
+    <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-md">
+      <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:px-6">
+        <button type="button" onClick={onHome} className="flex items-center gap-2.5 text-left" aria-label="처음 화면으로">
+          <span className="flex size-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-sky-500 text-white shadow-md shadow-indigo-500/25">
+            <Search className="size-[18px]" strokeWidth={2.5} aria-hidden />
+          </span>
+          <span>
+            <span className="block text-[15px] font-extrabold tracking-tight text-slate-900 sm:text-base">Tech Radar</span>
+            <span className="block text-[11px] font-medium text-slate-500">뉴스 · X · 텔레그램 통합 검색 & AI 분석</span>
+          </span>
+        </button>
+
+        <div className="order-3 flex w-full flex-wrap items-center gap-1.5 sm:order-2 sm:w-auto sm:flex-1 sm:justify-center">
+          <CountBadge
+            icon={<Newspaper className="size-3.5" aria-hidden />}
+            label="뉴스"
+            value={totals?.news ?? null}
+            className="bg-rose-50 text-rose-700 ring-rose-100"
+          />
+          <CountBadge
+            icon={<span className="text-[13px] font-black leading-none">𝕏</span>}
+            label="X"
+            value={totals?.twitter ?? null}
+            className="bg-slate-100 text-slate-800 ring-slate-200"
+          />
+          <CountBadge
+            icon={<span className="text-[12px] leading-none">✈️</span>}
+            label="텔레그램"
+            value={totals?.telegram ?? null}
+            className="bg-sky-50 text-sky-700 ring-sky-100"
+          />
+          <CountBadge
+            icon={<Brain className="size-3.5" aria-hidden />}
+            label="임베딩"
+            value={totals?.embedded ?? null}
+            className="bg-violet-50 text-violet-700 ring-violet-100"
+          />
+          <span
+            className={`ml-1 inline-flex items-center gap-1 text-[11px] md:hidden ${online ? 'text-slate-500' : 'text-red-600'}`}
+            title={lastSynced ? formatDateTime(lastSynced) : undefined}
+          >
+            {online ? <Clock className="size-3" aria-hidden /> : <WifiOff className="size-3" aria-hidden />}
+            {online ? `동기화 ${lastSynced ? formatRelativeTime(lastSynced) : '기록 없음'}` : loading ? 'API 확인 중…' : 'API 연결 실패'}
+          </span>
+        </div>
+
+        <div className="order-2 ml-auto flex items-center gap-2 sm:order-3">
+          <div className="hidden text-right md:block">
+            {online ? (
+              <p className="flex items-center justify-end gap-1.5 text-[11px] font-medium text-emerald-600">
+                <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
+                API 연결됨 · {health?.storage_mode}
+              </p>
+            ) : (
+              <p className="flex items-center justify-end gap-1.5 text-[11px] font-medium text-red-600" title={healthError?.detail}>
+                <WifiOff className="size-3" aria-hidden />
+                {loading ? 'API 확인 중…' : 'API 연결 실패'}
+              </p>
+            )}
+            <p className="flex items-center justify-end gap-1 text-[11px] text-slate-500" title={lastSynced ? formatDateTime(lastSynced) : undefined}>
+              <Clock className="size-3" aria-hidden />
+              마지막 동기화 {lastSynced ? formatRelativeTime(lastSynced) : '기록 없음'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenSync('sync')}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-[13px] font-semibold text-white shadow-sm transition hover:bg-slate-800"
+          >
+            <RefreshCw className="size-4" aria-hidden />
+            <span>데이터 동기화</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    {/* Rendered outside <header>: its backdrop-filter would otherwise become the containing block for the fixed overlay. */}
+    <SyncModal open={syncOpen} initialSection={syncSection} onClose={onCloseSync} onSynced={onSynced} onTokensSaved={onTokensSaved} />
+    </>
+  );
+}
+
+export default Header;

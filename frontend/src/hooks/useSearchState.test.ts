@@ -1,0 +1,283 @@
+import { act, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import {
+  DEFAULT_SEARCH_STATE,
+  applySearchStatePatch,
+  areSearchStatesEqual,
+  clearFilters,
+  countActiveFilters,
+  getRagRunKey,
+  normalizeList,
+  parseSearchState,
+  serializeSearchState,
+  toRagRequest,
+  toSearchApiParams,
+  useSearchState,
+  type SearchState,
+} from './useSearchState';
+
+function makeState(patch: Partial<SearchState> = {}): SearchState {
+  return { ...DEFAULT_SEARCH_STATE, media: [], twitter_user: [], telegram_channel: [], category: [], ...patch };
+}
+
+describe('parseSearchState', () => {
+  it('returns defaults for an empty query string', () => {
+    expect(parseSearchState('')).toEqual(makeState());
+    expect(parseSearchState('?')).toEqual(makeState());
+  });
+
+  it('parses every supported key including telegram_channel', () => {
+    const state = parseSearchState(
+      '?mode=rag&q=DRAM+%EA%B0%80%EA%B2%A9&source_type=telegram&media=zdnet,thelec&twitter_user=SemiAnalysis_,@OmerCheema' +
+        '&telegram_channel=@bumgore,Samsung_Global_AI_SW&category=%EB%B0%98%EB%8F%84%EC%B2%B4,SW&date_from=2026-11-01' +
+        '&date_to=2026-11-30&has_summary=true&expand_synonyms=false&sort=oldest&page=3',
+    );
+    expect(state).toEqual<SearchState>({
+      mode: 'rag',
+      q: 'DRAM 가격',
+      source_type: 'telegram',
+      media: ['zdnet', 'thelec'],
+      twitter_user: ['semianalysis_', 'omercheema'],
+      telegram_channel: ['bumgore', 'samsung_global_ai_sw'],
+      category: ['반도체', 'SW'],
+      date_from: '2026-11-01',
+      date_to: '2026-11-30',
+      has_summary: true,
+      expand_synonyms: false,
+      sort: 'oldest',
+      page: 3,
+    });
+  });
+
+  it('sanitizes invalid values to safe defaults', () => {
+    const state = parseSearchState(
+      'mode=hack&source_type=reddit&sort=random&page=-4&date_from=2026-02-30&date_to=yesterday&has_summary=maybe&expand_synonyms=0',
+    );
+    expect(state.mode).toBe('search');
+    expect(state.source_type).toBe('all');
+    expect(state.sort).toBeNull();
+    expect(state.page).toBe(1);
+    expect(state.date_from).toBe('');
+    expect(state.date_to).toBe('');
+    expect(state.has_summary).toBe(false);
+    expect(state.expand_synonyms).toBe(false);
+  });
+
+  it('swaps an inverted date range instead of producing a backend 422', () => {
+    const state = parseSearchState('date_from=2026-12-01&date_to=2026-11-01');
+    expect(state.date_from).toBe('2026-11-01');
+    expect(state.date_to).toBe('2026-12-01');
+  });
+
+  it('dedupes list values, drops "all" and empty items, and caps page / query length', () => {
+    const state = parseSearchState(`media=all,ZDNET,,zdnet&category=all&page=999999999&q=${'가'.repeat(600)}`);
+    expect(state.media).toEqual(['zdnet']);
+    expect(state.category).toEqual([]);
+    expect(state.page).toBe(10_000);
+    expect(state.q).toHaveLength(500);
+  });
+
+  it('accepts URLSearchParams input', () => {
+    expect(parseSearchState(new URLSearchParams({ q: 'HBM', page: '2' }))).toMatchObject({ q: 'HBM', page: 2 });
+  });
+});
+
+describe('serializeSearchState', () => {
+  it('omits defaults for a clean URL', () => {
+    expect(serializeSearchState(makeState())).toBe('');
+  });
+
+  it('uses a stable key order and CSV lists', () => {
+    const qs = serializeSearchState(
+      makeState({
+        page: 2,
+        q: '엔비디아 HBM',
+        mode: 'rag',
+        telegram_channel: ['bumgore', 'd_ticker'],
+        source_type: 'telegram',
+        expand_synonyms: false,
+        has_summary: true,
+        sort: 'latest',
+      }),
+    );
+    const params = new URLSearchParams(qs);
+    expect([...params.keys()]).toEqual(['mode', 'q', 'source_type', 'telegram_channel', 'has_summary', 'expand_synonyms', 'sort', 'page']);
+    expect(params.get('telegram_channel')).toBe('bumgore,d_ticker');
+    expect(params.get('q')).toBe('엔비디아 HBM');
+  });
+
+  it('round-trips through parse → serialize → parse', () => {
+    const original = makeState({
+      mode: 'rag',
+      q: 'CoWoS & HBM3E (TSMC)',
+      source_type: 'twitter',
+      media: ['etnews'],
+      twitter_user: ['semianalysis_', 'dnystedt'],
+      telegram_channel: ['growth_semi'],
+      category: ['반도체', 'IT'],
+      date_from: '2026-10-01',
+      date_to: '2026-10-31',
+      has_summary: true,
+      expand_synonyms: false,
+      sort: 'relevance',
+      page: 7,
+    });
+    const reparsed = parseSearchState(serializeSearchState(original));
+    expect(reparsed).toEqual(original);
+    expect(serializeSearchState(reparsed)).toBe(serializeSearchState(original));
+  });
+
+  it('normalizes handles in serialized lists (lowercase, no @)', () => {
+    const qs = serializeSearchState(makeState({ twitter_user: ['@SemiAnalysis_', 'semianalysis_'] }));
+    expect(new URLSearchParams(qs).get('twitter_user')).toBe('semianalysis_');
+  });
+});
+
+describe('applySearchStatePatch', () => {
+  it('resets page to 1 when a filter changes', () => {
+    const prev = makeState({ page: 5, q: 'HBM' });
+    expect(applySearchStatePatch(prev, { telegram_channel: ['bumgore'] }).page).toBe(1);
+    expect(applySearchStatePatch(prev, { q: 'DRAM' }).page).toBe(1);
+  });
+
+  it('keeps page for explicit page changes, mode switches, and no-op patches', () => {
+    const prev = makeState({ page: 5, q: 'HBM' });
+    expect(applySearchStatePatch(prev, { page: 6 }).page).toBe(6);
+    expect(applySearchStatePatch(prev, { mode: 'rag' }).page).toBe(5);
+    expect(applySearchStatePatch(prev, { q: 'HBM' }).page).toBe(5);
+  });
+
+  it('sanitizes patched values', () => {
+    const next = applySearchStatePatch(makeState(), { twitter_user: ['@OmerCheema', 'omercheema'], page: 0 });
+    expect(next.twitter_user).toEqual(['omercheema']);
+    expect(next.page).toBe(1);
+  });
+});
+
+describe('API mapping', () => {
+  it('maps empty lists to "all" and blank dates to null for GET /search', () => {
+    expect(toSearchApiParams(makeState({ q: '  HBM ' }))).toEqual({
+      q: 'HBM',
+      source_type: 'all',
+      media: 'all',
+      twitter_user: 'all',
+      telegram_channel: 'all',
+      category: 'all',
+      date_from: null,
+      date_to: null,
+      has_summary: false,
+      expand_synonyms: true,
+      sort: null,
+      page: 1,
+      size: 20,
+    });
+  });
+
+  it('joins multi-select filters as CSV', () => {
+    const params = toSearchApiParams(makeState({ media: ['zdnet', 'etnews'], telegram_channel: ['bumgore', 'd_ticker'], page: 2 }));
+    expect(params.media).toBe('zdnet,etnews');
+    expect(params.telegram_channel).toBe('bumgore,d_ticker');
+    expect(params.page).toBe(2);
+  });
+
+  it('builds a RAG request with the same filters and a stable run key', () => {
+    const state = makeState({ mode: 'rag', q: 'DRAM 가격 추이 및 분석', telegram_channel: ['bumgore'], date_from: '2026-11-01' });
+    expect(toRagRequest(state)).toEqual({
+      question: 'DRAM 가격 추이 및 분석',
+      source_type: 'all',
+      media: 'all',
+      twitter_user: 'all',
+      telegram_channel: 'bumgore',
+      category: 'all',
+      date_from: '2026-11-01',
+      date_to: null,
+      has_summary: false,
+      top_k: 12,
+    });
+    // Paging / sort / synonyms do not affect RAG retrieval → same key.
+    expect(getRagRunKey({ ...state, page: 4, sort: 'oldest' })).toBe(getRagRunKey(state));
+    expect(getRagRunKey({ ...state, telegram_channel: [] })).not.toBe(getRagRunKey(state));
+  });
+});
+
+describe('filter helpers', () => {
+  it('normalizeList handles category case and handle prefixes', () => {
+    expect(normalizeList('@D_Ticker, bumgore ,@d_ticker', 'telegram_channel')).toEqual(['d_ticker', 'bumgore']);
+    expect(normalizeList(['SW', 'sw', 'IT'], 'category')).toEqual(['SW', 'sw', 'IT']);
+  });
+
+  it('clearFilters keeps query, tab, mode, sort and synonym options', () => {
+    const state = makeState({
+      mode: 'rag',
+      q: 'HBM',
+      source_type: 'news',
+      media: ['zdnet'],
+      category: ['반도체'],
+      date_from: '2026-11-01',
+      has_summary: true,
+      sort: 'oldest',
+      expand_synonyms: false,
+      page: 3,
+    });
+    expect(countActiveFilters(state)).toBe(4);
+    const cleared = clearFilters(state);
+    expect(countActiveFilters(cleared)).toBe(0);
+    expect(cleared).toMatchObject({ mode: 'rag', q: 'HBM', source_type: 'news', sort: 'oldest', expand_synonyms: false, page: 1 });
+  });
+
+  it('areSearchStatesEqual compares canonical forms', () => {
+    expect(areSearchStatesEqual(makeState({ media: ['ZDNET'] }), makeState({ media: ['zdnet'] }))).toBe(true);
+    expect(areSearchStatesEqual(makeState({ q: 'a' }), makeState({ q: 'b' }))).toBe(false);
+  });
+});
+
+describe('useSearchState (URL two-way sync)', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('initializes from the URL and canonicalizes it', () => {
+    window.history.replaceState(null, '', '/?page=1&q=HBM&source_type=bogus&twitter_user=@SemiAnalysis_');
+    const { result } = renderHook(() => useSearchState());
+    expect(result.current.state).toMatchObject({ q: 'HBM', source_type: 'all', twitter_user: ['semianalysis_'], page: 1 });
+    expect(window.location.search).toBe('?q=HBM&twitter_user=semianalysis_');
+  });
+
+  it('pushes history entries on update and restores state on popstate', () => {
+    const { result } = renderHook(() => useSearchState());
+    const initialLength = window.history.length;
+
+    act(() => {
+      result.current.update({ q: '엔비디아', source_type: 'telegram' });
+    });
+    expect(new URLSearchParams(window.location.search).get('q')).toBe('엔비디아');
+    expect(window.location.search).toContain('source_type=telegram');
+    expect(window.history.length).toBe(initialLength + 1);
+
+    act(() => {
+      result.current.update({ page: 2 }, { replace: true });
+    });
+    expect(window.history.length).toBe(initialLength + 1);
+    expect(result.current.state.page).toBe(2);
+
+    // Simulate the browser Back button landing on an earlier URL.
+    act(() => {
+      window.history.replaceState(null, '', '/?mode=rag&q=DRAM&telegram_channel=bumgore');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(result.current.state).toMatchObject({ mode: 'rag', q: 'DRAM', telegram_channel: ['bumgore'], page: 1 });
+  });
+
+  it('does not push a new entry for a no-op update', () => {
+    const { result } = renderHook(() => useSearchState());
+    const before = window.history.length;
+    act(() => {
+      result.current.update({ q: '' });
+    });
+    expect(window.history.length).toBe(before);
+  });
+});

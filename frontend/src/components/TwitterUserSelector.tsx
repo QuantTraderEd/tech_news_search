@@ -1,0 +1,86 @@
+import { AtSign } from 'lucide-react';
+import { useMemo } from 'react';
+
+import type { TwitterUserStat } from '../types/search';
+import { twitterGroupLabel } from '../utils/sources';
+import { Chip } from './Chip';
+import { MultiSelectDropdown, type MultiSelectOption } from './MultiSelectDropdown';
+
+export interface TwitterUserSelectorProps {
+  users: TwitterUserStat[] | null;
+  selected: string[];
+  onChange: (next: string[]) => void;
+  /** `full`: quick chips + dropdown (X tab). `compact`: dropdown only (전체 통합 tab). */
+  variant?: 'full' | 'compact';
+  quickCount?: number;
+}
+
+/** X(@handle) filter: top-frequency quick chips + live-search multi-select with 1차/2차 group bulk select. */
+export function TwitterUserSelector({ users, selected, onChange, variant = 'full', quickCount = 8 }: TwitterUserSelectorProps) {
+  const sorted = useMemo(() => [...(users ?? [])].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)), [users]);
+
+  const options: MultiSelectOption[] = useMemo(
+    () =>
+      sorted.map((u) => ({
+        value: u.source,
+        label: u.label.startsWith('@') ? u.label : `@${u.label}`,
+        count: u.count,
+        tag: twitterGroupLabel(u.group) ?? undefined,
+      })),
+    [sorted],
+  );
+
+  const bulkActions = useMemo(
+    () => [
+      { label: '1차 그룹', values: sorted.filter((u) => u.group === '1st').map((u) => u.source) },
+      { label: '2차 그룹', values: sorted.filter((u) => u.group === '2nd').map((u) => u.source) },
+    ],
+    [sorted],
+  );
+
+  const dropdown = (
+    <MultiSelectDropdown
+      label={variant === 'compact' ? '𝕏 사용자' : '계정 검색'}
+      icon={variant === 'compact' ? undefined : <AtSign className="size-4" aria-hidden />}
+      options={options}
+      selected={selected}
+      onChange={onChange}
+      searchPlaceholder="@handle 검색 (예: SemiAnalysis)"
+      bulkActions={bulkActions}
+      emptyText={users === null ? '계정 목록을 불러오는 중…' : '일치하는 계정이 없습니다.'}
+    />
+  );
+
+  if (variant === 'compact') return dropdown;
+
+  const quick = sorted.slice(0, quickCount);
+  const quickSet = new Set(quick.map((u) => u.source));
+  const extraSelected = sorted.filter((u) => selected.includes(u.source) && !quickSet.has(u.source));
+  const toggle = (source: string) =>
+    onChange(selected.includes(source) ? selected.filter((s) => s !== source) : [...selected, source]);
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="w-10 shrink-0 text-xs font-semibold text-slate-500">계정</span>
+      <Chip active={selected.length === 0} onClick={() => onChange([])} activeClassName="bg-slate-900 text-white ring-slate-900">
+        전체
+      </Chip>
+      {[...quick, ...extraSelected].map((u) => (
+        <Chip
+          key={u.source}
+          active={selected.includes(u.source)}
+          onClick={() => toggle(u.source)}
+          count={u.count}
+          activeClassName="bg-slate-900 text-white ring-slate-900"
+          title={twitterGroupLabel(u.group) ?? undefined}
+        >
+          {u.label.startsWith('@') ? u.label : `@${u.label}`}
+        </Chip>
+      ))}
+      {users === null && <span className="text-xs text-slate-400">계정 목록을 불러오는 중…</span>}
+      {dropdown}
+    </div>
+  );
+}
+
+export default TwitterUserSelector;
