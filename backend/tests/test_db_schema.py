@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from app.config import (
+    TELEGRAM_CHANNEL_META,
     get_settings,
     resolve_news_source,
     resolve_telegram_source,
@@ -127,6 +128,14 @@ def test_source_resolution_helpers() -> None:
         "bumgore",
     )
     assert resolve_telegram_source("fresh_channel") == ("fresh_channel", "@fresh_channel", "fresh_channel")
+    assert resolve_telegram_source("Badonions") == ("badonions", "나쁜양파 (@Badonions)", "Badonions")
+    assert resolve_telegram_source("@valjuman") == ("valjuman", "지엘리서치 (@valjuman)", "valjuman")
+
+
+def test_telegram_channel_meta_keys_match_lowercase_handles() -> None:
+    for key, (canonical, label) in TELEGRAM_CHANNEL_META.items():
+        assert key == canonical.lower()
+        assert label.endswith(f"(@{canonical})")
 
 
 def test_init_db_creates_schema_wal_triggers_and_is_idempotent(tmp_path: Path) -> None:
