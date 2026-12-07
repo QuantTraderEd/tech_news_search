@@ -333,6 +333,8 @@ export async function streamRagAnswer(
       cited_count: json.cited_count,
       model: json.model,
       elapsed_ms: json.elapsed_ms,
+      finish_reason: json.finish_reason ?? null,
+      truncated: json.truncated === true,
     };
     handlers.onDone?.(result.done);
     return result;

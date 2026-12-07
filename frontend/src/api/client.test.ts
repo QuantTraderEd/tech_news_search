@@ -219,6 +219,34 @@ describe('streamRagAnswer', () => {
     expect(result.done).toBeNull();
   });
 
+  it('passes truncation info from SSE done events and the JSON fallback', async () => {
+    fetchMock.mockResolvedValueOnce(
+      sseResponse(
+        `event: delta\ndata: {"text":"장기 평균(약 5"}\n\n` +
+          `event: done\ndata: {"cited_indices":[],"cited_count":0,"model":"m","elapsed_ms":1,"finish_reason":"MAX_TOKENS","truncated":true}\n\n`,
+      ),
+    );
+    const streamed = await streamRagAnswer({ question: 'x' });
+    expect(streamed.done).toMatchObject({ finish_reason: 'MAX_TOKENS', truncated: true });
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        question: 'x',
+        answer: '부분 답변',
+        references: [],
+        expanded_keywords: [],
+        retrieved_count: 0,
+        cited_count: 0,
+        model: 'm',
+        elapsed_ms: 1,
+        finish_reason: 'MAX_TOKENS',
+        truncated: true,
+      }),
+    );
+    const fallback = await streamRagAnswer({ question: 'x' });
+    expect(fallback.done).toMatchObject({ finish_reason: 'MAX_TOKENS', truncated: true });
+  });
+
   it('rejects with ApiError on HTTP errors before streaming', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ detail: 'question must not be empty.' }, 422));
     await expect(streamRagAnswer({ question: ' ' })).rejects.toMatchObject({ status: 422, detail: 'question must not be empty.' });

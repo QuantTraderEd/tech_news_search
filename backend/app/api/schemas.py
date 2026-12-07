@@ -209,3 +209,7 @@ class RagAskResponse(BaseModel):
     cited_count: int
     model: str
     elapsed_ms: float
+    # Gemini finish reason ("STOP", "MAX_TOKENS", ...); null when unknown.
+    finish_reason: str | None = None
+    # True when generation ended abnormally and the answer may be cut off.
+    truncated: bool = False

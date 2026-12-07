@@ -236,6 +236,9 @@ export function parseRagStreamEvent(message: SseMessage): RagStreamEvent | null 
         cited_count: toNumber(payload.cited_count, indices.length),
         model: typeof payload.model === 'string' ? payload.model : '',
         elapsed_ms: toNumber(payload.elapsed_ms),
+        finish_reason: typeof payload.finish_reason === 'string' && payload.finish_reason ? payload.finish_reason : null,
+        // Missing field (older backend) → treated as a normal finish.
+        truncated: payload.truncated === true,
       };
       return { event: 'done', data };
     }

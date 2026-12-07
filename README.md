@@ -330,7 +330,7 @@ API_PORT=18080 WEB_PORT=15173 docker compose up -d   # 호스트 포트 변경
 
 - **DB**: 호스트 `./data`를 `/app/data`에 마운트해 로컬 개발과 **같은 `news_search.db`** 를 사용합니다 (`STORAGE_MODE=local`).
   엔트리포인트가 `./data` 디렉토리 **소유자 UID/GID로 권한을 낮춰** 실행하므로 `-wal`/`-shm` 파일이 root 소유로 남지 않습니다.
-- **환경변수**: `GEMINI_API_KEY`, `GEMINI_EMBEDDING_MODEL`, `GEMINI_RAG_MODEL`, `GCS_*`, `SYNC_API_TOKEN`, `APP_ACCESS_TOKEN`, `CORS_ORIGINS`는 셸 또는 루트 `.env`의 값을 그대로 넘기며, 없으면 `config.py` 기본값을 씁니다.
+- **환경변수**: `GEMINI_API_KEY`, `GEMINI_EMBEDDING_MODEL`, `GEMINI_RAG_MODEL`, `GEMINI_RAG_MAX_OUTPUT_TOKENS`, `GEMINI_RAG_THINKING_LEVEL`, `GCS_*`, `SYNC_API_TOKEN`, `APP_ACCESS_TOKEN`, `CORS_ORIGINS`는 셸 또는 루트 `.env`의 값을 그대로 넘기며, 없으면 `config.py` 기본값을 씁니다.
   컨테이너에서는 `~/tech_news_summary_mcp/config.json` 키 폴백을 쓸 수 없으므로 RAG를 쓰려면 `GEMINI_API_KEY`를 설정하세요.
 - **로컬 수집 폴더 / GCS 인증 (선택)**: `docker-compose.yml`의 `volumes` 주석을 해제하면 수집 폴더(읽기 전용)와 gcloud ADC 자격증명을 마운트할 수 있습니다. 마운트하지 않아도 기동에는 문제가 없습니다.
 - **컨테이너에서 CLI 동기화**: 엔트리포인트(권한 하향)를 거치도록 `run`을 사용하세요.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -386,6 +387,8 @@ def test_rag_api_json_sse_stream_zero_results_auth_and_sync_embed(tmp_path: Path
         assert data["references"][0]["url"] == "https://t.me/bumgore/55036"
         assert data["references"][0]["cited"] is True
         assert "DRAM" in data["references"][0]["relevant_text"]
+        assert data["truncated"] is False
+        assert data["finish_reason"] is None
 
         # 2. SSE streaming RAG query
         sse_res = client.post(
@@ -401,6 +404,7 @@ def test_rag_api_json_sse_stream_zero_results_auth_and_sync_embed(tmp_path: Path
         assert "event: delta" in body
         assert "event: done" in body
         assert '"cited_indices": [1]' in body
+        assert '"truncated": false' in body
 
         # 3. Zero-result filter short-circuits cleanly without error
         empty_res = client.post(
@@ -449,3 +453,158 @@ def test_embedder_omits_auto_truncate_for_developer_api_mode(tmp_path: Path) -> 
     assert getattr(captured["config"], "auto_truncate") is None
     assert getattr(captured["config"], "task_type") == "RETRIEVAL_QUERY"
     assert getattr(captured["config"], "output_dimensionality") == 8
+
+
+# ---------------------------------------------------------------------------------------------
+# Generation config & truncation detection (doc/ANALYSIS_RAG_ANSWER_TRUNCATION_20261207.md)
+# ---------------------------------------------------------------------------------------------
+
+
+def _fake_chunk(text: str | None, finish_reason=None, usage: dict | None = None) -> SimpleNamespace:
+    candidates = [SimpleNamespace(finish_reason=finish_reason)] if finish_reason is not None else []
+    return SimpleNamespace(
+        text=text,
+        candidates=candidates,
+        usage_metadata=SimpleNamespace(**usage) if usage else None,
+    )
+
+
+class _FakeGenModels:
+    """Fake `client.models` for generation: records configs, replays canned chunks."""
+
+    def __init__(self, chunks: list[SimpleNamespace]) -> None:
+        self.chunks = chunks
+        self.configs: list[object] = []
+
+    def generate_content_stream(self, *, model, contents, config):
+        self.configs.append(config)
+        return iter(self.chunks)
+
+    def generate_content(self, *, model, contents, config):
+        self.configs.append(config)
+        last = self.chunks[-1]
+        text = "".join(c.text or "" for c in self.chunks)
+        return SimpleNamespace(text=text, candidates=last.candidates, usage_metadata=last.usage_metadata)
+
+
+def _rag_with_fake_client(tmp_path: Path, chunks: list[SimpleNamespace], **settings_overrides):
+    overrides = {"gemini_rag_max_output_tokens": 8192, "gemini_rag_thinking_level": "low", **settings_overrides}
+    cfg = replace(_seed_rag_db(tmp_path), **overrides)
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    embedder.embed_pending()
+    models = _FakeGenModels(chunks)
+    rag = RagService(settings=cfg, embedder=embedder, genai_client=SimpleNamespace(models=models))
+    return rag, models
+
+
+_USAGE = {"prompt_token_count": 5640, "thoughts_token_count": 1338, "candidates_token_count": 706}
+
+
+def test_rag_generation_config_uses_settings_output_cap_and_thinking_level(tmp_path: Path) -> None:
+    from google.genai import types
+
+    chunks = [_fake_chunk("### 요약\n- 강세 [1]", types.FinishReason.STOP, _USAGE)]
+    rag, models = _rag_with_fake_client(tmp_path, chunks)
+    list(rag.ask_stream("DRAM 가격 추이 및 분석", top_k=3))
+
+    config = models.configs[0]
+    assert config.max_output_tokens == 8192
+    assert config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+
+    # Empty thinking level -> no thinking_config (model default)
+    rag_default, models_default = _rag_with_fake_client(
+        tmp_path / "default", chunks, gemini_rag_thinking_level=None, gemini_rag_max_output_tokens=4096
+    )
+    rag_default.ask("DRAM 가격 추이 및 분석", top_k=3)
+    assert models_default.configs[0].max_output_tokens == 4096
+    assert models_default.configs[0].thinking_config is None
+
+
+def test_rag_stream_done_flags_max_tokens_truncation(tmp_path: Path, caplog) -> None:
+    from google.genai import types
+
+    chunks = [
+        _fake_chunk("### DRAM 가격\n- 계약가 상승 [1]"),
+        _fake_chunk(" 및 장기 역사적 평균(약 5", types.FinishReason.MAX_TOKENS, _USAGE),
+    ]
+    rag, _ = _rag_with_fake_client(tmp_path, chunks)
+    with caplog.at_level("WARNING", logger="app.rag.service"):
+        events = list(rag.ask_stream("DRAM 가격 추이 및 분석", top_k=3))
+
+    names = [name for name, _ in events]
+    assert names[0] == "references" and names[-1] == "done"
+    done = events[-1][1]
+    assert done["finish_reason"] == "MAX_TOKENS"
+    assert done["truncated"] is True
+    assert done["cited_indices"] == [1]
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any("MAX_TOKENS" in msg and "thoughts_tokens=1338" in msg for msg in messages)
+
+
+def test_rag_stream_done_reports_normal_stop(tmp_path: Path, caplog) -> None:
+    from google.genai import types
+
+    chunks = [_fake_chunk("### 요약\n"), _fake_chunk("- 수급 타이트 [1].", types.FinishReason.STOP, _USAGE)]
+    rag, _ = _rag_with_fake_client(tmp_path, chunks)
+    with caplog.at_level("WARNING", logger="app.rag.service"):
+        done = list(rag.ask_stream("DRAM 가격 추이 및 분석", top_k=3))[-1][1]
+
+    assert done["finish_reason"] == "STOP"
+    assert done["truncated"] is False
+    assert not caplog.records
+
+
+def test_rag_ask_json_reports_truncation_and_injected_generators_stay_untruncated(tmp_path: Path) -> None:
+    from google.genai import types
+
+    chunks = [_fake_chunk("### 요약\n- 강세 [1] 그리고", types.FinishReason.MAX_TOKENS, _USAGE)]
+    rag, _ = _rag_with_fake_client(tmp_path, chunks)
+    res = rag.ask("DRAM 가격 추이 및 분석", top_k=3)
+    assert res.finish_reason == "MAX_TOKENS"
+    assert res.truncated is True
+    assert res.to_dict()["truncated"] is True
+
+    # Injected text-only generators carry no finish reason -> never flagged as truncated.
+    cfg = _seed_rag_db(tmp_path / "injected")
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    embedder.embed_pending()
+    injected = RagService(settings=cfg, embedder=embedder, stream_fn=lambda s, u: iter(["답변 [1]"]))
+    done = list(injected.ask_stream("DRAM 가격 추이 및 분석", top_k=3))[-1][1]
+    assert done["finish_reason"] is None
+    assert done["truncated"] is False
+
+
+def test_rag_ask_raises_with_finish_reason_when_thinking_consumes_whole_budget(tmp_path: Path) -> None:
+    from google.genai import types
+
+    rag, _ = _rag_with_fake_client(tmp_path, [_fake_chunk(None, types.FinishReason.MAX_TOKENS, _USAGE)])
+    try:
+        rag.ask("DRAM 가격 추이 및 분석", top_k=3)
+    except RuntimeError as exc:
+        assert "MAX_TOKENS" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError for an empty MAX_TOKENS response")
+
+
+def test_settings_parse_rag_output_tokens_and_thinking_level(monkeypatch) -> None:
+    import pytest
+
+    monkeypatch.delenv("GEMINI_RAG_MAX_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("GEMINI_RAG_THINKING_LEVEL", raising=False)
+    cfg = get_settings()
+    assert cfg.gemini_rag_max_output_tokens == 8192
+    assert cfg.gemini_rag_thinking_level == "low"
+
+    monkeypatch.setenv("GEMINI_RAG_MAX_OUTPUT_TOKENS", "4096")
+    monkeypatch.setenv("GEMINI_RAG_THINKING_LEVEL", " HIGH ")
+    cfg = get_settings()
+    assert cfg.gemini_rag_max_output_tokens == 4096
+    assert cfg.gemini_rag_thinking_level == "high"
+
+    for model_default in ("", "default"):
+        monkeypatch.setenv("GEMINI_RAG_THINKING_LEVEL", model_default)
+        assert get_settings().gemini_rag_thinking_level is None
+
+    monkeypatch.setenv("GEMINI_RAG_THINKING_LEVEL", "turbo")
+    with pytest.raises(ValueError, match="GEMINI_RAG_THINKING_LEVEL"):
+        get_settings()
