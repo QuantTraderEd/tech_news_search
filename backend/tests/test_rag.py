@@ -608,3 +608,113 @@ def test_settings_parse_rag_output_tokens_and_thinking_level(monkeypatch) -> Non
     monkeypatch.setenv("GEMINI_RAG_THINKING_LEVEL", "turbo")
     with pytest.raises(ValueError, match="GEMINI_RAG_THINKING_LEVEL"):
         get_settings()
+
+
+# ---------------------------------------------------------------------------------------------
+# Per-request RAG summary log
+# ---------------------------------------------------------------------------------------------
+
+
+def _rag_summaries(caplog) -> list[tuple[str, str]]:
+    return [
+        (rec.levelname, rec.getMessage())
+        for rec in caplog.records
+        if rec.name == "app.rag.service" and rec.getMessage().startswith("RAG request:")
+    ]
+
+
+def test_rag_summary_log_for_completed_stream(tmp_path: Path, caplog) -> None:
+    from google.genai import types
+
+    chunks = [_fake_chunk("### 요약\n"), _fake_chunk("- 수급 타이트 [1].", types.FinishReason.STOP, _USAGE)]
+    rag, _ = _rag_with_fake_client(tmp_path, chunks)
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        list(rag.ask_stream("DRAM 가격 추이 및 분석", top_k=3))
+
+    [(level, msg)] = _rag_summaries(caplog)
+    assert level == "INFO"
+    for part in (
+        "status=ok",
+        "mode=stream",
+        "finish_reason=STOP",
+        "truncated=False",
+        "docs=3",
+        "cited=1",
+        f"answer_chars={len('### 요약\n- 수급 타이트 [1].')}",
+        "prompt_tokens=5640",
+        "thoughts_tokens=1338",
+        "output_tokens=706",
+        "thinking_level=low",
+        "max_output_tokens=8192",
+        "question='DRAM 가격 추이 및 분석'",
+    ):
+        assert part in msg, part
+    assert "first_delta_ms=None" not in msg and "retrieve_ms=None" not in msg
+
+
+def test_rag_summary_log_for_mid_stream_error_and_client_abort(tmp_path: Path, caplog) -> None:
+    def failing_stream(sys_p: str, usr_p: str):
+        yield "부분 답변"
+        raise RuntimeError("quota exceeded")
+
+    cfg = _seed_rag_db(tmp_path)
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    embedder.embed_pending()
+
+    rag = RagService(settings=cfg, embedder=embedder, stream_fn=failing_stream)
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        events = []
+        try:
+            for event in rag.ask_stream("DRAM 가격 추이 및 분석", top_k=3):
+                events.append(event)
+        except RuntimeError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("stream error must propagate to the SSE route")
+    assert [name for name, _ in events] == ["references", "delta"]
+    [(level, msg)] = _rag_summaries(caplog)
+    assert level == "ERROR"
+    assert "status=error" in msg and "error=RuntimeError: quota exceeded" in msg and "answer_chars=5" in msg
+
+    caplog.clear()
+    rag = RagService(settings=cfg, embedder=embedder, stream_fn=lambda s, u: iter(["첫 조각", "두번째"]))
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        gen = rag.ask_stream("DRAM 가격 추이 및 분석", top_k=3)
+        assert next(gen)[0] == "references"
+        assert next(gen)[0] == "delta"
+        gen.close()  # client disconnected / pressed stop
+    [(level, msg)] = _rag_summaries(caplog)
+    assert level == "INFO"
+    assert "status=aborted" in msg and f"answer_chars={len('첫 조각')}" in msg
+
+
+def test_rag_summary_log_for_json_mode_and_no_docs(tmp_path: Path, caplog) -> None:
+    from google.genai import types
+
+    rag, _ = _rag_with_fake_client(tmp_path, [_fake_chunk("답변 [1]", types.FinishReason.MAX_TOKENS, _USAGE)])
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        rag.ask("DRAM 가격 추이 및 분석", top_k=3)
+        empty = rag.ask(
+            "DRAM 가격 추이",
+            filters=SearchFilters(date_from="2020-01-01", date_to="2020-01-02"),
+            top_k=3,
+        )
+    assert empty.retrieved_count == 0
+    summaries = _rag_summaries(caplog)
+    assert [level for level, _ in summaries] == ["WARNING", "INFO"]
+    assert "status=ok mode=json finish_reason=MAX_TOKENS truncated=True" in summaries[0][1]
+    assert "status=no_docs mode=json" in summaries[1][1] and "docs=0" in summaries[1][1]
+
+
+def test_configure_app_logging_is_idempotent() -> None:
+    import logging
+
+    from app.main import configure_app_logging
+
+    configure_app_logging()
+    configure_app_logging()
+    app_logger = logging.getLogger("app")
+    handlers = [h for h in app_logger.handlers if getattr(h, "_tech_news_app_handler", False)]
+    assert len(handlers) == 1
+    assert app_logger.getEffectiveLevel() <= logging.INFO
+    assert app_logger.propagate is True
