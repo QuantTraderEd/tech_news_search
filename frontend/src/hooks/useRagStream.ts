@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { ApiError, isAbortError, streamRagAnswer } from '../api/client';
 import type { RagAskRequest, RagReference } from '../types/search';
+import { incompleteReasonFromDone, type RagIncompleteReason } from '../utils/rag';
 
 export type RagStatus = 'retrieving' | 'streaming' | 'done' | 'error' | 'aborted';
 
@@ -23,6 +24,10 @@ export interface RagSession {
   citedIndices: number[];
   model: string | null;
   elapsedMs: number | null;
+  /** Gemini finish reason from the `done` event ("STOP", "MAX_TOKENS", ...). */
+  finishReason: string | null;
+  /** Set when a `done` session's answer may be cut off (null = finished normally). */
+  incomplete: RagIncompleteReason | null;
   error: string | null;
   authError: boolean;
   startedAt: number;
@@ -42,6 +47,8 @@ function createSession(key: string, question: string): RagSession {
     citedIndices: [],
     model: null,
     elapsedMs: null,
+    finishReason: null,
+    incomplete: null,
     error: null,
     authError: false,
     startedAt: Date.now(),
@@ -104,6 +111,8 @@ export function useRagStream(): UseRagStreamResult {
               citedIndices: data.cited_indices,
               model: data.model || null,
               elapsedMs: data.elapsed_ms,
+              finishReason: data.finish_reason,
+              incomplete: incompleteReasonFromDone(data),
             }),
           onError: (data) => apply({ status: 'error', error: data.detail }),
         },
@@ -119,8 +128,10 @@ export function useRagStream(): UseRagStreamResult {
             apply({ status: 'error', error: 'RAG 스트림이 응답 없이 종료되었습니다. 백엔드 로그를 확인해 주세요.' });
             return;
           }
-          apply({ status: 'done' });
-          remember(current);
+          // A stream that closed without `done` (proxy timeout, dropped connection) is not a full answer.
+          apply({ status: 'done', incomplete: result.done ? current.incomplete : 'disconnected' });
+          // Only cache complete answers so Back / Forward never restores a cut-off report.
+          if (!current.incomplete) remember(current);
         })
         .catch((error: unknown) => {
           if (isAbortError(error)) return;

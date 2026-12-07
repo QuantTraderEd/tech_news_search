@@ -284,6 +284,10 @@ export interface RagAskResponse {
   cited_count: number;
   model: string;
   elapsed_ms: number;
+  /** Gemini finish reason ("STOP", "MAX_TOKENS", ...); null/absent when unknown (older backends). */
+  finish_reason?: string | null;
+  /** True when generation ended abnormally and the answer may be cut off. */
+  truncated?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -303,12 +307,16 @@ export interface RagStreamDeltaData {
   text: string;
 }
 
-/** `event: done` — final citation summary. */
+/** `event: done` — final citation summary + how generation ended. */
 export interface RagStreamDoneData {
   cited_indices: number[];
   cited_count: number;
   model: string;
   elapsed_ms: number;
+  /** Gemini finish reason ("STOP", "MAX_TOKENS", ...); null when the backend did not report one. */
+  finish_reason: string | null;
+  /** True when generation ended abnormally (e.g. output token limit) and the answer may be cut off. */
+  truncated: boolean;
 }
 
 /** `event: error` — generation / configuration failure. */

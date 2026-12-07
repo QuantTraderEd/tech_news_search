@@ -129,7 +129,28 @@ describe('parseRagStreamEvent', () => {
       });
     }
     expect(delta).toEqual({ event: 'delta', data: { text: '### 핵심 추이\n- DRAM 계약가 상승 [1]' } });
-    expect(done).toEqual({ event: 'done', data: { cited_indices: [1], cited_count: 1, model: 'gemini-3.8-flash', elapsed_ms: 1234.5 } });
+    // No finish_reason / truncated in the payload (older backend) → treated as a normal finish.
+    expect(done).toEqual({
+      event: 'done',
+      data: { cited_indices: [1], cited_count: 1, model: 'gemini-3.8-flash', elapsed_ms: 1234.5, finish_reason: null, truncated: false },
+    });
+  });
+
+  it('decodes finish_reason / truncated from done events', () => {
+    const truncated = parseRagStreamEvent({
+      event: 'done',
+      data: '{"cited_indices":[2],"cited_count":1,"model":"m","elapsed_ms":10,"finish_reason":"MAX_TOKENS","truncated":true}',
+      id: null,
+    });
+    expect(truncated).toEqual({
+      event: 'done',
+      data: { cited_indices: [2], cited_count: 1, model: 'm', elapsed_ms: 10, finish_reason: 'MAX_TOKENS', truncated: true },
+    });
+    const normal = parseRagStreamEvent({ event: 'done', data: '{"finish_reason":"STOP","truncated":false}', id: null });
+    expect(normal?.event === 'done' && normal.data).toMatchObject({ finish_reason: 'STOP', truncated: false });
+    // Non-boolean truncated values are never treated as truncation.
+    const odd = parseRagStreamEvent({ event: 'done', data: '{"finish_reason":"","truncated":"yes"}', id: null });
+    expect(odd?.event === 'done' && odd.data).toMatchObject({ finish_reason: null, truncated: false });
   });
 
   it('decodes error events with a fallback message', () => {

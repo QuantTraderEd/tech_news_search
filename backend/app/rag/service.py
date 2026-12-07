@@ -28,6 +28,12 @@ _SYSTEM_INSTRUCTION = """당신은 반도체·AI·글로벌 테크 산업 전문
 5. 참고 문서들의 정보가 질문에 완벽히 답하기 부족하면 부족한 범위를 솔직하게 명시하세요."""
 
 
+_NO_DOCS_MESSAGE = (
+    "현재 선택된 출처 및 기간 필터 조건에서 질문과 관련된 수집 문서를 찾지 못했습니다. "
+    "기간을 넓히거나 다른 키워드로 다시 질문해 보세요."
+)
+
+
 class RagNotConfiguredError(RuntimeError):
     """Raised when Gemini generation credentials are missing."""
 
@@ -84,6 +90,10 @@ class RagAnswer:
     cited_count: int
     model: str
     elapsed_ms: float
+    # Gemini finish reason (e.g. "STOP", "MAX_TOKENS"); None when unknown (injected generators).
+    finish_reason: str | None = None
+    # True when generation ended abnormally, i.e. the answer may be cut off.
+    truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,7 +105,60 @@ class RagAnswer:
             "cited_count": self.cited_count,
             "model": self.model,
             "elapsed_ms": self.elapsed_ms,
+            "finish_reason": self.finish_reason,
+            "truncated": self.truncated,
         }
+
+
+# Finish reasons meaning the model completed its answer normally.
+_NORMAL_FINISH_REASONS = frozenset({"STOP", "FINISH_REASON_UNSPECIFIED"})
+
+
+@dataclass
+class GenerationOutcome:
+    """Finish reason + token usage captured from a Gemini response (filled in while streaming)."""
+
+    finish_reason: str | None = None
+    prompt_tokens: int | None = None
+    thoughts_tokens: int | None = None
+    output_tokens: int | None = None
+
+    @property
+    def truncated(self) -> bool:
+        return self.finish_reason is not None and self.finish_reason not in _NORMAL_FINISH_REASONS
+
+    def update_from(self, response: Any) -> None:
+        """Record finish_reason / usage_metadata from a response or stream chunk when present."""
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            reason = getattr(candidates[0], "finish_reason", None)
+            if reason is not None:
+                self.finish_reason = getattr(reason, "name", None) or str(reason)
+        usage = getattr(response, "usage_metadata", None)
+        if usage is not None:
+            self.prompt_tokens = getattr(usage, "prompt_token_count", None)
+            self.thoughts_tokens = getattr(usage, "thoughts_token_count", None)
+            self.output_tokens = getattr(usage, "candidates_token_count", None)
+
+
+@dataclass
+class RagRequestLog:
+    """Per-request summary written as one log line when a RAG request finishes (any outcome)."""
+
+    mode: str  # "stream" | "json"
+    question: str
+    started: float
+    status: str = "running"  # ok | no_docs | aborted | error
+    retrieve_ms: float | None = None
+    retrieved_count: int = 0
+    cited_count: int = 0
+    answer_chars: int = 0
+    first_delta_ms: float | None = None
+    outcome: GenerationOutcome = field(default_factory=GenerationOutcome)
+    error: BaseException | None = None
+
+    def ms_since_start(self) -> float:
+        return round((time.perf_counter() - self.started) * 1000.0, 1)
 
 
 def extract_cited_indices(answer_text: str, max_index: int) -> list[int]:
@@ -188,28 +251,77 @@ class RagService:
             self._genai_client = genai.Client(api_key=api_key)
         return self._genai_client
 
-    def _generate_answer(self, system_instruction: str, user_prompt: str) -> str:
+    def _generation_config(self, system_instruction: str) -> Any:
+        """Gemini config shared by streaming and non-streaming RAG generation."""
+        from google.genai import types
+
+        thinking_config = None
+        if self.settings.gemini_rag_thinking_level:
+            thinking_config = types.ThinkingConfig(thinking_level=self.settings.gemini_rag_thinking_level.upper())
+        return types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.2,
+            # Thinking tokens count toward this cap (2048 used to cut answers off mid-sentence).
+            max_output_tokens=self.settings.gemini_rag_max_output_tokens,
+            thinking_config=thinking_config,
+        )
+
+    def _log_request(self, log: RagRequestLog) -> None:
+        """One summary line per RAG request: ERROR on failure, WARNING when cut off, INFO otherwise."""
+        outcome = log.outcome
+        if log.status == "error":
+            level = logging.ERROR
+        elif outcome.truncated:
+            level = logging.WARNING
+        else:
+            level = logging.INFO
+        logger.log(
+            level,
+            "RAG request: status=%s mode=%s finish_reason=%s truncated=%s docs=%d cited=%d answer_chars=%d "
+            "prompt_tokens=%s thoughts_tokens=%s output_tokens=%s retrieve_ms=%s first_delta_ms=%s elapsed_ms=%s "
+            "model=%s thinking_level=%s max_output_tokens=%s%s question=%r",
+            log.status,
+            log.mode,
+            outcome.finish_reason,
+            outcome.truncated,
+            log.retrieved_count,
+            log.cited_count,
+            log.answer_chars,
+            outcome.prompt_tokens,
+            outcome.thoughts_tokens,
+            outcome.output_tokens,
+            log.retrieve_ms,
+            log.first_delta_ms,
+            log.ms_since_start(),
+            self.settings.gemini_rag_model,
+            self.settings.gemini_rag_thinking_level or "model-default",
+            self.settings.gemini_rag_max_output_tokens,
+            f" error={type(log.error).__name__}: {log.error}" if log.error is not None else "",
+            log.question[:120],
+            exc_info=log.error if log.status == "error" else None,
+        )
+
+    def _generate_answer(self, system_instruction: str, user_prompt: str, outcome: GenerationOutcome) -> str:
         if self._generate_fn is not None:
             return self._generate_fn(system_instruction, user_prompt)
-
-        from google.genai import types
 
         client = self._get_client()
         response = client.models.generate_content(
             model=self.settings.gemini_rag_model,
             contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=0.2,
-                max_output_tokens=2048,
-            ),
+            config=self._generation_config(system_instruction),
         )
+        outcome.update_from(response)
         text = getattr(response, "text", None)
         if not text:
-            raise RuntimeError("Gemini API returned an empty RAG response.")
+            reason = f" (finish_reason={outcome.finish_reason})" if outcome.finish_reason else ""
+            raise RuntimeError(f"Gemini API returned an empty RAG response{reason}.")
         return text.strip()
 
-    def _stream_answer_chunks(self, system_instruction: str, user_prompt: str) -> Iterator[str]:
+    def _stream_answer_chunks(
+        self, system_instruction: str, user_prompt: str, outcome: GenerationOutcome
+    ) -> Iterator[str]:
+        """Yield answer text pieces; `outcome` holds the finish reason once the iterator is exhausted."""
         if self._stream_fn is not None:
             yield from self._stream_fn(system_instruction, user_prompt)
             return
@@ -218,19 +330,15 @@ class RagService:
             yield self._generate_fn(system_instruction, user_prompt)
             return
 
-        from google.genai import types
-
         client = self._get_client()
         stream = client.models.generate_content_stream(
             model=self.settings.gemini_rag_model,
             contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=0.2,
-                max_output_tokens=2048,
-            ),
+            config=self._generation_config(system_instruction),
         )
         for chunk in stream:
+            # finish_reason / usage arrive on the last chunk: keep the latest values seen.
+            outcome.update_from(chunk)
             piece = getattr(chunk, "text", None)
             if piece:
                 yield piece
@@ -248,41 +356,54 @@ class RagService:
         if not cleaned_q:
             raise ValueError("질문(question)을 입력해 주세요.")
 
-        docs, expanded_keywords = self.retriever.retrieve(
-            cleaned_q,
-            filters=filters,
-            top_k=top_k,
-        )
+        log = RagRequestLog(mode="json", question=cleaned_q, started=started)
+        try:
+            docs, expanded_keywords = self.retriever.retrieve(
+                cleaned_q,
+                filters=filters,
+                top_k=top_k,
+            )
+            log.retrieve_ms = log.ms_since_start()
+            log.retrieved_count = len(docs)
 
-        if not docs:
-            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            if not docs:
+                log.status = "no_docs"
+                return RagAnswer(
+                    question=cleaned_q,
+                    answer=_NO_DOCS_MESSAGE,
+                    references=[],
+                    expanded_keywords=expanded_keywords,
+                    retrieved_count=0,
+                    cited_count=0,
+                    model=self.settings.gemini_rag_model,
+                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                )
+
+            user_prompt = _build_user_prompt(cleaned_q, docs)
+            answer_text = self._generate_answer(_SYSTEM_INSTRUCTION, user_prompt, log.outcome)
+            cited_list = extract_cited_indices(answer_text, len(docs))
+            references = _docs_to_references(docs, set(cited_list))
+            log.answer_chars = len(answer_text)
+            log.cited_count = len(cited_list)
+            log.status = "ok"
+
             return RagAnswer(
                 question=cleaned_q,
-                answer="현재 선택된 출처 및 기간 필터 조건에서 질문과 관련된 수집 문서를 찾지 못했습니다. 기간을 넓히거나 다른 키워드로 다시 질문해 보세요.",
-                references=[],
+                answer=answer_text,
+                references=references,
                 expanded_keywords=expanded_keywords,
-                retrieved_count=0,
-                cited_count=0,
+                retrieved_count=len(docs),
+                cited_count=len(cited_list),
                 model=self.settings.gemini_rag_model,
-                elapsed_ms=elapsed,
+                elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                finish_reason=log.outcome.finish_reason,
+                truncated=log.outcome.truncated,
             )
-
-        user_prompt = _build_user_prompt(cleaned_q, docs)
-        answer_text = self._generate_answer(_SYSTEM_INSTRUCTION, user_prompt)
-        cited_list = extract_cited_indices(answer_text, len(docs))
-        references = _docs_to_references(docs, set(cited_list))
-
-        elapsed = round((time.perf_counter() - started) * 1000.0, 2)
-        return RagAnswer(
-            question=cleaned_q,
-            answer=answer_text,
-            references=references,
-            expanded_keywords=expanded_keywords,
-            retrieved_count=len(docs),
-            cited_count=len(cited_list),
-            model=self.settings.gemini_rag_model,
-            elapsed_ms=elapsed,
-        )
+        except Exception as exc:
+            log.status, log.error = "error", exc
+            raise
+        finally:
+            self._log_request(log)
 
     def ask_stream(
         self,
@@ -291,70 +412,95 @@ class RagService:
         filters: SearchFilters | None = None,
         top_k: int = 12,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
-        """Yield SSE events: ('references', ...), ('delta', ...), ('done', ...)."""
+        """Yield SSE events: ('references', ...), ('delta', ...), ('done', ...).
+
+        `done` carries `finish_reason` / `truncated` so the UI can flag an answer that was cut off.
+        One summary line is logged per request, including client aborts and mid-stream errors
+        (which reach the browser only as an SSE `error` frame after the HTTP 200 was sent).
+        """
         started = time.perf_counter()
         cleaned_q = (question or "").strip()
         if not cleaned_q:
             raise ValueError("질문(question)을 입력해 주세요.")
 
-        docs, expanded_keywords = self.retriever.retrieve(
-            cleaned_q,
-            filters=filters,
-            top_k=top_k,
-        )
-
-        if not docs:
-            empty_msg = (
-                "현재 선택된 출처 및 기간 필터 조건에서 질문과 관련된 수집 문서를 찾지 못했습니다. "
-                "기간을 넓히거나 다른 키워드로 다시 질문해 보세요."
+        log = RagRequestLog(mode="stream", question=cleaned_q, started=started)
+        collected_chunks: list[str] = []
+        try:
+            docs, expanded_keywords = self.retriever.retrieve(
+                cleaned_q,
+                filters=filters,
+                top_k=top_k,
             )
+            log.retrieve_ms = log.ms_since_start()
+            log.retrieved_count = len(docs)
+
+            if not docs:
+                log.status = "no_docs"
+                yield (
+                    "references",
+                    {
+                        "question": cleaned_q,
+                        "expanded_keywords": expanded_keywords,
+                        "retrieved_count": 0,
+                        "references": [],
+                    },
+                )
+                yield ("delta", {"text": _NO_DOCS_MESSAGE})
+                yield (
+                    "done",
+                    {
+                        "cited_indices": [],
+                        "cited_count": 0,
+                        "model": self.settings.gemini_rag_model,
+                        "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                        "finish_reason": None,
+                        "truncated": False,
+                    },
+                )
+                return
+
+            # Emit DB-verified references first so UI renders related texts & real URLs immediately.
+            initial_refs = _docs_to_references(docs, set())
             yield (
                 "references",
                 {
                     "question": cleaned_q,
                     "expanded_keywords": expanded_keywords,
-                    "retrieved_count": 0,
-                    "references": [],
+                    "retrieved_count": len(docs),
+                    "references": [ref.to_dict() for ref in initial_refs],
                 },
             )
-            yield ("delta", {"text": empty_msg})
+
+            user_prompt = _build_user_prompt(cleaned_q, docs)
+            for chunk_text in self._stream_answer_chunks(_SYSTEM_INSTRUCTION, user_prompt, log.outcome):
+                if log.first_delta_ms is None:
+                    log.first_delta_ms = log.ms_since_start()
+                collected_chunks.append(chunk_text)
+                yield ("delta", {"text": chunk_text})
+
+            full_answer = "".join(collected_chunks)
+            cited_list = extract_cited_indices(full_answer, len(docs))
+            log.cited_count = len(cited_list)
+            log.status = "ok"
             yield (
                 "done",
                 {
-                    "cited_indices": [],
-                    "cited_count": 0,
+                    "cited_indices": cited_list,
+                    "cited_count": len(cited_list),
                     "model": self.settings.gemini_rag_model,
                     "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                    "finish_reason": log.outcome.finish_reason,
+                    "truncated": log.outcome.truncated,
                 },
             )
-            return
-
-        # Emit DB-verified references first so UI renders related texts & real URLs immediately.
-        initial_refs = _docs_to_references(docs, set())
-        yield (
-            "references",
-            {
-                "question": cleaned_q,
-                "expanded_keywords": expanded_keywords,
-                "retrieved_count": len(docs),
-                "references": [ref.to_dict() for ref in initial_refs],
-            },
-        )
-
-        user_prompt = _build_user_prompt(cleaned_q, docs)
-        collected_chunks: list[str] = []
-        for chunk_text in self._stream_answer_chunks(_SYSTEM_INSTRUCTION, user_prompt):
-            collected_chunks.append(chunk_text)
-            yield ("delta", {"text": chunk_text})
-
-        full_answer = "".join(collected_chunks)
-        cited_list = extract_cited_indices(full_answer, len(docs))
-        yield (
-            "done",
-            {
-                "cited_indices": cited_list,
-                "cited_count": len(cited_list),
-                "model": self.settings.gemini_rag_model,
-                "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
-            },
-        )
+        except GeneratorExit:
+            # Client disconnected / pressed stop: the response generator is closed mid-stream.
+            log.status = "aborted"
+            raise
+        except Exception as exc:
+            log.status, log.error = "error", exc
+            raise
+        finally:
+            if log.status != "no_docs":
+                log.answer_chars = sum(len(c) for c in collected_chunks)
+            self._log_request(log)

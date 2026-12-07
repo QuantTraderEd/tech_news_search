@@ -4,7 +4,7 @@ import { readTelegramMetadata, type RagReference } from '../types/search';
 import { detectDatePreset, getPresetRange, isValidIsoDate, shiftIsoDate, toIsoDate } from './date';
 import { formatCompact, formatDateTime, formatRelativeTime, shortChannelLabel, splitParagraphs, splitSummaryLines } from './format';
 import { buildPageItems } from './pagination';
-import { mergeCitedOrder, orderReferences } from './rag';
+import { describeIncompleteAnswer, incompleteReasonFromDone, mergeCitedOrder, orderReferences } from './rag';
 import { telegramHandle, telegramMediaLabel } from './sources';
 import { displayUrl, safeExternalUrl } from './url';
 
@@ -151,5 +151,21 @@ describe('RAG reference ordering', () => {
     const { cited, others } = orderReferences([ref(4), ref(1), ref(3), ref(2)], [3, 1, 9]);
     expect(cited.map((r) => r.ref_index)).toEqual([3, 1]);
     expect(others.map((r) => r.ref_index)).toEqual([2, 4]);
+  });
+});
+
+describe('RAG answer completeness', () => {
+  it('maps done events to an incomplete reason', () => {
+    expect(incompleteReasonFromDone({ finish_reason: 'STOP', truncated: false })).toBeNull();
+    expect(incompleteReasonFromDone({ finish_reason: null, truncated: false })).toBeNull();
+    expect(incompleteReasonFromDone({ finish_reason: 'MAX_TOKENS', truncated: true })).toBe('max_tokens');
+    expect(incompleteReasonFromDone({ finish_reason: 'SAFETY', truncated: true })).toBe('model_stopped');
+  });
+
+  it('describes each incomplete reason for the user', () => {
+    expect(describeIncompleteAnswer('max_tokens', 'MAX_TOKENS')).toContain('출력 길이 제한');
+    expect(describeIncompleteAnswer('model_stopped', 'SAFETY')).toContain('사유: SAFETY');
+    expect(describeIncompleteAnswer('model_stopped', null)).not.toContain('사유');
+    expect(describeIncompleteAnswer('disconnected', null)).toContain('연결');
   });
 });

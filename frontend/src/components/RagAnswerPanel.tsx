@@ -20,7 +20,7 @@ import type { RagSession } from '../hooks/useRagStream';
 import { readTelegramMetadata, type RagReference } from '../types/search';
 import { formatDateTime, formatNumber } from '../utils/format';
 import { termsFromQuery } from '../utils/highlight';
-import { mergeCitedOrder, orderReferences } from '../utils/rag';
+import { describeIncompleteAnswer, mergeCitedOrder, orderReferences } from '../utils/rag';
 import { RAG_QUICK_CHIPS } from '../utils/sources';
 import { displayUrl, safeExternalUrl } from '../utils/url';
 import { HighlightText } from './HighlightText';
@@ -60,6 +60,15 @@ function StatusPill({ session }: { session: RagSession }) {
         </span>
       );
     case 'done':
+      if (session.incomplete) {
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-700">
+            <TriangleAlert className="size-3.5" aria-hidden />
+            답변 미완결
+            {session.elapsedMs !== null && <span className="font-normal opacity-80">· {(session.elapsedMs / 1000).toFixed(1)}초</span>}
+          </span>
+        );
+      }
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
           <Check className="size-3.5" aria-hidden />
@@ -401,6 +410,27 @@ export function RagAnswerPanel({ session, stale, question, onRun, onStop, onAsk,
                   >
                     <KeyRound className="size-3.5" aria-hidden />
                     토큰 설정
+                  </button>
+                )}
+              </div>
+            )}
+            {session.status === 'done' && session.incomplete && (
+              <div
+                role="status"
+                className="mt-4 flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <span className="flex items-start gap-2">
+                  <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+                  {describeIncompleteAnswer(session.incomplete, session.finishReason)}
+                </span>
+                {!stale && (
+                  <button
+                    type="button"
+                    onClick={onRun}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-[13px] font-semibold text-white hover:bg-amber-700"
+                  >
+                    <RefreshCw className="size-3.5" aria-hidden />
+                    다시 분석
                   </button>
                 )}
               </div>

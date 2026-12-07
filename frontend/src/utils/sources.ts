@@ -21,7 +21,7 @@ export const KEYWORD_QUICK_CHIPS: readonly string[] = ['엔비디아', 'HBM', 'S
 
 export const RAG_QUICK_CHIPS: readonly string[] = [
   'DRAM 가격 추이 및 분석',
-  'AI 모델 평가 글 분석',
+  '최신 AI 모델 성능 평가 분석',
   '엔비디아 HBM 공급망 및 패키징 동향',
 ];
 

@@ -19,6 +19,25 @@ from app.search.repository import SearchRepository
 
 logger = logging.getLogger(__name__)
 
+_APP_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+
+
+def configure_app_logging(level: int = logging.INFO) -> None:
+    """Print `app.*` INFO logs (e.g. per-request RAG summaries) to stderr under uvicorn / Cloud Run.
+
+    uvicorn only configures its own loggers, so without a handler `app.*` INFO records were dropped
+    (only WARNING+ reached stderr via logging.lastResort). Idempotent; records still propagate to
+    the root logger so pytest's caplog keeps working.
+    """
+    app_logger = logging.getLogger("app")
+    if not any(getattr(h, "_tech_news_app_handler", False) for h in app_logger.handlers):
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(_APP_LOG_FORMAT))
+        handler._tech_news_app_handler = True  # type: ignore[attr-defined]
+        app_logger.addHandler(handler)
+    if app_logger.level == logging.NOTSET or app_logger.level > level:
+        app_logger.setLevel(level)
+
 
 def create_app(
     settings: Settings | None = None,
@@ -29,6 +48,7 @@ def create_app(
 ) -> FastAPI:
     """Build and configure the FastAPI REST API application."""
     cfg = settings or get_settings()
+    configure_app_logging()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

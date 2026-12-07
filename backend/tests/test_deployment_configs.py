@@ -823,6 +823,8 @@ def test_env_example_active_values_match_runtime_defaults(monkeypatch: pytest.Mo
         "GEMINI_EMBEDDING_MODEL": defaults.gemini_embedding_model,
         "GEMINI_EMBEDDING_DIM": str(defaults.gemini_embedding_dim),
         "GEMINI_RAG_MODEL": defaults.gemini_rag_model,
+        "GEMINI_RAG_MAX_OUTPUT_TOKENS": str(defaults.gemini_rag_max_output_tokens),
+        "GEMINI_RAG_THINKING_LEVEL": defaults.gemini_rag_thinking_level or "",
         "WEB_PORT": "5173",
     }
     active, _ = _parse_env_example()

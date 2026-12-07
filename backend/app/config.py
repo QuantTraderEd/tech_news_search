@@ -147,6 +147,26 @@ def _parse_int(raw_value: str | None, default: int) -> int:
     return int(raw_value.strip())
 
 
+# Gemini 3 thinking levels accepted by GEMINI_RAG_THINKING_LEVEL (support varies per model;
+# e.g. gemini-3.8-flash rejects "minimal" with HTTP 400).
+GEMINI_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+
+
+def _parse_thinking_level(raw_value: str | None, default: str | None) -> str | None:
+    """Unset -> default, empty / "default" -> None (model default), otherwise a validated level."""
+    if raw_value is None:
+        return default
+    value = raw_value.strip().lower()
+    if not value or value == "default":
+        return None
+    if value not in GEMINI_THINKING_LEVELS:
+        raise ValueError(
+            f"Unsupported GEMINI_RAG_THINKING_LEVEL '{raw_value}'. "
+            f"Expected one of {sorted(GEMINI_THINKING_LEVELS)} or empty for the model default."
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded from environment variables."""
@@ -169,6 +189,10 @@ class Settings:
     gemini_embedding_model: str
     gemini_embedding_dim: int
     gemini_rag_model: str
+    # Output cap for RAG generation. Thinking tokens count toward it, so keep generous headroom.
+    gemini_rag_max_output_tokens: int
+    # Gemini thinking level for RAG generation (None = model default).
+    gemini_rag_thinking_level: str | None
     sqlite_busy_timeout_ms: int
     sqlite_cache_size_kb: int
     sqlite_mmap_size_bytes: int
@@ -257,6 +281,8 @@ def get_settings() -> Settings:
         gemini_embedding_model=os.environ.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip(),
         gemini_embedding_dim=_parse_int(os.environ.get("GEMINI_EMBEDDING_DIM"), 768),
         gemini_rag_model=os.environ.get("GEMINI_RAG_MODEL", "gemini-3.8-flash").strip(),
+        gemini_rag_max_output_tokens=_parse_int(os.environ.get("GEMINI_RAG_MAX_OUTPUT_TOKENS"), 8192),
+        gemini_rag_thinking_level=_parse_thinking_level(os.environ.get("GEMINI_RAG_THINKING_LEVEL"), "low"),
         sqlite_busy_timeout_ms=_parse_int(os.environ.get("SQLITE_BUSY_TIMEOUT_MS"), 5000),
         sqlite_cache_size_kb=_parse_int(os.environ.get("SQLITE_CACHE_SIZE_KB"), 64000),
         sqlite_mmap_size_bytes=_parse_int(os.environ.get("SQLITE_MMAP_SIZE_BYTES"), 268435456),
