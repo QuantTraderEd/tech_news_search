@@ -358,10 +358,11 @@ async def trigger_sync(
                 detail=str(exc),
             ) from exc
         finally:
-            # File fingerprints already catch the writes; this just drops the cache immediately.
-            # A dry run never writes, so keep the cache.
+            # File fingerprints / PRAGMA data_version already catch the writes; this just drops the
+            # stats and vector caches immediately. A dry run never writes, so keep both caches.
             if not payload.dry_run:
                 _get_repository(request).invalidate_cache()
+                _get_rag_service(request).invalidate_cache()
 
     return SyncResponse(
         sync_source=result.sync_source,

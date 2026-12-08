@@ -239,6 +239,10 @@ class RagService:
         self._generate_fn = generate_fn
         self._stream_fn = stream_fn
 
+    def invalidate_cache(self) -> None:
+        """Drop the retriever's in-memory vector index (e.g. right after a sync wrote to the DB)."""
+        self.retriever.invalidate_cache()
+
     def _get_client(self) -> Any:
         if self._genai_client is None:
             api_key = self.settings.resolve_gemini_api_key()
