@@ -1,4 +1,8 @@
-"""Hybrid retriever combining SQLite float16 cosine similarity and dual-FTS5 BM25 via RRF."""
+"""Hybrid retriever combining float16 embedding cosine similarity and dual-FTS5 BM25 via RRF.
+
+Vector candidates come from the in-memory ``VectorIndexCache`` (I2-1); the per-request SQLite BLOB
+scan remains as the fallback when the cache cannot be used (``:memory:`` DB, disabled, load error).
+"""
 
 from __future__ import annotations
 
@@ -14,6 +18,7 @@ import numpy as np
 from app.config import Settings, get_settings
 from app.db.connection import db_session
 from app.rag.embedder import GeminiEmbedder
+from app.rag.vector_cache import VectorIndexCache
 from app.search.repository import (
     SearchFilters,
     _build_source_where,
@@ -215,7 +220,7 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
 
 
 class HybridRetriever:
-    """Combines SQLite float16 vector cosine similarity with dual-FTS5 BM25 using RRF."""
+    """Combines float16 embedding cosine similarity with dual-FTS5 BM25 using RRF."""
 
     def __init__(
         self,
@@ -224,11 +229,23 @@ class HybridRetriever:
         db_path: Path | str | None = None,
         embedder: GeminiEmbedder | None = None,
         rrf_k: int = 60,
+        cache_enabled: bool = True,
+        vector_cache: VectorIndexCache | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.db_path = db_path if db_path is not None else self.settings.db_path
         self.embedder = embedder or GeminiEmbedder(settings=self.settings)
         self.rrf_k = rrf_k
+        self.vector_cache = vector_cache or VectorIndexCache(
+            self.db_path,
+            enabled=cache_enabled,
+            busy_timeout_ms=self.settings.sqlite_busy_timeout_ms,
+            mmap_size_bytes=self.settings.sqlite_mmap_size_bytes,
+        )
+
+    def invalidate_cache(self) -> None:
+        """Drop the in-memory vector index so the next query reloads it from SQLite."""
+        self.vector_cache.invalidate()
 
     def _fts_candidates(
         self,
@@ -299,7 +316,14 @@ class HybridRetriever:
         filter_where: list[str],
         filter_params: list[Any],
         limit: int,
+        *,
+        filters: SearchFilters | None = None,
     ) -> list[tuple[int, float]]:
+        """Top-``limit`` ``(content_id, cosine)`` for the question embedding.
+
+        With ``filters`` the in-memory vector index answers without SQLite I/O; ``filter_where`` /
+        ``filter_params`` (the same filters rendered by ``_build_source_where``) drive the SQL fallback.
+        """
         if not self.embedder.is_configured():
             return []
 
@@ -313,6 +337,22 @@ class HybridRetriever:
         if dim == 0 or float(np.linalg.norm(query_vec)) <= 1e-12:
             return []
 
+        if filters is not None:
+            hits = self.vector_cache.search(query_vec, filters=filters, limit=limit)
+            if hits is not None:
+                return hits
+        return self._sql_vector_candidates(conn, query_vec, filter_where, filter_params, limit)
+
+    def _sql_vector_candidates(
+        self,
+        conn: Any,
+        query_vec: np.ndarray,
+        filter_where: list[str],
+        filter_params: list[Any],
+        limit: int,
+    ) -> list[tuple[int, float]]:
+        """Uncached path: scan matching content_embeddings BLOBs from SQLite for this request."""
+        dim = int(query_vec.size)
         where_parts = ["e.dimensions = ?"] + list(filter_where)
         params: list[Any] = [dim, *filter_params]
         where_sql = "WHERE " + " AND ".join(where_parts)
@@ -380,7 +420,9 @@ class HybridRetriever:
         pool = max(int(candidate_pool), int(top_k) * 2)
 
         with db_session(self.db_path, settings=self.settings) as conn:
-            vec_hits = self._vector_candidates(conn, cleaned_q, filter_where, filter_params, pool)
+            vec_hits = self._vector_candidates(
+                conn, cleaned_q, filter_where, filter_params, pool, filters=effective_filters
+            )
             fts_ids = self._fts_candidates(conn, expanded_keywords, filter_where, filter_params, pool)
 
             if not vec_hits and not fts_ids:

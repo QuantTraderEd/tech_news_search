@@ -981,3 +981,86 @@ def test_embed_pending_fail_fast_429_and_time_budget(tmp_path: Path, monkeypatch
     assert st_budget.stopped_reason == "time_budget"
     assert st_budget.has_more is True
     assert st_budget.remaining_candidates == 2
+
+
+def _write_telegram_day(cfg, ymd: str, channel: str, msg_id: int, text: str) -> None:
+    day_dir = cfg.telegram_local_data_dir / ymd
+    day_dir.mkdir(parents=True, exist_ok=True)
+    (day_dir / f"telegram_{channel}_{ymd}.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": msg_id,
+                    "date": f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}T09:00:00+00:00",
+                    "text": text,
+                    "views": 10,
+                    "forwards": 1,
+                    "url": f"https://t.me/{channel}/{msg_id}",
+                    "has_media": False,
+                    "media_type": None,
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_sync_invalidates_rag_vector_cache_only_for_real_runs(tmp_path: Path, monkeypatch) -> None:
+    base = get_settings()
+    cfg = replace(
+        base,
+        storage_mode="local",
+        db_path=tmp_path / "rag_cache_sync.db",
+        mcp_local_data_dir=tmp_path / "mcp_data",
+        telegram_local_data_dir=tmp_path / "tele_data",
+        gemini_api_key=None,
+        gemini_fallback_config_path=None,
+        gemini_embedding_dim=8,
+    )
+    cfg.mcp_local_data_dir.mkdir(parents=True)
+    _write_telegram_day(cfg, "20261029", "bumgore", 55036, "메모리 마켓 업데이트\n\nDRAM 계약가격 상승 및 수급 타이트.")
+
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    rag_service = RagService(
+        settings=cfg,
+        embedder=embedder,
+        generate_fn=lambda sys_p, usr_p: "### DRAM\n- 요약 [1].",
+    )
+    invalidations: list[int] = []
+    original_invalidate = rag_service.invalidate_cache
+
+    def _counting_invalidate() -> None:
+        invalidations.append(1)
+        original_invalidate()
+
+    monkeypatch.setattr(rag_service, "invalidate_cache", _counting_invalidate)
+    app = create_app(settings=cfg, embedder=embedder, rag_service=rag_service)
+    cache = rag_service.retriever.vector_cache
+
+    with TestClient(app) as client:
+        preview = client.post("/api/v1/sync", json={"source": "local", "dry_run": True, "embed": True})
+        assert preview.status_code == 200 and preview.json()["dry_run"] is True
+        assert invalidations == []
+
+        assert client.post("/api/v1/sync", json={"source": "local", "embed": True}).status_code == 200
+        assert invalidations == [1]
+
+        first = client.post("/api/v1/rag/ask", json={"question": "DRAM 가격 추이", "source_type": "telegram"}).json()
+        assert [r["url"] for r in first["references"]] == ["https://t.me/bumgore/55036"]
+        assert cache.stats.builds == 1
+
+        assert client.post("/api/v1/sync", json={"dry_run": True}).status_code == 200
+        assert invalidations == [1]
+
+        # New channel synced + embedded: the very next RAG request must see it (no stale vector cache).
+        _write_telegram_day(cfg, "20261030", "d_ticker", 3941, "HBM 메모리 DRAM 가격 강세 지속")
+        assert client.post("/api/v1/sync", json={"source": "local", "embed": True}).status_code == 200
+        assert invalidations == [1, 1]
+        second = client.post(
+            "/api/v1/rag/ask",
+            json={"question": "DRAM 가격 추이", "telegram_channel": "d_ticker"},
+        ).json()
+        assert [r["url"] for r in second["references"]] == ["https://t.me/d_ticker/3941"]
+        assert second["references"][0]["vector_score"] is not None  # served by the (reloaded) vector cache
+        assert cache.stats.builds == 2
