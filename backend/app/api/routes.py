@@ -282,7 +282,12 @@ async def trigger_sync(
     payload: SyncRequest,
     request: Request,
 ) -> SyncResponse:
-    """Trigger incremental sync from local directories or GCS (with optional embedding & snapshot upload)."""
+    """Trigger incremental sync from local directories or GCS (with optional embedding & snapshot upload).
+
+    With ``dry_run=true`` only file metadata is compared against synced_files (read-only preview).
+    It still takes sync_lock: during a running sync synced_files (or the whole snapshot DB) changes
+    underneath, so a preview would be meaningless; previews finish in seconds anyway.
+    """
     sync_lock: asyncio.Lock = request.app.state.sync_lock
     if sync_lock.locked():
         raise HTTPException(
@@ -311,6 +316,7 @@ async def trigger_sync(
                     upload_snapshot=payload.upload_snapshot,
                     embed=payload.embed,
                     max_embed=payload.max_embed,
+                    dry_run=payload.dry_run,
                 )
             else:
                 result = await run_in_threadpool(
@@ -322,6 +328,7 @@ async def trigger_sync(
                     upload_snapshot=payload.upload_snapshot,
                     embed=payload.embed,
                     max_embed=payload.max_embed,
+                    dry_run=payload.dry_run,
                 )
         except SnapshotConflictError as exc:
             raise HTTPException(
@@ -340,7 +347,9 @@ async def trigger_sync(
             ) from exc
         finally:
             # File fingerprints already catch the writes; this just drops the cache immediately.
-            _get_repository(request).invalidate_cache()
+            # A dry run never writes, so keep the cache.
+            if not payload.dry_run:
+                _get_repository(request).invalidate_cache()
 
     return SyncResponse(
         sync_source=result.sync_source,
@@ -361,4 +370,11 @@ async def trigger_sync(
         snapshot_reload=result.snapshot_reload,
         elapsed_ms=result.elapsed_ms,
         errors=result.errors,
+        dry_run=result.dry_run,
+        pending_files=result.pending_files,
+        new_files=result.new_files,
+        changed_files=result.changed_files,
+        forced_files=result.forced_files,
+        pending_by_source_type=result.pending_by_source_type,
+        pending_embeds=result.pending_embeds,
     )

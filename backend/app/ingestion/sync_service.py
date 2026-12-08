@@ -58,6 +58,18 @@ class SyncResult:
     snapshot_reload: str | None = None  # "<old>-><new>" when a newer snapshot was reloaded before syncing
     elapsed_ms: float = 0.0
     errors: list[str] = field(default_factory=list)
+    # File plan (filled for both real and dry runs; see _plan_items):
+    #   scanned_files = skipped_files + pending_files
+    #   pending_files = new_files + changed_files + forced_files
+    dry_run: bool = False
+    pending_files: int = 0
+    new_files: int = 0  # file_key not in synced_files
+    changed_files: int = 0  # file_key in synced_files with a different fingerprint
+    forced_files: int = 0  # same fingerprint but re-ingested because force=True
+    pending_by_source_type: dict[str, int] = field(
+        default_factory=lambda: {"news": 0, "twitter": 0, "telegram": 0}
+    )
+    pending_embeds: int = 0  # dry run only: documents in the DB that still have no embedding
 
     @property
     def upserted_count(self) -> int:
@@ -467,6 +479,38 @@ def refresh_source_labels(
     return updated
 
 
+def _plan_items(
+    items: list[SourceFileItem],
+    existing_fingerprints: dict[str, str],
+    *,
+    force: bool,
+    result: SyncResult,
+) -> list[SourceFileItem]:
+    """Classify scanned files against synced_files and return the ones a sync run would ingest.
+
+    Shared by real and dry runs so the preview uses exactly the same skip decision:
+    new (unknown file_key), changed (fingerprint differs), forced (same fingerprint, force=True),
+    otherwise skipped.
+    """
+    pending: list[SourceFileItem] = []
+    for item in items:
+        previous = existing_fingerprints.get(item.file_key)
+        if previous is None:
+            result.new_files += 1
+        elif previous != item.fingerprint:
+            result.changed_files += 1
+        elif force:
+            result.forced_files += 1
+        else:
+            result.skipped_files += 1
+            continue
+        pending.append(item)
+        by_type = result.pending_by_source_type
+        by_type[item.source_type] = by_type.get(item.source_type, 0) + 1
+    result.pending_files = len(pending)
+    return pending
+
+
 class SyncService:
     """Orchestrates fingerprint-based incremental ingestion from local dirs or GCS."""
 
@@ -492,8 +536,14 @@ class SyncService:
         embed: bool = False,
         max_embed: int | None = None,
         embed_batch_size: int = 50,
+        dry_run: bool = False,
     ) -> SyncResult:
-        """Sync data from local tech_news_summary_mcp/data and tech_news_telegram/data."""
+        """Sync data from local tech_news_summary_mcp/data and tech_news_telegram/data.
+
+        With dry_run=True only file metadata is scanned and compared against synced_files (read-only);
+        nothing is loaded, written, embedded, or uploaded.
+        """
+        started = time.perf_counter()
         items = discover_local_files(
             self.settings,
             date_from=date_from,
@@ -512,6 +562,8 @@ class SyncService:
             embed=embed,
             max_embed=max_embed,
             embed_batch_size=embed_batch_size,
+            dry_run=dry_run,
+            started=started,
         )
 
     def sync_gcs(
@@ -525,8 +577,14 @@ class SyncService:
         embed: bool = False,
         max_embed: int | None = None,
         embed_batch_size: int = 50,
+        dry_run: bool = False,
     ) -> SyncResult:
-        """Sync data incrementally from GCS news_data/{YYYYMMDD}/ using blob fingerprints."""
+        """Sync data incrementally from GCS news_data/{YYYYMMDD}/ using blob fingerprints.
+
+        With dry_run=True only blob metadata is listed (no download_as_bytes) and compared against
+        synced_files (read-only); no snapshot reload/upload, DB write, or embedding happens.
+        """
+        started = time.perf_counter()
         items = discover_gcs_files(
             self.settings,
             date_from=date_from,
@@ -546,6 +604,8 @@ class SyncService:
             embed=embed,
             max_embed=max_embed,
             embed_batch_size=embed_batch_size,
+            dry_run=dry_run,
+            started=started,
         )
 
     def _refresh_snapshot_before_sync(self, result: SyncResult) -> None:
@@ -586,6 +646,67 @@ class SyncService:
         elif status.action not in ("up_to_date", "skipped_local_mode"):
             logger.info("Snapshot pre-sync check: %s (generation %s).", status.action, status.generation)
 
+    def _check_snapshot_for_dry_run(self, result: SyncResult) -> None:
+        """Dry-run counterpart of _refresh_snapshot_before_sync: report, never reload.
+
+        Only the local marker file and the remote object metadata are read. When a real sync would
+        reload a newer snapshot first, the preview counts reflect the current (stale) DB, so flag it.
+        """
+        if not self.settings.is_cloud_run_snapshot_mode:
+            return
+        manager = SnapshotManager(self.settings, storage_client=self._storage_client)
+        try:
+            local_gen = manager.local_generation()
+            remote_gen = manager.remote_generation()
+        except Exception as exc:
+            msg = f"snapshot_check: {type(exc).__name__}: {exc}"
+            logger.warning("Could not check GCS snapshot generation for dry run (%s).", msg)
+            result.errors.append(msg)
+            return
+
+        result.snapshot_generation = local_gen
+        # Mirrors SnapshotManager.refresh_if_stale(): a missing remote snapshot never triggers a reload.
+        if remote_gen != 0 and (local_gen != remote_gen or not self.settings.db_path.is_file()):
+            result.snapshot_action = "reload_pending"
+            result.snapshot_reload = f"{local_gen}->{remote_gen}"
+
+    def _read_state_read_only(self, result: SyncResult) -> dict[str, str]:
+        """Read synced_files fingerprints and the pending-embedding count without writing anything.
+
+        A missing DB file (or a DB whose schema was never initialized) counts as empty; the file is
+        not created. The connection is opened with SQLite ``mode=ro``.
+        """
+        db_path = self.settings.db_path
+        if not db_path.is_file():
+            return {}
+        try:
+            with db_session(db_path, settings=self.settings, read_only=True) as conn:
+                tables = {
+                    row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                }
+                existing: dict[str, str] = {}
+                if "synced_files" in tables:
+                    existing = {
+                        row["file_key"]: row["fingerprint"]
+                        for row in conn.execute("SELECT file_key, fingerprint FROM synced_files")
+                    }
+                if {"contents", "content_embeddings"} <= tables:
+                    result.pending_embeds = int(
+                        conn.execute(
+                            """
+                            SELECT COUNT(*) FROM contents c
+                            LEFT JOIN content_embeddings e ON e.content_id = c.id
+                            WHERE e.content_id IS NULL
+                            """
+                        ).fetchone()[0]
+                    )
+                return existing
+        except sqlite3.Error as exc:
+            msg = f"dry_run_db: {type(exc).__name__}: {exc}"
+            logger.warning("Could not read %s for dry run (%s).", db_path, msg)
+            result.errors.append(msg)
+            return {}
+
     def _run_sync(
         self,
         *,
@@ -600,8 +721,11 @@ class SyncService:
         embed: bool,
         max_embed: int | None,
         embed_batch_size: int,
+        dry_run: bool = False,
+        started: float | None = None,
     ) -> SyncResult:
-        started = time.perf_counter()
+        # elapsed_ms includes file discovery (GCS listing can dominate a dry run).
+        started = time.perf_counter() if started is None else started
         ymd_from = normalize_ymd(date_from)
         ymd_to = normalize_ymd(date_to)
         date_range = f"{ymd_from or '*'}..{ymd_to or '*'}"
@@ -611,7 +735,15 @@ class SyncService:
             date_range=date_range,
             content_scope=scope or "all",
             scanned_files=len(items),
+            dry_run=dry_run,
         )
+
+        if dry_run:
+            self._check_snapshot_for_dry_run(result)
+            existing = self._read_state_read_only(result)
+            _plan_items(items, existing, force=force, result=result)
+            result.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            return result
 
         # Must run before synced_files is read so incremental decisions use the latest snapshot.
         self._refresh_snapshot_before_sync(result)
@@ -623,11 +755,7 @@ class SyncService:
                 for row in conn.execute("SELECT file_key, fingerprint FROM synced_files").fetchall()
             }
 
-            for item in items:
-                if not force and existing_fingerprints.get(item.file_key) == item.fingerprint:
-                    result.skipped_files += 1
-                    continue
-
+            for item in _plan_items(items, existing_fingerprints, force=force, result=result):
                 try:
                     payload = loader(item)
                     records, skipped = _extract_records_from_payload(item, payload)
@@ -680,7 +808,6 @@ class SyncService:
                                 now_iso,
                             ),
                         )
-                    existing_fingerprints[item.file_key] = item.fingerprint
                     result.processed_files += 1
                     result.skipped_records += skipped
                     logger.debug(
@@ -800,6 +927,15 @@ def _main(argv: list[str] | None) -> int:
         help="Re-process files even if their fingerprint is already in synced_files",
     )
     parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Preview only: scan file metadata and compare with synced_files (read-only). "
+            "No file download, DB write, embedding, or snapshot reload/upload."
+        ),
+    )
+    parser.add_argument(
         "--no-snapshot",
         action="store_true",
         help="Skip GCS DB snapshot upload even when STORAGE_MODE=cloud_run_snapshot",
@@ -834,6 +970,7 @@ def _main(argv: list[str] | None) -> int:
             embed=args.embed,
             max_embed=args.max_embed,
             embed_batch_size=args.embed_batch_size,
+            dry_run=args.dry_run,
         )
     else:
         res = service.sync_local(
@@ -845,14 +982,22 @@ def _main(argv: list[str] | None) -> int:
             embed=args.embed,
             max_embed=args.max_embed,
             embed_batch_size=args.embed_batch_size,
+            dry_run=args.dry_run,
         )
 
     summary = {
+        "dry_run": res.dry_run,
         "sync_source": res.sync_source,
         "date_range": res.date_range,
         "content_scope": res.content_scope,
         "scanned_files": res.scanned_files,
         "skipped_files": res.skipped_files,
+        "pending_files": res.pending_files,
+        "new_files": res.new_files,
+        "changed_files": res.changed_files,
+        "forced_files": res.forced_files,
+        "pending_by_source_type": res.pending_by_source_type,
+        "pending_embeds": res.pending_embeds,
         "processed_files": res.processed_files,
         "inserted_count": res.inserted_count,
         "updated_count": res.updated_count,
@@ -867,6 +1012,17 @@ def _main(argv: list[str] | None) -> int:
         "error_count": len(res.errors),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if res.dry_run:
+        logger.info(
+            "Dry run: %d of %d scanned files would be processed (new %d, changed %d, forced %d); "
+            "%d documents pending embedding. No changes were made.",
+            res.pending_files,
+            res.scanned_files,
+            res.new_files,
+            res.changed_files,
+            res.forced_files,
+            res.pending_embeds,
+        )
     if res.errors:
         for err in res.errors:
             logger.error("Sync error: %s", err)

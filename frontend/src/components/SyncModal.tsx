@@ -8,6 +8,7 @@ import {
   KeyRound,
   LoaderCircle,
   RefreshCw,
+  ScanSearch,
   ShieldCheck,
   TriangleAlert,
   X,
@@ -15,7 +16,7 @@ import {
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 
 import { ApiError, getStoredToken, setStoredToken, triggerSync } from '../api/client';
-import type { SyncRequest, SyncResponse, SyncScope, SyncSource } from '../types/search';
+import { SOURCE_TYPES, type SyncRequest, type SyncResponse, type SyncScope, type SyncSource } from '../types/search';
 import { isValidIsoDate } from '../utils/date';
 import { formatNumber } from '../utils/format';
 
@@ -25,7 +26,7 @@ export interface SyncModalProps {
   open: boolean;
   initialSection: SyncModalSection;
   onClose: () => void;
-  /** Called after a successful sync (refresh stats + results). */
+  /** Called after a successful real sync (refresh stats + results). Never called for a dry-run preview. */
   onSynced: (result: SyncResponse) => void;
   /** Called after tokens are saved (re-run token-protected requests). */
   onTokensSaved: () => void;
@@ -151,6 +152,83 @@ function ResultGrid({ result }: { result: SyncResponse }) {
   );
 }
 
+/** Preview warning threshold: above this many files a single request risks the 60s hosting proxy limit. */
+export const LARGE_PENDING_FILES = 100;
+
+type RunMode = 'sync' | 'preview';
+
+interface PreviewState {
+  /** Condition key (source/scope/period/force) the preview was requested with. */
+  key: string;
+  data: SyncResponse;
+  /** Set once the conditions change after the preview, so it is never shown again as current. */
+  stale: boolean;
+}
+
+function PreviewCard({ result }: { result: SyncResponse }) {
+  const pending = result.pending_files ?? 0;
+  const breakdown = [
+    `신규 ${formatNumber(result.new_files ?? 0)}`,
+    `변경 ${formatNumber(result.changed_files ?? 0)}`,
+    ...((result.forced_files ?? 0) > 0 ? [`강제 ${formatNumber(result.forced_files ?? 0)}`] : []),
+  ].join(' · ');
+  const cells: Array<{ label: string; value: number; sub?: string; strong?: boolean }> = [
+    { label: '스캔 파일', value: result.scanned_files },
+    { label: '건너뜀(변경 없음)', value: result.skipped_files },
+    { label: '처리 예정 파일', value: pending, sub: breakdown, strong: true },
+    { label: '미임베딩 대기 문서', value: result.pending_embeds ?? 0 },
+  ];
+  const byType = SOURCE_TYPES.map((type) => `${type} ${formatNumber(result.pending_by_source_type?.[type] ?? 0)}`).join(' · ');
+
+  return (
+    <section aria-label="사전 점검 결과" className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3">
+      <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold text-indigo-700">
+        <ScanSearch className="size-4" aria-hidden />
+        사전 점검 결과 (미리보기 · DB 변경 없음)
+      </p>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {cells.map((cell) => (
+          <div
+            key={cell.label}
+            className={`rounded-lg p-2 text-center ring-1 ${cell.strong ? 'bg-indigo-600 text-white ring-indigo-600' : 'bg-white ring-slate-200'}`}
+          >
+            <p className={`text-[11px] ${cell.strong ? 'text-indigo-100' : 'text-slate-500'}`}>{cell.label}</p>
+            <p className={`text-sm font-bold tabular-nums ${cell.strong ? 'text-white' : 'text-slate-800'}`}>{formatNumber(cell.value)}</p>
+            {cell.sub && <p className="text-[10px] text-indigo-100">{cell.sub}</p>}
+          </div>
+        ))}
+      </div>
+      <p className="mt-3 text-xs text-slate-600">출처별 예정 파일: {byType}</p>
+      <p className="mt-1 text-xs text-slate-500">
+        원천 <b>{result.sync_source.toUpperCase()}</b> · 범위 <b>{result.content_scope}</b> · 기간 <b>{result.date_range}</b> ·{' '}
+        {(result.elapsed_ms / 1000).toFixed(1)}초 · 실행 시점에 다시 스캔하므로 그 사이 도착한 파일은 함께 처리됩니다.
+      </p>
+      {pending === 0 && <p className="mt-2 text-xs font-medium text-slate-600">처리할 신규·변경 파일이 없습니다.</p>}
+      {pending >= LARGE_PENDING_FILES && (
+        <p role="alert" className="mt-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
+          <TriangleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <span>
+            처리 예정 파일이 많습니다({formatNumber(pending)}개). 배포 환경은 60초 프록시 제한이 있으므로 기간·범위를 좁히거나 터미널{' '}
+            <code>scripts/sync_prod.sh</code> / <code>scripts/sync_data.sh</code> 사용을 권장합니다.
+          </span>
+        </p>
+      )}
+      {result.snapshot_action === 'reload_pending' && (
+        <p className="mt-2 text-xs text-slate-600">
+          실제 실행 시 더 최신 GCS 스냅샷({result.snapshot_reload ?? '?'})을 먼저 내려받습니다. 위 수치는 현재 DB 기준입니다.
+        </p>
+      )}
+      {result.errors.length > 0 && (
+        <ul className="mt-2 max-h-28 space-y-1 overflow-y-auto rounded-lg bg-amber-50 p-2 text-xs text-amber-800">
+          {result.errors.map((err, i) => (
+            <li key={i}>⚠ {err}</li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 /**
  * `[데이터 동기화]` modal: local (summary_mcp + telegram) / GCS incremental sync with scope, period,
  * force, embedding, snapshot options and optional X-Access-Token / X-Sync-Token settings.
@@ -171,11 +249,21 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
   const [syncToken, setSyncToken] = useState(() => getStoredToken('sync'));
   const [tokensSaved, setTokensSaved] = useState(false);
 
-  const [running, setRunning] = useState(false);
+  const [running, setRunning] = useState<RunMode | null>(null);
   const [result, setResult] = useState<SyncResponse | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
+  const busy = running !== null;
+
+  // Only these inputs change the preview numbers (embed / max_embed / snapshot upload do not).
+  const conditionKey = JSON.stringify([source, scope, dateFrom, dateTo, force]);
+  useEffect(() => {
+    setPreview((prev) => (prev && !prev.stale && prev.key !== conditionKey ? { ...prev, stale: true } : prev));
+  }, [conditionKey]);
+  const previewIsCurrent = preview !== null && !preview.stale && preview.key === conditionKey;
 
   useEffect(() => {
     if (!open) return;
@@ -214,8 +302,8 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
     return null;
   })();
 
-  const submit = async () => {
-    if (running || validationError) return;
+  const run = async (mode: RunMode) => {
+    if (busy || validationError) return;
     // Persist tokens typed in the form so the request uses them.
     setStoredToken('access', accessToken);
     setStoredToken('sync', syncToken);
@@ -228,20 +316,35 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
       upload_snapshot: uploadSnapshot,
       embed,
       max_embed: embed && maxEmbed ? Number(maxEmbed) : null,
+      dry_run: mode === 'preview',
     };
-    setRunning(true);
+    const requestKey = conditionKey;
+    setRunning(mode);
     setError(null);
+    setNotice(null);
     setResult(null);
+    // A real run makes any earlier preview obsolete.
+    if (mode === 'sync') setPreview(null);
     try {
       const response = await triggerSync(payload);
-      setResult(response);
-      onSynced(response);
+      if (mode === 'preview' && response.dry_run === true) {
+        // Nothing changed in the DB: no onSynced (stats/search refresh).
+        setPreview({ key: requestKey, data: response, stale: false });
+      } else {
+        if (mode === 'preview') {
+          // An older backend ignores dry_run and really syncs; report it as the real sync it was.
+          setPreview(null);
+          setNotice('백엔드가 미리보기(dry_run)를 지원하지 않아 실제 동기화가 실행되었습니다. 백엔드를 최신 버전으로 배포하세요.');
+        }
+        setResult(response);
+        onSynced(response);
+      }
     } catch (err) {
       const apiError = err instanceof ApiError ? err : null;
       setError(apiError?.detail ?? (err instanceof Error ? err.message : String(err)));
       if (apiError?.isAuthError) setTokensOpen(true);
     } finally {
-      setRunning(false);
+      setRunning(null);
     }
   };
 
@@ -261,13 +364,13 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
       >
         <div className="flex items-center gap-3 border-b border-slate-100 px-5 py-4">
           <div className="flex size-9 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
-            <RefreshCw className={`size-5 ${running ? 'animate-spin' : ''}`} aria-hidden />
+            <RefreshCw className={`size-5 ${busy ? 'animate-spin' : ''}`} aria-hidden />
           </div>
           <div className="min-w-0 flex-1">
             <h2 id={titleId} className="text-base font-bold text-slate-900">
               데이터 동기화
             </h2>
-            <p className="text-xs text-slate-500">신규·변경 파일만 지문(etag/md5/mtime) 기준으로 증분 색인합니다.</p>
+            <p className="text-xs text-slate-500">신규·변경 파일만 지문(etag/md5/mtime) 기준으로 증분 색인합니다. [미리보기]로 처리 규모를 먼저 확인하세요.</p>
           </div>
           <button type="button" onClick={onClose} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100" aria-label="닫기">
             <X className="size-5" aria-hidden />
@@ -431,6 +534,18 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
               {error}
             </p>
           )}
+          {notice && (
+            <p className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+              <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+              {notice}
+            </p>
+          )}
+          {preview && previewIsCurrent && <PreviewCard result={preview.data} />}
+          {preview && !previewIsCurrent && (
+            <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+              조건이 변경되어 이전 미리보기 결과를 초기화했습니다. 다시 [미리보기]를 실행하세요.
+            </p>
+          )}
           {result && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
               <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold text-emerald-700">
@@ -445,8 +560,10 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
         <div className="flex items-center gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-3">
           {validationError ? (
             <p className="text-xs text-red-600">{validationError}</p>
-          ) : running ? (
+          ) : running === 'sync' ? (
             <p className="text-xs text-slate-500">대량 파일·임베딩은 수 분이 걸릴 수 있습니다. 창을 닫아도 계속 진행됩니다.</p>
+          ) : running === 'preview' ? (
+            <p className="text-xs text-slate-500">파일 목록만 확인합니다 (내용 다운로드·DB 변경 없음).</p>
           ) : null}
           <div className="ml-auto flex gap-2">
             <button type="button" onClick={onClose} className="h-9 rounded-lg px-3 text-sm font-medium text-slate-600 hover:bg-slate-100">
@@ -454,12 +571,22 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
             </button>
             <button
               type="button"
-              onClick={() => void submit()}
-              disabled={running || validationError !== null}
+              onClick={() => void run('preview')}
+              disabled={busy || validationError !== null}
+              title="파일 목록만 비교해 처리 예정 규모를 확인합니다 (DB 변경 없음)"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {running === 'preview' ? <LoaderCircle className="size-4 animate-spin" aria-hidden /> : <ScanSearch className="size-4" aria-hidden />}
+              {running === 'preview' ? '점검 중…' : '미리보기'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void run('sync')}
+              disabled={busy || validationError !== null}
               className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {running ? <LoaderCircle className="size-4 animate-spin" aria-hidden /> : <RefreshCw className="size-4" aria-hidden />}
-              {running ? '동기화 중…' : '동기화 실행'}
+              {running === 'sync' ? <LoaderCircle className="size-4 animate-spin" aria-hidden /> : <RefreshCw className="size-4" aria-hidden />}
+              {running === 'sync' ? '동기화 중…' : '동기화 실행'}
             </button>
           </div>
         </div>

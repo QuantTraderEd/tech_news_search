@@ -295,3 +295,68 @@ def test_sync_returns_409_when_snapshot_changes_during_sync_and_retry_reloads(tm
         assert data["snapshot_generation"] == 2
         assert data["inserted_count"] == 3
         assert client.get("/api/v1/health").json()["totals"]["all"] == 4
+
+
+def test_sync_dry_run_previews_without_writes_or_cache_invalidation(tmp_path: Path, monkeypatch) -> None:
+    app = _make_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        repo = app.state.repository
+        invalidations: list[int] = []
+        original_invalidate = repo.invalidate_cache
+
+        def _counting_invalidate() -> None:
+            invalidations.append(1)
+            original_invalidate()
+
+        monkeypatch.setattr(repo, "invalidate_cache", _counting_invalidate)
+
+        preview = client.post("/api/v1/sync", json={"source": "local", "dry_run": True, "embed": True})
+        assert preview.status_code == 200
+        data = preview.json()
+        assert data["dry_run"] is True
+        assert (data["scanned_files"], data["skipped_files"], data["pending_files"]) == (3, 0, 3)
+        assert (data["new_files"], data["changed_files"], data["forced_files"]) == (3, 0, 0)
+        assert data["pending_by_source_type"] == {"news": 1, "twitter": 1, "telegram": 1}
+        assert data["pending_embeds"] == 0
+        assert (data["processed_files"], data["upserted_count"], data["embedded_count"]) == (0, 0, 0)
+        assert invalidations == []
+
+        health = client.get("/api/v1/health").json()
+        assert health["totals"]["all"] == 0
+        assert health["last_synced_at"] is None  # no sync_history row was written
+
+        real = client.post("/api/v1/sync", json={"source": "local"})
+        assert real.status_code == 200
+        real_data = real.json()
+        assert real_data["dry_run"] is False
+        assert (real_data["inserted_count"], real_data["new_files"], real_data["pending_files"]) == (3, 3, 3)
+        assert invalidations == [1]
+        synced_at = client.get("/api/v1/health").json()["last_synced_at"]
+        assert synced_at is not None
+
+        again = client.post("/api/v1/sync", json={"dry_run": True, "force": True}).json()
+        assert (again["skipped_files"], again["forced_files"], again["pending_files"]) == (0, 3, 3)
+        assert again["pending_embeds"] == 3
+        assert invalidations == [1]
+        health_after = client.get("/api/v1/health").json()
+        assert health_after["totals"]["all"] == 3
+        assert health_after["last_synced_at"] == synced_at
+
+
+def test_sync_dry_run_requires_tokens_and_respects_running_sync_lock(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path, sync_api_token="sync-secret")
+
+    with TestClient(app) as client:
+        assert client.post("/api/v1/sync", json={"dry_run": True}).status_code == 401
+        ok = client.post("/api/v1/sync", json={"dry_run": True}, headers={"X-Sync-Token": "sync-secret"})
+        assert ok.status_code == 200
+        assert ok.json()["dry_run"] is True
+
+        class _HeldLock:
+            def locked(self) -> bool:
+                return True
+
+        app.state.sync_lock = _HeldLock()  # a real sync is in progress
+        busy = client.post("/api/v1/sync", json={"dry_run": True}, headers={"X-Sync-Token": "sync-secret"})
+        assert busy.status_code == 409
