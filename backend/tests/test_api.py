@@ -360,3 +360,162 @@ def test_sync_dry_run_requires_tokens_and_respects_running_sync_lock(tmp_path: P
         app.state.sync_lock = _HeldLock()  # a real sync is in progress
         busy = client.post("/api/v1/sync", json={"dry_run": True}, headers={"X-Sync-Token": "sync-secret"})
         assert busy.status_code == 409
+
+
+def test_sync_api_client_driven_3stage_paging_and_429_retry_after(tmp_path: Path) -> None:
+    from app.rag.embedder import GeminiEmbedder
+
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    class _Fake429Error(Exception):
+        code = 429
+        details = {
+            "error": {
+                "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "7s"}]
+            }
+        }
+
+    def fake_embed_fn(texts: list[str], task_type: str) -> list[list[float]]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise _Fake429Error("RESOURCE_EXHAUSTED")
+        return [[1.0] + [0.0] * 767 for _ in texts]
+
+    app = _make_test_app(tmp_path)
+    app.state.embedder = GeminiEmbedder(
+        settings=app.state.settings,
+        embed_fn=fake_embed_fn,
+        sleep_fn=lambda sec: sleeps.append(sec),
+    )
+
+    with TestClient(app) as client:
+        # Stage 1: dry_run -> returns plan_id and pending_files=3.
+        plan = client.post("/api/v1/sync", json={"source": "local", "dry_run": True}).json()
+        assert plan["dry_run"] is True
+        assert plan["plan_id"]
+        assert (plan["pending_files"], plan["has_more_files"], plan["finalized"]) == (3, True, False)
+
+        # Stage 2: file paging (2 + 1 files), finalize=False.
+        p1 = client.post(
+            "/api/v1/sync",
+            json={
+                "source": "local",
+                "max_files": 2,
+                "plan_id": plan["plan_id"],
+                "time_budget_sec": 30,
+                "embed": False,
+                "upload_snapshot": False,
+                "finalize": False,
+            },
+        ).json()
+        assert (p1["processed_files"], p1["has_more_files"], p1["remaining_files"], p1["finalized"]) == (
+            2,
+            True,
+            1,
+            False,
+        )
+        assert p1["next_cursor"]
+
+        p2 = client.post(
+            "/api/v1/sync",
+            json={
+                "source": "local",
+                "max_files": 2,
+                "cursor": p1["next_cursor"],
+                "plan_id": p1["plan_id"],
+                "time_budget_sec": 30,
+                "embed": False,
+                "upload_snapshot": False,
+                "finalize": False,
+            },
+        ).json()
+        assert (p2["processed_files"], p2["has_more_files"], p2["remaining_files"], p2["finalized"]) == (
+            1,
+            False,
+            0,
+            False,
+        )
+        assert p2["next_cursor"] is None
+
+        # Stage 3: embedding paging (2 docs ok -> 429 retry_after_sec=8.0 -> remaining 1 doc ok).
+        e1 = client.post(
+            "/api/v1/sync",
+            json={
+                "source": "local",
+                "max_files": 0,
+                "plan_id": p2["plan_id"],
+                "time_budget_sec": 30,
+                "embed": True,
+                "max_embed": 2,
+                "upload_snapshot": False,
+                "finalize": False,
+            },
+        ).json()
+        assert (e1["embedded_count"], e1["has_more_embeds"], e1["remaining_embeds"], e1["retry_after_sec"]) == (
+            2,
+            True,
+            1,
+            None,
+        )
+
+        e2 = client.post(
+            "/api/v1/sync",
+            json={
+                "source": "local",
+                "max_files": 0,
+                "plan_id": p2["plan_id"],
+                "time_budget_sec": 30,
+                "embed": True,
+                "max_embed": 2,
+                "upload_snapshot": False,
+                "finalize": False,
+            },
+        ).json()
+        assert sleeps == []
+        assert (e2["embedded_count"], e2["has_more_embeds"], e2["retry_after_sec"], e2["errors"]) == (
+            0,
+            True,
+            8.0,
+            [],
+        )
+
+        e3 = client.post(
+            "/api/v1/sync",
+            json={
+                "source": "local",
+                "max_files": 0,
+                "plan_id": p2["plan_id"],
+                "time_budget_sec": 30,
+                "embed": True,
+                "max_embed": 2,
+                "upload_snapshot": False,
+                "finalize": False,
+            },
+        ).json()
+        assert (e3["embedded_count"], e3["has_more_embeds"], e3["remaining_embeds"]) == (1, False, 0)
+
+        # Finalize once.
+        fin = client.post(
+            "/api/v1/sync",
+            json={
+                "source": "local",
+                "max_files": 0,
+                "plan_id": p2["plan_id"],
+                "embed": False,
+                "upload_snapshot": True,
+                "finalize": True,
+            },
+        ).json()
+        assert fin["finalized"] is True
+
+        health = client.get("/api/v1/health").json()
+        assert (health["totals"]["all"], health["totals"]["embedded"]) == (3, 3)
+        assert health["last_synced_at"] is not None
+
+        with db_session(app.state.settings.db_path, settings=app.state.settings, read_only=True) as conn:
+            rows = conn.execute(
+                "SELECT processed_files, upserted_count, embedded_count FROM sync_history"
+            ).fetchall()
+        assert len(rows) == 1
+        assert tuple(rows[0]) == (3, 3, 3)

@@ -1,6 +1,7 @@
 import {
   Brain,
   CircleCheck,
+  Clock,
   Cloud,
   Eye,
   EyeOff,
@@ -10,6 +11,7 @@ import {
   RefreshCw,
   ScanSearch,
   ShieldCheck,
+  Square,
   TriangleAlert,
   X,
 } from 'lucide-react';
@@ -152,10 +154,31 @@ function ResultGrid({ result }: { result: SyncResponse }) {
   );
 }
 
-/** Preview warning threshold: above this many files a single request risks the 60s hosting proxy limit. */
+/** Preview warning threshold: above this many files a large browser backfill benefits from terminal scripts. */
 export const LARGE_PENDING_FILES = 100;
 
+/** Client-driven paging defaults (I4-2 2·3단계): sized to stay comfortably below the 60s Hosting proxy limit. */
+export const PAGE_MAX_FILES = 100;
+export const PAGE_MAX_EMBED = 500;
+export const PAGE_TIME_BUDGET_SEC = 30;
+
 type RunMode = 'sync' | 'preview';
+type SyncPhase = 'planning' | 'files' | 'embedding' | 'rate_limit_wait' | 'finalizing';
+
+interface PagedProgress {
+  phase: SyncPhase;
+  pagesCompleted: number;
+  plannedFiles: number;
+  processedFiles: number;
+  remainingFiles: number;
+  insertedCount: number;
+  updatedCount: number;
+  embeddedCount: number;
+  remainingEmbeds: number;
+  retryAfterSec: number | null;
+  stopping: boolean;
+  errorCount: number;
+}
 
 interface PreviewState {
   /** Condition key (source/scope/period/force) the preview was requested with. */
@@ -163,6 +186,177 @@ interface PreviewState {
   data: SyncResponse;
   /** Set once the conditions change after the preview, so it is never shown again as current. */
   stale: boolean;
+}
+
+function createEmptySyncSummary(source: SyncSource, scope: string, dateRange: string): SyncResponse {
+  return {
+    sync_source: source,
+    date_range: dateRange,
+    content_scope: scope,
+    scanned_files: 0,
+    skipped_files: 0,
+    processed_files: 0,
+    inserted_count: 0,
+    updated_count: 0,
+    upserted_count: 0,
+    unchanged_count: 0,
+    skipped_records: 0,
+    embedded_count: 0,
+    by_source_type: { news: 0, twitter: 0, telegram: 0 },
+    snapshot_action: null,
+    snapshot_generation: null,
+    snapshot_reload: null,
+    elapsed_ms: 0,
+    errors: [],
+    dry_run: false,
+    pending_files: 0,
+    new_files: 0,
+    changed_files: 0,
+    forced_files: 0,
+    pending_by_source_type: { news: 0, twitter: 0, telegram: 0 },
+    pending_embeds: 0,
+    finalized: false,
+  };
+}
+
+function mergePageIntoSummary(acc: SyncResponse, page: SyncResponse): void {
+  if (page.date_range) acc.date_range = page.date_range;
+  if (page.content_scope) acc.content_scope = page.content_scope;
+  acc.scanned_files = Math.max(acc.scanned_files, page.scanned_files);
+  acc.skipped_files = Math.max(acc.skipped_files, page.skipped_files);
+  acc.processed_files += page.processed_files;
+  acc.inserted_count += page.inserted_count;
+  acc.updated_count += page.updated_count;
+  acc.upserted_count = acc.inserted_count + acc.updated_count;
+  acc.unchanged_count += page.unchanged_count;
+  acc.skipped_records += page.skipped_records;
+  acc.embedded_count += page.embedded_count;
+  acc.elapsed_ms = Math.round((acc.elapsed_ms + page.elapsed_ms) * 100) / 100;
+  for (const [key, value] of Object.entries(page.by_source_type ?? {})) {
+    acc.by_source_type[key] = (acc.by_source_type[key] ?? 0) + value;
+  }
+  if (page.errors?.length) {
+    acc.errors.push(...page.errors);
+  }
+  if (page.snapshot_action) {
+    acc.snapshot_action = page.snapshot_action;
+  }
+  if (page.snapshot_generation !== undefined && page.snapshot_generation !== null) {
+    acc.snapshot_generation = page.snapshot_generation;
+  }
+  if (page.snapshot_reload) {
+    acc.snapshot_reload = page.snapshot_reload;
+  }
+  if (page.pending_files !== undefined) {
+    acc.pending_files = Math.max(acc.pending_files ?? 0, page.pending_files);
+  }
+  if (page.new_files !== undefined) {
+    acc.new_files = Math.max(acc.new_files ?? 0, page.new_files);
+  }
+  if (page.changed_files !== undefined) {
+    acc.changed_files = Math.max(acc.changed_files ?? 0, page.changed_files);
+  }
+  if (page.forced_files !== undefined) {
+    acc.forced_files = Math.max(acc.forced_files ?? 0, page.forced_files);
+  }
+  if (page.finalized !== undefined) {
+    acc.finalized = page.finalized;
+  }
+}
+
+function ProgressCard({ progress }: { progress: PagedProgress }) {
+  const fileTotal = Math.max(progress.plannedFiles, progress.processedFiles + progress.remainingFiles);
+  const filePct = fileTotal > 0 ? Math.min(100, Math.round((progress.processedFiles / fileTotal) * 100)) : 0;
+
+  const embedTotal = progress.embeddedCount + progress.remainingEmbeds;
+  const embedPct = embedTotal > 0 ? Math.min(100, Math.round((progress.embeddedCount / embedTotal) * 100)) : 0;
+
+  const phaseTitle = (() => {
+    switch (progress.phase) {
+      case 'planning':
+        return '1단계 · 처리 대상 파일 목록 점검 중…';
+      case 'files':
+        return `2단계 · 파일 색인 진행 중 (페이지 ${progress.pagesCompleted + 1})`;
+      case 'embedding':
+        return `3단계 · 임베딩 생성 진행 중 (페이지 ${progress.pagesCompleted + 1})`;
+      case 'rate_limit_wait':
+        return `3단계 · API 속도 제한 대기 중 (${progress.retryAfterSec ?? 1}초 후 자동 재개)`;
+      case 'finalizing':
+        return '마무리 · FTS 최적화 · 이력 기록 · 스냅샷 업로드 중…';
+    }
+  })();
+
+  const showFileBar = progress.phase === 'files' && fileTotal > 0;
+  const showEmbedBar = (progress.phase === 'embedding' || progress.phase === 'rate_limit_wait') && embedTotal > 0;
+
+  return (
+    <section aria-label="동기화 진행 현황" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/60 p-3">
+      <div className="flex items-center gap-2 text-sm font-semibold text-indigo-700">
+        {progress.phase === 'rate_limit_wait' ? (
+          <Clock className="size-4 shrink-0 text-amber-600" aria-hidden />
+        ) : (
+          <LoaderCircle className="size-4 shrink-0 animate-spin" aria-hidden />
+        )}
+        <span>{phaseTitle}</span>
+      </div>
+
+      {showFileBar && (
+        <div className="space-y-1">
+          <div className="flex justify-between text-xs text-slate-600">
+            <span>
+              파일 {formatNumber(progress.processedFiles)} / {formatNumber(fileTotal)}개
+            </span>
+            <span className="font-semibold tabular-nums">{filePct}%</span>
+          </div>
+          <div className="h-2 overflow-hidden rounded-full bg-indigo-100" role="progressbar" aria-valuenow={filePct} aria-valuemin={0} aria-valuemax={100}>
+            <div className="h-full rounded-full bg-indigo-600 transition-all duration-300" style={{ width: `${filePct}%` }} />
+          </div>
+        </div>
+      )}
+
+      {showEmbedBar && (
+        <div className="space-y-1">
+          <div className="flex justify-between text-xs text-slate-600">
+            <span>
+              임베딩 {formatNumber(progress.embeddedCount)} / {formatNumber(embedTotal)}건 (남음 {formatNumber(progress.remainingEmbeds)}건)
+            </span>
+            <span className="font-semibold tabular-nums">{embedPct}%</span>
+          </div>
+          <div className="h-2 overflow-hidden rounded-full bg-indigo-100" role="progressbar" aria-valuenow={embedPct} aria-valuemin={0} aria-valuemax={100}>
+            <div className="h-full rounded-full bg-violet-600 transition-all duration-300" style={{ width: `${embedPct}%` }} />
+          </div>
+        </div>
+      )}
+
+      {progress.phase === 'rate_limit_wait' && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
+          Gemini API 속도 제한(429)이 감지되어 {progress.retryAfterSec ?? 1}초 후 자동으로 이어서 임베딩합니다. 기다리지 않고 지금 멈추려면 [중지 및 현재까지 저장]을 누르세요.
+        </p>
+      )}
+
+      {progress.stopping && progress.phase !== 'finalizing' && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs font-medium text-amber-800">
+          중지 요청됨 — 현재 페이지를 마무리한 뒤 지금까지 반영된 내용을 저장합니다…
+        </p>
+      )}
+
+      <div className="grid grid-cols-4 gap-2">
+        {(
+          [
+            ['처리 파일', progress.processedFiles],
+            ['신규', progress.insertedCount],
+            ['갱신', progress.updatedCount],
+            ['임베딩', progress.embeddedCount],
+          ] as Array<[string, number]>
+        ).map(([label, value]) => (
+          <div key={label} className="rounded-lg bg-white p-2 text-center ring-1 ring-indigo-100">
+            <p className="text-[11px] text-slate-500">{label}</p>
+            <p className="text-sm font-bold tabular-nums text-slate-800">{formatNumber(value)}</p>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 function PreviewCard({ result }: { result: SyncResponse }) {
@@ -208,8 +402,8 @@ function PreviewCard({ result }: { result: SyncResponse }) {
         <p role="alert" className="mt-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <span>
-            처리 예정 파일이 많습니다({formatNumber(pending)}개). 배포 환경은 60초 프록시 제한이 있으므로 기간·범위를 좁히거나 터미널{' '}
-            <code>scripts/sync_prod.sh</code> / <code>scripts/sync_data.sh</code> 사용을 권장합니다.
+            처리 예정 파일이 많습니다({formatNumber(pending)}개). 웹 UI 실행 시 자동으로 분할(페이징) 처리되며 중간 중지·저장을 지원하지만, 대규모 백필은 터미널{' '}
+            <code>scripts/sync_prod.sh</code> / <code>scripts/sync_data.sh</code> 사용이 더 빠릅니다.
           </span>
         </p>
       )}
@@ -250,11 +444,15 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
   const [tokensSaved, setTokensSaved] = useState(false);
 
   const [running, setRunning] = useState<RunMode | null>(null);
+  const [progress, setProgress] = useState<PagedProgress | null>(null);
+  const [stoppedEarly, setStoppedEarly] = useState(false);
   const [result, setResult] = useState<SyncResponse | null>(null);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const stopRequestedRef = useRef(false);
+  const cancelWaitRef = useRef<(() => void) | null>(null);
   const titleId = useId();
   const busy = running !== null;
 
@@ -264,6 +462,17 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
     setPreview((prev) => (prev && !prev.stale && prev.key !== conditionKey ? { ...prev, stale: true } : prev));
   }, [conditionKey]);
   const previewIsCurrent = preview !== null && !preview.stale && preview.key === conditionKey;
+
+  // Warn before closing/reloading the browser tab while a multi-page sync is actively running.
+  useEffect(() => {
+    if (running !== 'sync') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [running]);
 
   useEffect(() => {
     if (!open) return;
@@ -302,9 +511,46 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
     return null;
   })();
 
-  const run = async (mode: RunMode) => {
+  const requestStop = () => {
+    if (running !== 'sync') return;
+    stopRequestedRef.current = true;
+    setProgress((prev) => (prev ? { ...prev, stopping: true } : prev));
+    // Interrupt any active 429 countdown immediately so we jump straight to Finalize.
+    cancelWaitRef.current?.();
+  };
+
+  const waitForRateLimit = async (seconds: number): Promise<boolean> => {
+    let remainingMs = Math.max(Math.ceil(seconds * 1000), 50);
+    while (remainingMs > 0) {
+      if (stopRequestedRef.current) return false;
+      setProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              phase: 'rate_limit_wait',
+              retryAfterSec: Math.max(1, Math.ceil(remainingMs / 1000)),
+            }
+          : prev,
+      );
+      const step = Math.min(remainingMs, 1000);
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          cancelWaitRef.current = null;
+          resolve();
+        }, step);
+        cancelWaitRef.current = () => {
+          window.clearTimeout(timer);
+          cancelWaitRef.current = null;
+          resolve();
+        };
+      });
+      remainingMs -= step;
+    }
+    return !stopRequestedRef.current;
+  };
+
+  const runPreview = async () => {
     if (busy || validationError) return;
-    // Persist tokens typed in the form so the request uses them.
     setStoredToken('access', accessToken);
     setStoredToken('sync', syncToken);
     const payload: SyncRequest = {
@@ -316,26 +562,24 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
       upload_snapshot: uploadSnapshot,
       embed,
       max_embed: embed && maxEmbed ? Number(maxEmbed) : null,
-      dry_run: mode === 'preview',
+      dry_run: true,
     };
     const requestKey = conditionKey;
-    setRunning(mode);
+    setRunning('preview');
+    setProgress(null);
+    setStoppedEarly(false);
     setError(null);
     setNotice(null);
     setResult(null);
-    // A real run makes any earlier preview obsolete.
-    if (mode === 'sync') setPreview(null);
     try {
       const response = await triggerSync(payload);
-      if (mode === 'preview' && response.dry_run === true) {
+      if (response.dry_run === true) {
         // Nothing changed in the DB: no onSynced (stats/search refresh).
         setPreview({ key: requestKey, data: response, stale: false });
       } else {
-        if (mode === 'preview') {
-          // An older backend ignores dry_run and really syncs; report it as the real sync it was.
-          setPreview(null);
-          setNotice('백엔드가 미리보기(dry_run)를 지원하지 않아 실제 동기화가 실행되었습니다. 백엔드를 최신 버전으로 배포하세요.');
-        }
+        // An older backend ignores dry_run and really syncs; report it as the real sync it was.
+        setPreview(null);
+        setNotice('백엔드가 미리보기(dry_run)를 지원하지 않아 실제 동기화가 실행되었습니다. 백엔드를 최신 버전으로 배포하세요.');
         setResult(response);
         onSynced(response);
       }
@@ -344,6 +588,255 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
       setError(apiError?.detail ?? (err instanceof Error ? err.message : String(err)));
       if (apiError?.isAuthError) setTokensOpen(true);
     } finally {
+      setRunning(null);
+    }
+  };
+
+  const runPagedSync = async () => {
+    if (busy || validationError) return;
+    setStoredToken('access', accessToken);
+    setStoredToken('sync', syncToken);
+
+    const reqSource = source;
+    const reqScope = scope;
+    const reqDateFrom = dateFrom || null;
+    const reqDateTo = dateTo || null;
+    const reqForce = force;
+    const reqEmbed = embed;
+    const reqMaxEmbed = embed && maxEmbed ? Number(maxEmbed) : null;
+    const reqUploadSnapshot = uploadSnapshot;
+    const reusedPreview =
+      previewIsCurrent && preview && preview.data.snapshot_action !== 'reload_pending' ? preview.data : null;
+
+    stopRequestedRef.current = false;
+    setRunning('sync');
+    setStoppedEarly(false);
+    setError(null);
+    setNotice(null);
+    setResult(null);
+    setPreview(null);
+
+    const defaultRange = `${reqDateFrom ?? '*'}..${reqDateTo ?? '*'}`;
+    const acc = createEmptySyncSummary(reqSource, reqScope, reusedPreview?.date_range ?? defaultRange);
+    let planId: string | null = reusedPreview?.plan_id ?? null;
+    let plannedFiles = reusedPreview?.pending_files ?? 0;
+    let remainingEmbeds = reusedPreview?.pending_embeds ?? 0;
+    let needsFileStage = reusedPreview ? (reusedPreview.pending_files ?? 0) > 0 : true;
+    let pagesCompleted = 0;
+    let unfinalizedPages = 0;
+    let legacyBackend = false;
+    let stoppedByUser = false;
+
+    if (reusedPreview) {
+      acc.scanned_files = reusedPreview.scanned_files;
+      acc.skipped_files = reusedPreview.skipped_files;
+      acc.pending_files = reusedPreview.pending_files ?? 0;
+      acc.new_files = reusedPreview.new_files ?? 0;
+      acc.changed_files = reusedPreview.changed_files ?? 0;
+      acc.forced_files = reusedPreview.forced_files ?? 0;
+    }
+
+    const pushProgress = (phase: SyncPhase, remainingFiles: number, retryAfterSec: number | null = null) => {
+      setProgress({
+        phase,
+        pagesCompleted,
+        plannedFiles,
+        processedFiles: acc.processed_files,
+        remainingFiles,
+        insertedCount: acc.inserted_count,
+        updatedCount: acc.updated_count,
+        embeddedCount: acc.embedded_count,
+        remainingEmbeds,
+        retryAfterSec,
+        stopping: stopRequestedRef.current,
+        errorCount: acc.errors.length,
+      });
+    };
+
+    try {
+      // Stage 1: Lightweight plan (dry_run: true) unless we already have a fresh preview for these exact conditions.
+      if (!reusedPreview) {
+        pushProgress('planning', 0);
+        const planResp = await triggerSync({
+          source: reqSource,
+          scope: reqScope,
+          date_from: reqDateFrom,
+          date_to: reqDateTo,
+          force: reqForce,
+          upload_snapshot: reqUploadSnapshot,
+          embed: reqEmbed,
+          max_embed: reqMaxEmbed,
+          dry_run: true,
+        });
+        if (planResp.dry_run !== true) {
+          // Older backend ignored dry_run and executed the full sync in one shot.
+          setProgress(null);
+          setResult(planResp);
+          onSynced(planResp);
+          return;
+        }
+        planId = planResp.plan_id ?? null;
+        plannedFiles = planResp.pending_files ?? 0;
+        remainingEmbeds = planResp.pending_embeds ?? 0;
+        acc.date_range = planResp.date_range || acc.date_range;
+        acc.scanned_files = planResp.scanned_files;
+        acc.skipped_files = planResp.skipped_files;
+        acc.pending_files = plannedFiles;
+        acc.new_files = planResp.new_files ?? 0;
+        acc.changed_files = planResp.changed_files ?? 0;
+        acc.forced_files = planResp.forced_files ?? 0;
+        acc.elapsed_ms = Math.round((acc.elapsed_ms + planResp.elapsed_ms) * 100) / 100;
+        if (planResp.errors?.length) acc.errors.push(...planResp.errors);
+        needsFileStage = plannedFiles > 0 || planResp.snapshot_action === 'reload_pending';
+        if (stopRequestedRef.current) {
+          stoppedByUser = true;
+        }
+      }
+
+      // Stage 2: Client-driven file ingestion paging (finalize=false, upload_snapshot=false).
+      if (!stoppedByUser && needsFileStage) {
+        let cursor: string | null = null;
+        let remainingFiles = plannedFiles;
+        while (true) {
+          pushProgress('files', remainingFiles);
+          const pageResp = await triggerSync({
+            source: reqSource,
+            scope: reqScope,
+            date_from: reqDateFrom,
+            date_to: reqDateTo,
+            force: reqForce,
+            dry_run: false,
+            max_files: PAGE_MAX_FILES,
+            cursor,
+            plan_id: planId,
+            time_budget_sec: PAGE_TIME_BUDGET_SEC,
+            embed: false,
+            upload_snapshot: false,
+            finalize: false,
+          });
+          mergePageIntoSummary(acc, pageResp);
+          planId = pageResp.plan_id ?? planId;
+          pagesCompleted += 1;
+
+          // Backward compatibility: older backend ignores finalize=false and completes everything in 1 call.
+          if (pageResp.finalized === undefined || pageResp.finalized === true) {
+            legacyBackend = true;
+            break;
+          }
+
+          unfinalizedPages += 1;
+          cursor = pageResp.next_cursor ?? null;
+          remainingFiles = pageResp.remaining_files ?? 0;
+          plannedFiles = Math.max(plannedFiles, acc.processed_files + remainingFiles);
+          pushProgress('files', remainingFiles);
+
+          if (stopRequestedRef.current) {
+            stoppedByUser = true;
+            break;
+          }
+          if (!pageResp.has_more_files) {
+            break;
+          }
+        }
+      }
+
+      // Stage 3: Client-driven embedding paging (max_files=0, embed=true, finalize=false, upload_snapshot=false).
+      if (!legacyBackend && !stoppedByUser && reqEmbed) {
+        while (true) {
+          const userRemaining = reqMaxEmbed !== null ? Math.max(reqMaxEmbed - acc.embedded_count, 0) : null;
+          if (userRemaining !== null && userRemaining <= 0) break;
+          const batchLimit = userRemaining !== null ? Math.min(PAGE_MAX_EMBED, userRemaining) : PAGE_MAX_EMBED;
+
+          pushProgress('embedding', 0);
+          const embedResp = await triggerSync({
+            source: reqSource,
+            scope: reqScope,
+            date_from: reqDateFrom,
+            date_to: reqDateTo,
+            force: reqForce,
+            dry_run: false,
+            max_files: 0,
+            plan_id: planId,
+            time_budget_sec: PAGE_TIME_BUDGET_SEC,
+            embed: true,
+            max_embed: batchLimit,
+            upload_snapshot: false,
+            finalize: false,
+          });
+          mergePageIntoSummary(acc, embedResp);
+          pagesCompleted += 1;
+
+          if (embedResp.finalized === undefined || embedResp.finalized === true) {
+            legacyBackend = true;
+            break;
+          }
+
+          unfinalizedPages += 1;
+          remainingEmbeds = embedResp.remaining_embeds ?? 0;
+          pushProgress('embedding', 0);
+
+          if (stopRequestedRef.current) {
+            stoppedByUser = true;
+            break;
+          }
+          if (embedResp.retry_after_sec && embedResp.retry_after_sec > 0) {
+            const shouldContinue = await waitForRateLimit(embedResp.retry_after_sec);
+            if (!shouldContinue) {
+              stoppedByUser = true;
+              break;
+            }
+            continue;
+          }
+          if (!embedResp.has_more_embeds) {
+            break;
+          }
+          if (embedResp.embedded_count === 0) {
+            break;
+          }
+        }
+      }
+
+      // Finalize once: FTS optimize + single consolidated sync_history row + single GCS snapshot upload.
+      const shouldFinalize = !legacyBackend && (unfinalizedPages > 0 || (!stoppedByUser && !needsFileStage && !reqEmbed));
+      if (shouldFinalize) {
+        pushProgress('finalizing', 0);
+        const finalResp = await triggerSync({
+          source: reqSource,
+          scope: reqScope,
+          date_from: reqDateFrom,
+          date_to: reqDateTo,
+          force: reqForce,
+          dry_run: false,
+          max_files: 0,
+          plan_id: planId,
+          embed: false,
+          upload_snapshot: reqUploadSnapshot,
+          finalize: true,
+        });
+        mergePageIntoSummary(acc, finalResp);
+      }
+
+      setStoppedEarly(stoppedByUser);
+      setResult(acc);
+      if (!stoppedByUser || unfinalizedPages > 0) {
+        onSynced(acc);
+      }
+    } catch (err) {
+      const apiError = err instanceof ApiError ? err : null;
+      const detail = apiError?.detail ?? (err instanceof Error ? err.message : String(err));
+      if (unfinalizedPages > 0) {
+        setError(
+          `${detail} (중단 전까지 처리 파일 ${formatNumber(acc.processed_files)}개 · 반영 ${formatNumber(acc.upserted_count)}건 · 임베딩 ${formatNumber(acc.embedded_count)}건은 로컬 DB에 반영되었습니다. 다시 실행하면 이어서 처리됩니다.)`,
+        );
+        setResult(acc);
+        onSynced(acc);
+      } else {
+        setError(detail);
+      }
+      if (apiError?.isAuthError) setTokensOpen(true);
+    } finally {
+      cancelWaitRef.current = null;
+      setProgress(null);
       setRunning(null);
     }
   };
@@ -540,6 +1033,7 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
               {notice}
             </p>
           )}
+          {progress && <ProgressCard progress={progress} />}
           {preview && previewIsCurrent && <PreviewCard result={preview.data} />}
           {preview && !previewIsCurrent && (
             <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
@@ -547,10 +1041,20 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
             </p>
           )}
           {result && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
-              <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold text-emerald-700">
+            <div
+              className={`rounded-xl border p-3 ${
+                stoppedEarly ? 'border-amber-200 bg-amber-50/70' : 'border-emerald-200 bg-emerald-50/70'
+              }`}
+            >
+              <p
+                className={`mb-2 flex items-center gap-1.5 text-sm font-semibold ${
+                  stoppedEarly ? 'text-amber-800' : 'text-emerald-700'
+                }`}
+              >
                 <CircleCheck className="size-4" aria-hidden />
-                동기화 완료 · 반영 {formatNumber(result.upserted_count)}건
+                {stoppedEarly
+                  ? `중지됨 · 현재까지 반영 ${formatNumber(result.upserted_count)}건 저장 완료`
+                  : `동기화 완료 · 반영 ${formatNumber(result.upserted_count)}건`}
               </p>
               <ResultGrid result={result} />
             </div>
@@ -561,7 +1065,7 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
           {validationError ? (
             <p className="text-xs text-red-600">{validationError}</p>
           ) : running === 'sync' ? (
-            <p className="text-xs text-slate-500">대량 파일·임베딩은 수 분이 걸릴 수 있습니다. 창을 닫아도 계속 진행됩니다.</p>
+            <p className="text-xs text-slate-500">자동 분할(페이징)로 진행됩니다. 창을 닫아도 계속 진행됩니다.</p>
           ) : running === 'preview' ? (
             <p className="text-xs text-slate-500">파일 목록만 확인합니다 (내용 다운로드·DB 변경 없음).</p>
           ) : null}
@@ -569,25 +1073,39 @@ export function SyncModal({ open, initialSection, onClose, onSynced, onTokensSav
             <button type="button" onClick={onClose} className="h-9 rounded-lg px-3 text-sm font-medium text-slate-600 hover:bg-slate-100">
               닫기
             </button>
-            <button
-              type="button"
-              onClick={() => void run('preview')}
-              disabled={busy || validationError !== null}
-              title="파일 목록만 비교해 처리 예정 규모를 확인합니다 (DB 변경 없음)"
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {running === 'preview' ? <LoaderCircle className="size-4 animate-spin" aria-hidden /> : <ScanSearch className="size-4" aria-hidden />}
-              {running === 'preview' ? '점검 중…' : '미리보기'}
-            </button>
-            <button
-              type="button"
-              onClick={() => void run('sync')}
-              disabled={busy || validationError !== null}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {running === 'sync' ? <LoaderCircle className="size-4 animate-spin" aria-hidden /> : <RefreshCw className="size-4" aria-hidden />}
-              {running === 'sync' ? '동기화 중…' : '동기화 실행'}
-            </button>
+            {running === 'sync' ? (
+              <button
+                type="button"
+                onClick={requestStop}
+                disabled={progress?.stopping || progress?.phase === 'finalizing'}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 text-sm font-semibold text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Square className="size-3.5 fill-current" aria-hidden />
+                {progress?.phase === 'finalizing' ? '저장 중…' : progress?.stopping ? '중지 처리 중…' : '중지 및 현재까지 저장'}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void runPreview()}
+                  disabled={busy || validationError !== null}
+                  title="파일 목록만 비교해 처리 예정 규모를 확인합니다 (DB 변경 없음)"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {running === 'preview' ? <LoaderCircle className="size-4 animate-spin" aria-hidden /> : <ScanSearch className="size-4" aria-hidden />}
+                  {running === 'preview' ? '점검 중…' : '미리보기'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runPagedSync()}
+                  disabled={busy || validationError !== null}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <RefreshCw className="size-4" aria-hidden />
+                  동기화 실행
+                </button>
+              </>
+            )}
           </div>
         </div>
       </div>

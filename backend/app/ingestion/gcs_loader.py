@@ -13,6 +13,7 @@ from app.ingestion.local_loader import (
     classify_data_filename,
     normalize_ymd,
     parse_scope,
+    source_file_sort_key,
 )
 
 _MAX_PER_DAY_LIST_CALLS = 31
@@ -126,7 +127,7 @@ def discover_gcs_files(
             )
         )
 
-    items.sort(key=lambda item: (item.base_ymd, item.priority, item.file_name))
+    items.sort(key=source_file_sort_key)
     return items
 
 

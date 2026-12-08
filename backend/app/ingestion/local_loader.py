@@ -46,6 +46,37 @@ class SourceFileItem:
     gcs_blob: Any | None = None
 
 
+def source_file_sort_key(item: SourceFileItem) -> tuple[str, int, str, str]:
+    """Strict total-order key for deterministic paging across local and GCS runs."""
+    return (item.base_ymd, item.priority, item.file_name, item.file_key)
+
+
+def encode_file_cursor(item: SourceFileItem) -> str:
+    """Serialize a SourceFileItem's sort position into an opaque, deterministic cursor token."""
+    return f"{item.base_ymd}|{item.priority:04d}|{item.file_name}|{item.file_key}"
+
+
+def slice_items_after_cursor(items: list[SourceFileItem], cursor: str | None) -> list[SourceFileItem]:
+    """Return only items strictly after ``cursor`` in deterministic ``source_file_sort_key`` order.
+
+    Accepts either an encoded ``base_ymd|priority|file_name|file_key`` token (works even if the
+    cursor item disappeared on a re-scan) or a raw ``file_key`` string.
+    """
+    if not cursor:
+        return list(items)
+    parts = cursor.split("|", 3)
+    if len(parts) == 4:
+        try:
+            cursor_key = (parts[0], int(parts[1]), parts[2], parts[3])
+            return [item for item in items if source_file_sort_key(item) > cursor_key]
+        except ValueError:
+            pass
+    for idx, item in enumerate(items):
+        if item.file_key == cursor:
+            return list(items[idx + 1 :])
+    return list(items)
+
+
 def normalize_ymd(raw_date: str | None) -> str | None:
     """Normalize 'YYYY-MM-DD' or 'YYYYMMDD' to 'YYYYMMDD', validating calendar date."""
     if raw_date is None or not raw_date.strip():
@@ -231,7 +262,7 @@ def discover_local_files(
                     )
                 )
 
-    items.sort(key=lambda item: (item.base_ymd, item.priority, item.file_name))
+    items.sort(key=source_file_sort_key)
     return items
 
 

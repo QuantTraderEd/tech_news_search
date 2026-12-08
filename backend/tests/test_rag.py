@@ -885,3 +885,99 @@ def test_configure_app_logging_is_idempotent() -> None:
     assert len(handlers) == 1
     assert app_logger.getEffectiveLevel() <= logging.INFO
     assert app_logger.propagate is True
+
+
+def test_embed_pending_fast_scan_and_paged_max_items(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    embedder, counter = _counting_embedder(cfg)
+
+    # Page 1: embed 2 of 4 missing docs using fast_scan.
+    st1 = embedder.embed_pending(batch_size=2, max_items=2, fast_scan=True)
+    assert st1.embedded_count == 2
+    assert st1.has_more is True
+    assert st1.remaining_candidates == 2
+    assert st1.stopped_reason == "max_items"
+
+    # Page 2: remaining 2 docs finish cleanly.
+    st2 = embedder.embed_pending(batch_size=2, max_items=2, fast_scan=True)
+    assert st2.embedded_count == 2
+    assert st2.has_more is False
+    assert st2.remaining_candidates == 0
+    assert st2.stopped_reason == "completed"
+
+    # Update 1 doc's body + updated_at, and 1 doc's label-only + updated_at.
+    future_ts = "2099-01-01T00:00:00Z"
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            "UPDATE contents SET clean_content = ?, updated_at = ? WHERE source = 'thelec'",
+            ("전고체 배터리 파일럿 라인 가동 개시.", future_ts),
+        )
+        conn.execute(
+            "UPDATE contents SET source_label = ?, updated_at = ? WHERE source = 'bumgore'",
+            ("표시명 변경 테스트 (@bumgore)", future_ts),
+        )
+
+    calls_before = counter["calls"]
+    st3 = embedder.embed_pending(batch_size=10, fast_scan=True)
+    assert st3.embedded_count == 1
+    assert st3.api_calls == 1
+    assert counter["calls"] == calls_before + 1
+    assert st3.skipped_unchanged == 1  # only the updated label-only row was inspected; untouched rows skipped by SQL
+    assert st3.has_more is False
+    assert st3.remaining_candidates == 0
+
+
+def test_embed_pending_fail_fast_429_and_time_budget(tmp_path: Path, monkeypatch) -> None:
+    from app.rag import embedder as embedder_module
+
+    cfg = _seed_rag_db(tmp_path)
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    class _Fake429Error(Exception):
+        code = 429
+        details = {
+            "error": {
+                "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "12s"}]
+            }
+        }
+
+    def rate_limited_fn(texts: list[str], task_type: str) -> list[list[float]]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise _Fake429Error("RESOURCE_EXHAUSTED")
+        return _topic_embed_fn(texts, task_type)
+
+    embedder = GeminiEmbedder(
+        settings=cfg,
+        embed_fn=rate_limited_fn,
+        sleep_fn=lambda sec: sleeps.append(sec),
+    )
+
+    # Batch 1 commits 2 docs; Batch 2 hits 429 -> returns immediately with 0 server sleep & retry_after_sec=13.0.
+    st1 = embedder.embed_pending(batch_size=2, fail_fast_on_rate_limit=True, fast_scan=True)
+    assert sleeps == []
+    assert st1.embedded_count == 2
+    assert st1.failed_batches == 0
+    assert st1.error is None
+    assert st1.retry_after_sec == 13.0
+    assert st1.stopped_reason == "rate_limited"
+    assert st1.has_more is True
+    assert st1.remaining_candidates == 2
+
+    # Next page embeds the remaining 2 docs cleanly.
+    st2 = embedder.embed_pending(batch_size=2, fail_fast_on_rate_limit=True, fast_scan=True)
+    assert (st2.embedded_count, st2.has_more, st2.remaining_candidates, st2.retry_after_sec) == (2, False, 0, None)
+
+    # Time budget test on a fresh DB: stops after batch 1 when clock passes budget.
+    cfg2 = _seed_rag_db(tmp_path / "budget")
+    emb2, counter2 = _counting_embedder(cfg2)
+    ticks = iter([50.0, 56.0, 56.5])
+    monkeypatch.setattr(embedder_module.time, "perf_counter", lambda: next(ticks, 57.0))
+
+    st_budget = emb2.embed_pending(batch_size=2, time_budget_sec=5.0, fast_scan=True)
+    assert st_budget.embedded_count == 2
+    assert counter2["calls"] == 1
+    assert st_budget.stopped_reason == "time_budget"
+    assert st_budget.has_more is True
+    assert st_budget.remaining_candidates == 2
