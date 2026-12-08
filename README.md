@@ -112,6 +112,7 @@ tech_news_search/
 │   ├── run_dev.sh                # 백엔드 + 프론트엔드 동시 실행
 │   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
 │   ├── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
+│   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
 │   └── telegram_archive.sh       # 텔레그램 채널 이관 아카이브 일자 보정 도구 (scan / build-overrides / reindex)
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
@@ -263,6 +264,32 @@ scripts/telegram_archive.sh reindex --channel <새채널> [--source gcs] [--embe
 ```
 
 > `reindex`는 로컬 DB만 바꿉니다. Cloud Run에 반영하려면 개발 계획서 11.2의 스냅샷 업로드를 다시 실행하세요.
+
+### 4.5 운영(Cloud Run) 일자 구간 동기화 (`scripts/sync_prod.sh`)
+
+운영 서비스의 `POST /api/v1/sync`를 **Cloud Run URL로 직접** 호출해(Firebase Hosting 경유 60초 제한 회피) 지정한 일자 구간의 GCS 증분 동기화와 임베딩을 실행합니다. URL은 `gcloud run services describe`로, 토큰은 Secret Manager(`tns_app_access_token`, `tns_sync_api_token`)에서 읽습니다. 토큰은 명령행에 넣지 않고 임시 헤더 파일로 넘깁니다.
+
+```bash
+scripts/sync_prod.sh 20261201 20261207 --dry-run          # 호출 계획만 확인 (운영 API 호출 없음)
+scripts/sync_prod.sh 20261201 20261207                    # 확인 질문 후 실행
+scripts/sync_prod.sh 2026-11-01 2026-11-30 -s telegram -c 3 -m 3000 -y
+```
+
+| 옵션 | 설명 |
+| --- | --- |
+| `<FROM> [TO]` | `YYYYMMDD` 또는 `YYYY-MM-DD`. `TO`를 생략하면 하루만 처리 |
+| `-s, --scope` | `all`(기본) 또는 `news,twitter,telegram` 조합 |
+| `-c, --chunk-days N` | API 1회 호출로 처리할 일수 (기본 7). Cloud Run 요청 제한(600초)을 넘지 않도록 구간을 나눠 순서대로 호출 |
+| `-m, --max-embed N` | 호출당 임베딩 최대 건수 (기본 2000, 1~20000) |
+| `--no-embed` / `--no-drain` | 임베딩 생략 / 구간 처리 뒤 남은 임베딩을 반복 호출로 소진하지 않음 |
+| `--max-drain N` | 남은 임베딩 소진 호출 최대 횟수 (기본 20) |
+| `--force` | 지문이 같아도 다시 적재 |
+| `-n, --dry-run` / `-y, --yes` | 계획만 출력 / 확인 질문 생략 (cron 등 비대화식 실행 시 필요) |
+
+- 호출마다 신규 파일·임베딩이 있으면 서버가 GCS 스냅샷을 갱신하므로, 중간에 실패해도 그 전 구간 결과는 유지됩니다. 실패하면 이어서 실행할 명령을 출력하고 종료 코드 `3`을 반환합니다 (응답 `errors`가 있으면 `1`).
+- 임베딩은 구간과 무관하게 **DB 전체의 미임베딩 문서를 최신순**으로 처리합니다. 마지막 호출이 `--max-embed`를 다 채웠으면 남은 건이 없을 때까지 임베딩 호출을 반복합니다. 이 호출은 `TO` 하루를 강제 적재 없이 다시 보내므로 파일은 건너뜁니다.
+- 다른 동기화가 진행 중이면(`409`) 30초 간격으로 최대 10회 재시도합니다. 시작 전·완료 후 `/api/v1/health` 색인·임베딩 건수를 함께 출력합니다.
+- 환경변수 `PROD_API_URL`, `PROD_APP_ACCESS_TOKEN`, `PROD_SYNC_API_TOKEN`, `GCP_PROJECT`로 조회 대상을 바꿀 수 있습니다 (`-h` 참고).
 
 ---
 
