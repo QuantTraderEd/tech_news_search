@@ -94,7 +94,14 @@ export default function App() {
     if (state.mode === 'search' && state.q) update({ q: '' });
   }, [state.mode, state.q, update]);
 
-  const handleModeChange = useCallback((mode: AppMode) => update({ mode }), [update]);
+  // Switching between keyword search and AI analysis starts from an empty search box: a keyword is
+  // not a question (and vice versa). Re-selecting the active tab keeps the current query.
+  const handleModeChange = useCallback(
+    (mode: AppMode) => {
+      if (mode !== state.mode) update({ mode, q: '' });
+    },
+    [state.mode, update],
+  );
   const handleTabChange = useCallback((source_type: SourceTypeFilter) => update({ source_type }), [update]);
   const handleFilterPatch = useCallback((patch: Partial<SearchState>) => update(patch), [update]);
   const handleResetFilters = useCallback(() => replaceAll(clearFilters(state)), [replaceAll, state]);

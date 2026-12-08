@@ -39,8 +39,9 @@ export function SearchBar({
   const inputRef = useRef<HTMLInputElement>(null);
   const isRag = mode === 'rag';
 
-  // Keep the draft in sync with URL-driven changes (Back / Forward, chips, resets).
-  useEffect(() => setDraft(query), [query]);
+  // Keep the draft in sync with URL-driven changes (Back / Forward, chips, resets). A mode switch
+  // also resets it, so text typed but not yet submitted never carries over to the other tab.
+  useEffect(() => setDraft(query), [query, mode]);
 
   const submit = (value: string) => {
     const trimmed = value.trim();

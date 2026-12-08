@@ -1,0 +1,118 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import App from './App';
+
+const api = vi.hoisted(() => ({
+  fetchHealth: vi.fn(),
+  fetchStats: vi.fn(),
+  searchContents: vi.fn(),
+  streamRagAnswer: vi.fn(),
+}));
+
+vi.mock('./api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./api/client')>();
+  return { ...actual, ...api };
+});
+
+const pending = () => new Promise<never>(() => {});
+
+const searchInput = () => screen.getByRole<HTMLInputElement>('searchbox');
+const modeTab = (name: RegExp) => screen.getByRole('tab', { name });
+const lastSearchedQuery = () => api.searchContents.mock.calls.at(-1)?.[0].q;
+
+function submitQuery(value: string) {
+  fireEvent.change(searchInput(), { target: { value } });
+  fireEvent.submit(screen.getByRole('search'));
+}
+
+describe('App mode tabs', () => {
+  beforeEach(() => {
+    // The backend is never reached: every request stays pending.
+    for (const mock of Object.values(api)) mock.mockReset().mockImplementation(pending);
+    window.history.replaceState(null, '', '/');
+  });
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('clears the search box when moving from keyword search to AI analysis', () => {
+    render(<App />);
+    submitQuery('HBM');
+    expect(window.location.search).toBe('?q=HBM');
+    expect(lastSearchedQuery()).toBe('HBM');
+
+    fireEvent.click(modeTab(/AI 분석 질의/));
+
+    expect(modeTab(/AI 분석 질의/).getAttribute('aria-selected')).toBe('true');
+    expect(searchInput().value).toBe('');
+    expect(window.location.search).toBe('?mode=rag');
+    // The carried-over keyword must not be offered (or run) as an AI question.
+    expect(screen.queryByText(/이 질문으로 AI 분석을 실행할까요/)).toBeNull();
+    expect(api.streamRagAnswer).not.toHaveBeenCalled();
+  });
+
+  it('clears the search box when moving from AI analysis to keyword search', () => {
+    window.history.replaceState(null, '', '/?mode=rag&q=DRAM+%EA%B0%80%EA%B2%A9+%EC%A0%84%EB%A7%9D');
+    render(<App />);
+    expect(searchInput().value).toBe('DRAM 가격 전망');
+
+    fireEvent.click(modeTab(/키워드 검색/));
+
+    expect(modeTab(/키워드 검색/).getAttribute('aria-selected')).toBe('true');
+    expect(searchInput().value).toBe('');
+    expect(window.location.search).toBe('');
+    // The question must not be sent to the keyword search endpoint.
+    expect(api.searchContents).toHaveBeenCalledTimes(1);
+    expect(lastSearchedQuery()).toBe('');
+  });
+
+  it('clears text that was typed but not submitted', () => {
+    render(<App />);
+    fireEvent.change(searchInput(), { target: { value: '엔비디아' } });
+
+    fireEvent.click(modeTab(/AI 분석 질의/));
+    expect(searchInput().value).toBe('');
+
+    fireEvent.change(searchInput(), { target: { value: '최근 HBM 수급은?' } });
+    fireEvent.click(modeTab(/키워드 검색/));
+    expect(searchInput().value).toBe('');
+  });
+
+  it('keeps the query and filters when the active tab is clicked again', () => {
+    window.history.replaceState(null, '', '/?q=HBM&source_type=news');
+    render(<App />);
+    const before = window.history.length;
+
+    fireEvent.click(modeTab(/키워드 검색/));
+
+    expect(searchInput().value).toBe('HBM');
+    expect(window.location.search).toBe('?q=HBM&source_type=news');
+    expect(window.history.length).toBe(before);
+  });
+
+  it('keeps the source / date filters across the switch', () => {
+    window.history.replaceState(null, '', '/?q=HBM&source_type=news&date_from=2026-11-01');
+    render(<App />);
+
+    fireEvent.click(modeTab(/AI 분석 질의/));
+
+    expect(window.location.search).toBe('?mode=rag&source_type=news&date_from=2026-11-01');
+  });
+
+  it('restores the previous tab and its query on Back', () => {
+    render(<App />);
+    submitQuery('HBM');
+    fireEvent.click(modeTab(/AI 분석 질의/));
+    expect(searchInput().value).toBe('');
+
+    // Simulate the browser Back button landing on the keyword-search entry.
+    act(() => {
+      window.history.replaceState(null, '', '/?q=HBM');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(modeTab(/키워드 검색/).getAttribute('aria-selected')).toBe('true');
+    expect(searchInput().value).toBe('HBM');
+  });
+});
