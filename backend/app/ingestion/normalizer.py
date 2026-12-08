@@ -57,6 +57,45 @@ _TELEGRAM_ARCHIVE_DATE_RE = re.compile(
     r"^\s*[🗓📅📆]?\s*(?P<date>\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2})\s*원문\s*$"
 )
 _PURE_DIVIDER_RE = re.compile(r"^[\s\-_=*~·•▶▷■□◆◇★☆=|/\\]+$")
+# SMS/messenger forwarding markers that carry no content (e.g. '[Web발신]', '(광고)').
+_TELEGRAM_FORWARD_MARKER_RE = re.compile(
+    r"^[\[(]\s*(?:web\s*발신|국제\s*발신|국외\s*발신|해외\s*발신|광고)\s*[\])]$",
+    re.IGNORECASE,
+)
+# '제목 [삼성증권]': a forwarded-message subject consisting only of a sender tag.
+_TELEGRAM_SUBJECT_TAG_ONLY_RE = re.compile(r"^제목\s*\[[^\[\]]*\]$")
+# '제목 테슬라': a forwarded-message subject line (skipped only when a forward marker follows).
+_TELEGRAM_SUBJECT_LINE_RE = re.compile(r"^제목\s+\S")
+# Greeting / short self-introduction only (e.g. '안녕하세요? 삼성 모빌리티 임은영입니다.').
+_TELEGRAM_GREETING_RE = re.compile(
+    r"^(?:안녕하세요|안녕하십니까)[\s?.!,~]*(?:.{0,40}?입니다[\s.!~]*)?$"
+)
+# Any line opening with a greeting; only skipped while looking for the topic after a standalone tag.
+_TELEGRAM_GREETING_PREFIX_RE = re.compile(r"^(?:안녕하세요|안녕하십니까)")
+# A line made up of a single bracketed tag (e.g. '[Japan Market Comment]').
+_TELEGRAM_STANDALONE_TAG_RE = re.compile(r"^\[\s*(?P<inner>[^\[\]]+?)\s*\]$")
+# Broker/analyst byline keywords; '증권' must end a token ('메리츠증권 ') so that
+# '도쿄증권거래소' or '증권신고서' inside a bracketed headline do not match.
+_TELEGRAM_BYLINE_KEYWORD_RE = re.compile(
+    r"증권(?=[\s,/]|$)|리서치|연구원|애널리스트|research|securities", re.IGNORECASE
+)
+_TELEGRAM_BYLINE_FORBIDDEN_CHARS = frozenset("\"'“”‘’…:")
+_TELEGRAM_CORNER_FORBIDDEN_CHARS = frozenset("\"'“”‘’…:,?!·")
+_TELEGRAM_BYLINE_MAX_LEN = 45
+_TELEGRAM_CORNER_MAX_LEN = 20
+_TELEGRAM_CORNER_MAX_WORDS = 3
+_TELEGRAM_CORNER_TOPIC_MIN_LEN = 4
+_TELEGRAM_HEADLINE_MAX_LEN = 60
+# Lines starting like bullets, notes, numbered items or parentheses are body details, not headlines.
+_TELEGRAM_NON_HEADLINE_START_RE = re.compile(
+    r"^(?:[-*•·ㆍ※:;(<>▶▷►■□◆◇●○→➤✔✅☑+=#①-⑳]|\d+[.)]\s|https?://)",
+    re.IGNORECASE,
+)
+_TELEGRAM_LEADING_DECORATION_RE = re.compile(r"^[\s\-*•·ㆍ▶▷►■□◆◇●○★☆→➤\ufe0f]+")
+_URL_ANYWHERE_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
+# Contact-only line such as '(kh.hyung@sks.co.kr/3773-9997)'.
+_TELEGRAM_CONTACT_LINE_RE = re.compile(r"^\(?\s*[\w.+-]+@[\w-]+(?:\.[\w-]+)+[\s/\d\-]*\)?$")
+_TELEGRAM_TITLE_LOOKAHEAD = 12
 
 _API_ERROR_MARKERS = (
     "Error during API call.",
@@ -391,30 +430,157 @@ def derive_short_title(text: str, *, max_len: int = 75) -> str:
     return first_line[: max_len - 1].rstrip() + "…"
 
 
+def _title_line(raw_line: str) -> str:
+    """Collapse every kind of whitespace (incl. U+3000 ideographic space) into single spaces."""
+    return " ".join(raw_line.replace("\xa0", " ").split())
+
+
+def _has_meaningful_char(line: str) -> bool:
+    """True when the line has at least one letter/digit (Hangul, CJK, Latin, digits ...).
+
+    Emoji-only, arrow/symbol-only, punctuation-only and divider lines return False.
+    """
+    return any(ch.isalnum() for ch in line)
+
+
+def _is_telegram_preamble(line: str, next_line: str | None) -> bool:
+    """Forwarding boilerplate / greeting lines that carry no headline information."""
+    if _TELEGRAM_FORWARD_MARKER_RE.match(line):
+        return True
+    if _TELEGRAM_SUBJECT_TAG_ONLY_RE.match(line):
+        return True
+    if (
+        _TELEGRAM_SUBJECT_LINE_RE.match(line)
+        and next_line is not None
+        and _TELEGRAM_FORWARD_MARKER_RE.match(next_line)
+    ):
+        return True
+    return bool(_TELEGRAM_GREETING_RE.match(line))
+
+
+def _skip_telegram_preamble(lines: list[str], start: int, *, lenient_greeting: bool = False) -> int:
+    """Return the index of the first non-preamble line at or after ``start``.
+
+    With ``lenient_greeting`` any greeting-led line (e.g. '안녕하세요. 삼성증권 리서치센터에서 …
+    확인 부탁드립니다.') is skipped too; used only after a standalone tag that already gives context.
+    """
+    idx = start
+    while idx < len(lines):
+        line = lines[idx]
+        next_line = lines[idx + 1] if idx + 1 < len(lines) else None
+        if _is_telegram_preamble(line, next_line):
+            idx += 1
+        elif lenient_greeting and _TELEGRAM_GREETING_PREFIX_RE.match(line):
+            idx += 1
+        else:
+            break
+    return idx
+
+
+def _classify_standalone_tag(line: str) -> Literal["byline", "corner"] | None:
+    """Classify a line consisting only of one '[...]' tag.
+
+    - 'byline': broker/analyst byline such as '[메리츠증권 반도체/디스플레이 김선우]'.
+    - 'corner': short fixed corner name such as '[Japan Market Comment]'.
+    - None: not a standalone tag, or a bracketed headline ('[미 하원, 중국 AI칩 수출허가 공개…]').
+    """
+    match = _TELEGRAM_STANDALONE_TAG_RE.match(line)
+    if not match:
+        return None
+    inner = match.group("inner")
+    chars = set(inner)
+    if (
+        len(inner) <= _TELEGRAM_BYLINE_MAX_LEN
+        and _TELEGRAM_BYLINE_KEYWORD_RE.search(inner)
+        and not chars & _TELEGRAM_BYLINE_FORBIDDEN_CHARS
+    ):
+        return "byline"
+    # '[ 구글 나노바나나2 공개 ]' (space-padded brackets) is a headline style, not a corner name.
+    padded = line[1].isspace() or line[-2].isspace()
+    if (
+        not padded
+        and len(inner) <= _TELEGRAM_CORNER_MAX_LEN
+        and len(inner.split()) <= _TELEGRAM_CORNER_MAX_WORDS
+        and not chars & _TELEGRAM_CORNER_FORBIDDEN_CHARS
+    ):
+        return "corner"
+    return None
+
+
+def _is_headline_like(line: str) -> bool:
+    """A short line that reads like a topic headline rather than a bullet/note/sentence detail."""
+    return len(line) <= _TELEGRAM_HEADLINE_MAX_LEN and not _TELEGRAM_NON_HEADLINE_START_RE.match(line)
+
+
+def _pick_telegram_headline(lines: list[str]) -> str:
+    """Pick the headline from meaningful lines: skip preambles, join a standalone tag with its topic."""
+    idx = _skip_telegram_preamble(lines, 0)
+    if idx >= len(lines):
+        return ""
+    head = lines[idx]
+    tag_kind = _classify_standalone_tag(head)
+    if tag_kind is None:
+        return head
+
+    nxt_idx = _skip_telegram_preamble(lines, idx + 1, lenient_greeting=True)
+    while nxt_idx < len(lines) and _TELEGRAM_CONTACT_LINE_RE.match(lines[nxt_idx]):
+        nxt_idx += 1
+    if nxt_idx >= len(lines):
+        return head
+    nxt = lines[nxt_idx]
+    if _URL_ANYWHERE_RE.search(nxt):
+        return head
+    if tag_kind == "corner" and not _is_headline_like(nxt):
+        return head
+    topic = _TELEGRAM_LEADING_DECORATION_RE.sub("", nxt).strip()
+    if not _has_meaningful_char(topic):
+        return head
+    # A corner tag may itself name the topic; a tiny fragment ('가격') would only add noise.
+    if tag_kind == "corner" and len(topic.replace(" ", "")) < _TELEGRAM_CORNER_TOPIC_MIN_LEN:
+        return head
+    return f"{head} {topic}"
+
+
 def extract_telegram_title(text: str, *, max_len: int = 80) -> str:
     """Extract a representative headline from Telegram analysis/news text.
 
-    If the first non-empty line is an archive date header (e.g. '🗓 2026.01.13 원문'),
-    combine that date tag with the next meaningful headline line.
+    Rules (in order):
+    1. Lines without any letter/digit (emoji-only like '⚡️⚡️⚡️⚡️⚡️⚡️', symbols, dividers) are skipped.
+    2. An archive date header (e.g. '🗓 2026.01.13 원문') is turned into a '[2026.01.13] ' prefix
+       for the headline picked from the remaining lines.
+    3. Forwarding boilerplate ('[Web발신]', '(광고)', '제목 [삼성증권]', '제목 XXX' right before
+       '[Web발신]') and greeting/self-introduction lines are skipped.
+    4. A first line made only of a broker byline tag ('[메리츠증권 반도체/디스플레이 김선우]') or a short
+       corner tag ('[Japan Market Comment]') is joined with the next headline line as '[tag] headline'.
+       Lines such as '[속보] 제목' (text after the closing bracket) are kept as they are.
+    5. If nothing is left, the original first non-empty line is used so the title is never empty
+       for non-blank text.
     """
+    first_line = ""
     meaningful_lines: list[str] = []
     for raw_line in text.splitlines():
-        line = _normalize_whitespace(raw_line)
-        if not line or _PURE_DIVIDER_RE.match(line):
+        line = _title_line(raw_line)
+        if not line:
             continue
-        meaningful_lines.append(line)
-        if len(meaningful_lines) >= 2:
-            break
+        first_line = first_line or line
+        if _has_meaningful_char(line):
+            meaningful_lines.append(line)
+            if len(meaningful_lines) >= _TELEGRAM_TITLE_LOOKAHEAD:
+                break
 
-    if not meaningful_lines:
+    if not first_line:
         return ""
 
-    first = meaningful_lines[0]
-    date_match = _TELEGRAM_ARCHIVE_DATE_RE.match(first)
-    if date_match and len(meaningful_lines) >= 2:
-        combined = f"[{date_match.group('date')}] {meaningful_lines[1]}"
-    else:
-        combined = first
+    combined = ""
+    if meaningful_lines:
+        date_match = _TELEGRAM_ARCHIVE_DATE_RE.match(meaningful_lines[0])
+        if date_match:
+            headline = _pick_telegram_headline(meaningful_lines[1:])
+            combined = f"[{date_match.group('date')}] {headline}" if headline else meaningful_lines[0]
+        else:
+            combined = _pick_telegram_headline(meaningful_lines)
+    if not combined:
+        combined = meaningful_lines[0] if meaningful_lines else first_line
 
     if len(combined) <= max_len:
         return combined
