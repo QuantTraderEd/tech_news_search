@@ -191,7 +191,7 @@ scripts/run_web.sh      # http://localhost:5173  (/api → 127.0.0.1:8080 프록
 
 ```bash
 scripts/sync_data.sh [--source local|gcs] [--scope all|news,twitter,telegram]
-                     [--date-from YYYYMMDD] [--date-to YYYYMMDD] [--force]
+                     [--date-from YYYYMMDD] [--date-to YYYYMMDD] [--force] [-n|--dry-run]
                      [--embed] [--max-embed N] [--embed-batch-size 50] [--no-snapshot]
 ```
 
@@ -202,6 +202,7 @@ scripts/sync_data.sh [--source local|gcs] [--scope all|news,twitter,telegram]
 | `--scope` | `all` 또는 쉼표로 구분한 `news`, `twitter`, `telegram` |
 | `--date-from` / `--date-to` | 대상 일자 범위 (`YYYYMMDD` 또는 `YYYY-MM-DD`) |
 | `--force` | 지문이 같아도 다시 적재 (정제 규칙을 바꾼 뒤 재처리할 때) |
+| `-n`, `--dry-run` | 미리보기: 파일 메타데이터만 스캔해 `synced_files` 지문과 비교 (파일 내용 다운로드·DB 쓰기·임베딩·스냅샷 리로드/업로드 없음, DB 파일이 없으면 만들지 않음) |
 | `--embed` | 동기화 후 아직 임베딩되지 않았거나 본문이 바뀐 문서만 Gemini 768d 임베딩 생성 |
 | `--max-embed N` | 이번 실행에서 임베딩할 최대 건수. 남은 건은 다음 `--embed` 실행에서 이어서 처리 |
 | `--embed-batch-size` | Gemini API 1회 호출당 문서 수 (기본 50, 배치마다 즉시 커밋) |
@@ -210,7 +211,12 @@ scripts/sync_data.sh [--source local|gcs] [--scope all|news,twitter,telegram]
 ```bash
 # 예) 최근 일주일 GCS 텔레그램만 증분 동기화 후 최대 2,000건 임베딩
 scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --embed --max-embed 2000
+
+# 예) 같은 조건으로 처리 예정 규모만 먼저 확인 (1~3초, DB 변경 없음)
+scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --dry-run
 ```
+
+드라이런 요약에는 `dry_run: true`와 함께 `pending_files`(처리 예정 = `new_files` 신규 + `changed_files` 지문 변경 + `forced_files` `--force` 재적재), `skipped_files`, `pending_by_source_type`(출처별 예정 파일), `pending_embeds`(현재 DB의 미임베딩 문서 수)가 포함됩니다. 웹 UI `[데이터 동기화]` 모달의 `[미리보기]` 버튼과 `POST /api/v1/sync` `{"dry_run": true}`도 같은 동작입니다.
 
 실행 결과는 JSON 요약(`scanned_files`, `skipped_files`, `processed_files`, `inserted_count`, `updated_count`, `embedded_count` …)으로 출력되며, 오류가 있으면 종료 코드 `1`을 반환합니다.
 

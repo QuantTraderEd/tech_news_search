@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
@@ -38,7 +39,27 @@ FIREBASE_CLI_IMAGE = "us-docker.pkg.dev/firebase-cli/us/firebase"
 # Every non-API, non-asset path: "/", "/index.html", SPA routes served by the "**" fallback, favicon.
 SPA_NO_CACHE_SOURCE = "!/@(api|assets)/**"
 
-IMAGE_URI = "asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:latest"
+IMAGE_REPO = "asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME"
+LATEST_IMAGE_URI = f"{IMAGE_REPO}:latest"
+CI_IMAGE = "$_IMAGE_NAME:ci-$BUILD_ID"  # Build 스텝이 붙이는 로컬 전용 태그 = Test 스텝 이미지
+TEST_PROJECT_ID = "test-project"
+EXPANDED_IMAGE_REPO = f"asia-northeast3-docker.pkg.dev/{TEST_PROJECT_ID}/gar-pvt-pjt-repository/tech-news-search-api"
+IMAGE_TAG_FILE = ".cloudbuild-image-tag"
+CLOUDBUILD_STEP_IDS = ["Build", "Test", "Push", "Deploy"]
+RUFF_TOML = PROJECT_ROOT / "ruff.toml"
+BACKEND_REQUIREMENTS = BACKEND_DIR / "requirements.txt"
+# test_deployment_configs.py reads these repository-root files; the Test step checks them before running it.
+CI_ROOT_MARKER_FILES = (
+    "firebase.json",
+    "docker-compose.yml",
+    ".env.example",
+    "frontend/cloudbuild.yml",
+    "frontend/package.json",
+)
+DEPLOYMENT_CONFIG_TEST_IGNORE = "--ignore=tests/test_deployment_configs.py"
+FAKE_CI_TOOLS = ("docker", "gcloud", "pip", "ruff", "pytest", "setpriv")
+# Non-root runtime user of the production container (Dockerfile useradd / docker-entrypoint.sh APP_UID).
+RUNTIME_UID = "10001"
 EXPECTED_SUBSTITUTIONS = {
     "_REPO_NAME": "gar-pvt-pjt-repository",
     "_IMAGE_NAME": "tech-news-search-api",
@@ -48,6 +69,8 @@ EXPECTED_SUBSTITUTIONS = {
     "_GCS_BUCKET_NAME": "gcs-private-pjt-data",
     "_GCS_NEWS_DATA_PREFIX": "news_data",
     "_GCS_SNAPSHOT_BLOB": "search_db/news_search.db.zst",
+    "_IMAGE_TAG": "",
+    "_RUFF_VERSION": "0.11.11",
 }
 CLOUD_BUILD_BUILTINS = {
     "PROJECT_ID",
@@ -483,12 +506,185 @@ def test_entrypoint_runs_command_directly_when_not_root(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
+# --- Cloud Build step emulation helpers ------------------------------------------------------
+# Each step script is run with `bash -c` after Cloud Build substitution, with fake docker/gcloud/pip/ruff/pytest
+# binaries on PATH that log every call (tool, working directory, arguments) and exit with FAKE_<TOOL>_EXIT.
+
+
+def _cloudbuild_values(**overrides: str) -> dict[str, str]:
+    """Substitution values: built-ins of a manual `gcloud builds submit` (empty SHORT_SHA) + declared defaults."""
+    values = {"PROJECT_ID": TEST_PROJECT_ID, "BUILD_ID": "build-99", "SHORT_SHA": "", **EXPECTED_SUBSTITUTIONS}
+    values.update(overrides)
+    return values
+
+
+def _cloudbuild_step_script(step_id: str, values: dict[str, str]) -> str:
+    step = _cloudbuild_steps_by_id()[step_id]
+    assert step["entrypoint"] == "bash" and step["args"][0] == "-c" and len(step["args"]) == 2, step_id
+    return _apply_cloudbuild_substitutions(step["args"][1], values)
+
+
+def _make_ci_workspace(tmp_path: Path, layout: str) -> Path:
+    """Emulate /workspace for: project root submit (trigger), root submit missing root files, backend/ submit."""
+    workspace = tmp_path / "workspace"
+    if layout in {"project_root", "project_root_partial"}:
+        backend = workspace / "backend"
+        (backend / "app").mkdir(parents=True)
+        (backend / "tests").mkdir()
+        (backend / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (backend / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        (workspace / "frontend").mkdir()
+        markers = CI_ROOT_MARKER_FILES if layout == "project_root" else CI_ROOT_MARKER_FILES[1:]
+        for rel_path in markers:
+            (workspace / rel_path).write_text("{}\n", encoding="utf-8")
+    elif layout == "backend_dir":
+        (workspace / "app").mkdir(parents=True)
+        (workspace / "tests").mkdir()
+        (workspace / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (workspace / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    elif layout == "invalid":
+        workspace.mkdir()
+    else:  # pragma: no cover - test bug guard
+        raise ValueError(layout)
+    return workspace
+
+
+def _fake_ci_env(tmp_path: Path, *, uid: str = "1000", **exit_codes: int) -> tuple[dict[str, str], Path]:
+    """Fake CI tools on PATH. `id -u` reports `uid` (Cloud Build steps run as root: uid="0").
+
+    The fake setpriv logs its options and then runs the wrapped command (everything after `--`).
+    """
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    calls_log = tmp_path / "calls.log"
+    for tool in FAKE_CI_TOOLS:
+        run_wrapped = 'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n'
+        _write_executable(
+            fake_bin / tool,
+            "#!/bin/sh\n"
+            f"{{ printf '%s\\t%s' '{tool}' \"$PWD\"; for arg in \"$@\"; do printf '\\t%s' \"$arg\"; done; echo; }}"
+            ' >> "$FAKE_CALLS_LOG"\n'
+            f'code="${{FAKE_{tool.upper()}_EXIT:-0}}"\n'
+            '[ "$code" = 0 ] || exit "$code"\n' + (run_wrapped if tool == "setpriv" else ""),
+        )
+    _write_executable(fake_bin / "id", '#!/bin/sh\n[ "$1" = "-u" ] && echo "$FAKE_ID_UID"\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_")}
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["FAKE_CALLS_LOG"] = str(calls_log)
+    env["FAKE_ID_UID"] = uid
+    for tool, code in exit_codes.items():
+        env[f"FAKE_{tool.upper()}_EXIT"] = str(code)
+    return env, calls_log
+
+
+def _read_calls(calls_log: Path) -> list[tuple[str, Path, list[str]]]:
+    if not calls_log.exists():
+        return []
+    calls = []
+    for line in calls_log.read_text(encoding="utf-8").splitlines():
+        tool, cwd, *args = line.split("\t")
+        calls.append((tool, Path(cwd).resolve(), args))
+    return calls
+
+
+def _run_cloudbuild_step(
+    step_id: str, workspace: Path, values: dict[str, str], env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-c", _cloudbuild_step_script(step_id, values)],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def _run_cloudbuild_pipeline(workspace: Path, values: dict[str, str], env: dict[str, str]) -> dict[str, int]:
+    """Run steps in declared order and stop at the first failure, like Cloud Build (no waitFor)."""
+    results: dict[str, int] = {}
+    for step in _load_yaml(CLOUDBUILD_YML)["steps"]:
+        proc = _run_cloudbuild_step(step["id"], workspace, values, env)
+        results[step["id"]] = proc.returncode
+        if proc.returncode != 0:
+            break
+    return results
+
+
+def _test_step_ruff_args() -> list[str]:
+    script = _cloudbuild_steps_by_id()["Test"]["args"][1]
+    lines = [line.strip() for line in script.splitlines() if line.strip().startswith("ruff check")]
+    assert len(lines) == 1, "the Test step must run exactly one `ruff check` command"
+    return lines[0].split()[1:]
+
+
+requires_bash = pytest.mark.skipif(
+    shutil.which("bash") is None, reason="bash is required (Cloud Build docker/gcloud steps use bash)"
+)
+
+
+# --- static structure -------------------------------------------------------------------------
+
+
 def test_cloudbuild_substitutions_logging_and_images() -> None:
     config = _load_yaml(CLOUDBUILD_YML)
     assert config["substitutions"] == EXPECTED_SUBSTITUTIONS
     assert config["options"]["logging"] == "CLOUD_LOGGING_ONLY"
-    assert config["images"] == [IMAGE_URI]
-    assert [step["id"] for step in config["steps"]] == ["Build", "Push", "Deploy"]
+    # images: is a static list pushed after every step succeeds; a $SHORT_SHA entry would become an empty
+    # tag ("image:") on manual submits, so only the always-valid :latest (same digest) is recorded there.
+    assert config["images"] == [LATEST_IMAGE_URI]
+    assert not any("SHORT_SHA" in image or "IMAGE_TAG" in image for image in config["images"])
+    assert [step["id"] for step in config["steps"]] == CLOUDBUILD_STEP_IDS
+
+
+def test_cloudbuild_test_gate_runs_before_push_and_deploy() -> None:
+    steps = _load_yaml(CLOUDBUILD_YML)["steps"]
+    order = [step["id"] for step in steps]
+    assert order.index("Build") < order.index("Test") < order.index("Push") < order.index("Deploy")
+    # waitFor would let Push/Deploy start in parallel with (and regardless of) the Test gate.
+    assert not any("waitFor" in step for step in steps)
+    for step in steps:
+        assert step["entrypoint"] == "bash" and step["args"][0] == "-c", step["id"]
+        assert step["args"][1].lstrip().startswith("set -euo pipefail"), f"{step['id']} must fail fast"
+
+
+def test_cloudbuild_test_step_reuses_built_runtime_image() -> None:
+    steps = _cloudbuild_steps_by_id()
+    assert steps["Build"]["name"] == "gcr.io/cloud-builders/docker"
+    assert steps["Push"]["name"] == "gcr.io/cloud-builders/docker"
+    assert steps["Deploy"]["name"] == "gcr.io/cloud-builders/gcloud"
+    # The Test step runs inside the image the Build step just built (local-only, per-build unique tag).
+    assert steps["Test"]["name"] == CI_IMAGE
+    assert f'-t "{CI_IMAGE}"' in steps["Build"]["args"][1]
+    assert "/" not in CI_IMAGE.split(":")[0], "the CI tag must not carry a registry host (never pushed)"
+    assert "dir" not in steps["Test"], "the Test step auto-detects the backend directory itself"
+
+    # The runtime image already ships pytest/httpx/PyYAML, so the gate needs no dependency reinstall.
+    requirements = BACKEND_REQUIREMENTS.read_text(encoding="utf-8").lower()
+    for package in ("pytest", "httpx", "pyyaml"):
+        assert re.search(rf"^{package}\b", requirements, re.MULTILINE), package
+    # ruff is CI-only: installed (version pinned) in the Test step, never baked into the runtime image.
+    assert not re.search(r"^ruff\b", requirements, re.MULTILINE)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", EXPECTED_SUBSTITUTIONS["_RUFF_VERSION"])
+    assert '"ruff==$_RUFF_VERSION"' in steps["Test"]["args"][1]
+
+
+def test_cloudbuild_test_step_ruff_command_matches_repo_ruff_config() -> None:
+    ruff_config = tomllib.loads(RUFF_TOML.read_text(encoding="utf-8"))
+    args = _test_step_ruff_args()
+    assert args[-1] == ".", "ruff must check the auto-detected backend directory"
+
+    def option(name: str) -> str:
+        return args[args.index(name) + 1]
+
+    # Explicit flags keep `cd backend && gcloud builds submit` (no ruff.toml uploaded) identical to root submits.
+    assert option("--line-length") == str(ruff_config["line-length"])
+    assert option("--target-version") == ruff_config["target-version"]
+    assert set(option("--select").split(",")) == set(ruff_config["lint"]["select"])
+    # Only E501 (pre-existing long lines) is waived; syntax/import/unused-name checks stay enforced.
+    assert option("--ignore") == "E501"
+    assert "--no-cache" in args, "ruff must not write .ruff_cache into /workspace"
+    assert not {"--fix", "--exit-zero", "--unsafe-fixes"} & set(args)
 
 
 @pytest.mark.parametrize("path", [CLOUDBUILD_YML, FRONTEND_CLOUDBUILD_YML], ids=["backend", "frontend"])
@@ -507,23 +703,286 @@ def test_cloudbuild_references_only_declared_substitutions(path: Path) -> None:
     assert user_refs == set(config["substitutions"]), "Declared and referenced substitutions differ"
 
 
-def test_cloudbuild_push_and_deploy_use_artifact_registry_image() -> None:
-    steps = _cloudbuild_steps_by_id()
-    assert steps["Build"]["name"] == "gcr.io/cloud-builders/docker"
-    assert steps["Push"]["name"] == "gcr.io/cloud-builders/docker"
-    assert f"docker push {IMAGE_URI}" in steps["Push"]["args"][-1]
-    assert steps["Deploy"]["name"] == "gcr.io/cloud-builders/gcloud"
-    assert steps["Deploy"]["entrypoint"] == "gcloud"
-    assert f"--image={IMAGE_URI}" in steps["Deploy"]["args"]
+# --- Build step: context auto-detection and immutable tag --------------------------------------
 
 
-def test_cloudbuild_cloud_run_deploy_options() -> None:
-    args = _cloudbuild_steps_by_id()["Deploy"]["args"]
-    assert args[:3] == ["run", "deploy", "$_CLOUD_RUN_SERVICE_NAME"]
+@requires_bash
+@pytest.mark.parametrize("layout", ["project_root", "backend_dir", "invalid"])
+def test_cloudbuild_build_step_autodetects_context(tmp_path: Path, layout: str) -> None:
+    workspace = _make_ci_workspace(tmp_path, layout)
+    env, calls_log = _fake_ci_env(tmp_path)
+
+    proc = _run_cloudbuild_step("Build", workspace, _cloudbuild_values(SHORT_SHA="abc1234"), env)
+    if layout == "invalid":
+        assert proc.returncode != 0
+        assert _read_calls(calls_log) == []
+        assert not (workspace / IMAGE_TAG_FILE).exists()
+        return
+
+    assert proc.returncode == 0, proc.stderr
+    expected_context = "backend" if layout == "project_root" else "."
+    assert _read_calls(calls_log) == [
+        (
+            "docker",
+            workspace.resolve(),
+            [
+                "build",
+                "-t",
+                f"{EXPANDED_IMAGE_REPO}:abc1234",
+                "-t",
+                f"{EXPANDED_IMAGE_REPO}:latest",
+                "-t",
+                "tech-news-search-api:ci-build-99",
+                expected_context,
+            ],
+        )
+    ]
+    assert (workspace / IMAGE_TAG_FILE).read_text(encoding="utf-8") == "abc1234\n"
+
+
+@requires_bash
+@pytest.mark.parametrize(
+    ("image_tag", "short_sha", "build_id", "expected"),
+    [
+        ("", "abc1234", "build-99", "abc1234"),  # GitHub trigger build
+        ("", "", "build-99", "manual-build-99"),  # manual `gcloud builds submit` (SHORT_SHA is empty)
+        ("v1.2.3", "abc1234", "build-99", "v1.2.3"),  # explicit --substitutions=_IMAGE_TAG=...
+        ("deadbee", "", "0f8e7c1a-1b2c-4d5e-8f90-123456789abc", "deadbee"),
+        ("", "", "0f8e7c1a-1b2c-4d5e-8f90-123456789abc", "manual-0f8e7c1a-1b2c-4d5e-8f90-123456789abc"),
+    ],
+    ids=["trigger", "manual", "override", "override-manual", "manual-uuid"],
+)
+def test_cloudbuild_build_step_resolves_immutable_tag(
+    tmp_path: Path, image_tag: str, short_sha: str, build_id: str, expected: str
+) -> None:
+    workspace = _make_ci_workspace(tmp_path, "project_root")
+    env, calls_log = _fake_ci_env(tmp_path)
+    values = _cloudbuild_values(_IMAGE_TAG=image_tag, SHORT_SHA=short_sha, BUILD_ID=build_id)
+
+    proc = _run_cloudbuild_step("Build", workspace, values, env)
+    assert proc.returncode == 0, proc.stderr
+    assert (workspace / IMAGE_TAG_FILE).read_text(encoding="utf-8") == f"{expected}\n"
+    ((_, _, args),) = _read_calls(calls_log)
+    assert args[1:5] == ["-t", f"{EXPANDED_IMAGE_REPO}:{expected}", "-t", f"{EXPANDED_IMAGE_REPO}:latest"]
+    assert args[5:7] == ["-t", f"tech-news-search-api:ci-{build_id}"]
+
+
+@requires_bash
+@pytest.mark.parametrize(
+    ("image_tag", "short_sha", "build_id"),
+    [
+        ("latest", "abc1234", "build-99"),  # mutable tag must never be used as the deploy tag
+        ("bad/tag", "", "build-99"),
+        ("-leading-dash", "", "build-99"),
+        ("x" * 129, "", "build-99"),
+        ("", "", ""),  # nothing to derive a tag from -> refuse instead of building "image:"
+    ],
+    ids=["latest", "slash", "leading-dash", "too-long", "empty"],
+)
+def test_cloudbuild_build_step_rejects_invalid_or_mutable_tag(
+    tmp_path: Path, image_tag: str, short_sha: str, build_id: str
+) -> None:
+    workspace = _make_ci_workspace(tmp_path, "project_root")
+    env, calls_log = _fake_ci_env(tmp_path)
+    values = _cloudbuild_values(_IMAGE_TAG=image_tag, SHORT_SHA=short_sha, BUILD_ID=build_id)
+
+    proc = _run_cloudbuild_step("Build", workspace, values, env)
+    assert proc.returncode != 0
+    assert _read_calls(calls_log) == []
+    assert not (workspace / IMAGE_TAG_FILE).exists()
+
+
+# --- Test step: ruff + pytest gate -------------------------------------------------------------
+
+
+@requires_bash
+@pytest.mark.parametrize(
+    ("layout", "backend_subdir", "runs_deployment_config_tests"),
+    [
+        ("project_root", "backend", True),  # trigger / `gcloud builds submit --config=backend/cloudbuild.yml .`
+        ("project_root_partial", "backend", False),  # root submit whose upload lacks a root file
+        ("backend_dir", "", False),  # `cd backend && gcloud builds submit --config=cloudbuild.yml .`
+    ],
+)
+def test_cloudbuild_test_step_runs_ruff_then_pytest_per_layout(
+    tmp_path: Path, layout: str, backend_subdir: str, runs_deployment_config_tests: bool
+) -> None:
+    workspace = _make_ci_workspace(tmp_path, layout)
+    env, calls_log = _fake_ci_env(tmp_path)
+
+    proc = _run_cloudbuild_step("Test", workspace, _cloudbuild_values(), env)
+    assert proc.returncode == 0, proc.stderr
+
+    calls = _read_calls(calls_log)
+    assert [tool for tool, _, _ in calls] == ["pip", "ruff", "pytest"]
+    (_, _, pip_args), (_, ruff_cwd, ruff_args), (_, pytest_cwd, pytest_args) = calls
+    assert pip_args[0] == "install" and "ruff==0.11.11" in pip_args
+
+    backend_dir = (workspace / backend_subdir).resolve()
+    assert ruff_cwd == backend_dir and pytest_cwd == backend_dir
+    assert ruff_args == _test_step_ruff_args()
+    assert "-p" in pytest_args and "no:cacheprovider" in pytest_args
+    if runs_deployment_config_tests:
+        assert DEPLOYMENT_CONFIG_TEST_IGNORE not in pytest_args
+        assert "test_deployment_configs.py" not in proc.stderr
+    else:
+        assert pytest_args.count(DEPLOYMENT_CONFIG_TEST_IGNORE) == 1
+        assert "test_deployment_configs.py" in proc.stderr, "skipping the config tests must be logged"
+
+
+@requires_bash
+@pytest.mark.parametrize("uid", ["0", "1000"], ids=["root-cloud-build", "non-root"])
+def test_cloudbuild_test_step_runs_pytest_as_runtime_user(tmp_path: Path, uid: str) -> None:
+    """pytest runs as the production non-root user: root SQLite fchowns the WAL on open (ctime changes)."""
+    workspace = _make_ci_workspace(tmp_path, "project_root")
+    env, calls_log = _fake_ci_env(tmp_path, uid=uid)
+
+    proc = _run_cloudbuild_step("Test", workspace, _cloudbuild_values(), env)
+    assert proc.returncode == 0, proc.stderr
+
+    calls = _read_calls(calls_log)
+    tools = [tool for tool, _, _ in calls]
+    if uid == "0":
+        assert tools == ["pip", "ruff", "setpriv", "pytest"], "pip/ruff run as root, pytest as the runtime user"
+        setpriv_args, pytest_args = calls[2][2], calls[3][2]
+        assert setpriv_args[: setpriv_args.index("--") + 1] == [
+            f"--reuid={RUNTIME_UID}",
+            f"--regid={RUNTIME_UID}",
+            "--clear-groups",
+            "--",
+        ]
+        assert setpriv_args[setpriv_args.index("--") + 1 :] == ["pytest", *pytest_args]
+    else:
+        assert tools == ["pip", "ruff", "pytest"]
+
+    # Same UID/GID as the container runtime user the entrypoint drops to.
+    entrypoint = BACKEND_ENTRYPOINT.read_text(encoding="utf-8")
+    assert f"APP_UID={RUNTIME_UID}" in entrypoint and f"APP_GID={RUNTIME_UID}" in entrypoint
+    runs = " ".join(_instruction_args(_dockerfile_instructions(BACKEND_DOCKERFILE), "RUN"))
+    assert f"--uid {RUNTIME_UID}" in runs and f"--gid {RUNTIME_UID}" in runs
+
+
+@requires_bash
+@pytest.mark.parametrize(
+    ("failing_tool", "expected_tools"),
+    [
+        ("pip", ["pip"]),
+        ("ruff", ["pip", "ruff"]),  # lint failure stops before pytest
+        ("pytest", ["pip", "ruff", "pytest"]),
+    ],
+)
+@pytest.mark.parametrize("layout", ["project_root", "backend_dir"])
+def test_cloudbuild_test_step_fails_fast_when_ruff_or_pytest_fails(
+    tmp_path: Path, layout: str, failing_tool: str, expected_tools: list[str]
+) -> None:
+    workspace = _make_ci_workspace(tmp_path, layout)
+    env, calls_log = _fake_ci_env(tmp_path, **{failing_tool: 1})
+
+    proc = _run_cloudbuild_step("Test", workspace, _cloudbuild_values(), env)
+    assert proc.returncode != 0
+    assert [tool for tool, _, _ in _read_calls(calls_log)] == expected_tools
+
+
+@requires_bash
+def test_cloudbuild_test_step_fails_without_test_sources(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "backend" / "app").mkdir(parents=True)
+    (workspace / "backend" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    env, calls_log = _fake_ci_env(tmp_path)
+
+    proc = _run_cloudbuild_step("Test", workspace, _cloudbuild_values(), env)
+    assert proc.returncode != 0, "a build without test sources must not reach Push/Deploy"
+    assert _read_calls(calls_log) == []
+
+
+# --- Push / Deploy: dual tags pushed, immutable tag deployed ------------------------------------
+
+
+@requires_bash
+@pytest.mark.parametrize(
+    ("short_sha", "build_id", "expected_tag"),
+    [("abc1234", "0f8e7c1a-uuid", "abc1234"), ("", "build-99", "manual-build-99")],
+    ids=["trigger", "manual-submit"],
+)
+@pytest.mark.parametrize("layout", ["project_root", "backend_dir"])
+def test_cloudbuild_pipeline_pushes_both_tags_and_deploys_immutable_tag(
+    tmp_path: Path, layout: str, short_sha: str, build_id: str, expected_tag: str
+) -> None:
+    workspace = _make_ci_workspace(tmp_path, layout)
+    env, calls_log = _fake_ci_env(tmp_path, uid="0")  # Cloud Build steps run as root
+    values = _cloudbuild_values(SHORT_SHA=short_sha, BUILD_ID=build_id)
+
+    assert _run_cloudbuild_pipeline(workspace, values, env) == dict.fromkeys(CLOUDBUILD_STEP_IDS, 0)
+
+    calls = [call for call in _read_calls(calls_log) if call[0] != "setpriv"]
+    assert [tool for tool, _, _ in calls] == ["docker", "pip", "ruff", "pytest", "docker", "docker", "gcloud"]
+    immutable = f"{EXPANDED_IMAGE_REPO}:{expected_tag}"
+    latest = f"{EXPANDED_IMAGE_REPO}:latest"
+
+    build_args = calls[0][2]
+    ci_image = _apply_cloudbuild_substitutions(_cloudbuild_steps_by_id()["Test"]["name"], values)
+    assert build_args[:7] == ["build", "-t", immutable, "-t", latest, "-t", ci_image]
+    assert ci_image == f"tech-news-search-api:ci-{build_id}", "Test must run the image built in this build"
+
+    # Immutable tag first, then move :latest.
+    assert [calls[4][2], calls[5][2]] == [["push", immutable], ["push", latest]]
+    images = [_apply_cloudbuild_substitutions(image, values) for image in _load_yaml(CLOUDBUILD_YML)["images"]]
+    assert images == [latest]
+
+    deploy_args = calls[6][2]
+    assert deploy_args[:3] == ["run", "deploy", "tech-news-search-api"]
+    image_args = [arg for arg in deploy_args if arg.startswith("--image=")]
+    assert image_args == [f"--image={immutable}"], "Cloud Run must deploy the immutable tag, never :latest"
+    assert not any(arg.endswith(":latest") for arg in deploy_args)
+
+
+@requires_bash
+@pytest.mark.parametrize("failing_tool", ["ruff", "pytest"])
+def test_cloudbuild_gate_failure_blocks_push_and_deploy(tmp_path: Path, failing_tool: str) -> None:
+    workspace = _make_ci_workspace(tmp_path, "project_root")
+    env, calls_log = _fake_ci_env(tmp_path, uid="0", **{failing_tool: 1})
+
+    results = _run_cloudbuild_pipeline(workspace, _cloudbuild_values(SHORT_SHA="abc1234"), env)
+    assert results["Build"] == 0 and results["Test"] != 0
+    assert "Push" not in results and "Deploy" not in results
+
+    calls = _read_calls(calls_log)
+    assert not any(tool == "docker" and args[0] == "push" for tool, _, args in calls)
+    assert not any(tool == "gcloud" for tool, _, _ in calls)
+
+
+@requires_bash
+@pytest.mark.parametrize("tag_file_content", [None, "", "\n"], ids=["missing", "empty", "blank-line"])
+@pytest.mark.parametrize("step_id", ["Push", "Deploy"])
+def test_cloudbuild_push_and_deploy_fail_without_tag_file(
+    tmp_path: Path, step_id: str, tag_file_content: str | None
+) -> None:
+    workspace = _make_ci_workspace(tmp_path, "project_root")
+    if tag_file_content is not None:
+        (workspace / IMAGE_TAG_FILE).write_text(tag_file_content, encoding="utf-8")
+    env, calls_log = _fake_ci_env(tmp_path)
+
+    proc = _run_cloudbuild_step(step_id, workspace, _cloudbuild_values(SHORT_SHA="abc1234"), env)
+    assert proc.returncode != 0
+    assert _read_calls(calls_log) == [], "nothing may be pushed/deployed with an empty image tag"
+
+
+@requires_bash
+def test_cloudbuild_cloud_run_deploy_options(tmp_path: Path) -> None:
+    workspace = _make_ci_workspace(tmp_path, "project_root")
+    (workspace / IMAGE_TAG_FILE).write_text("abc1234\n", encoding="utf-8")
+    env, calls_log = _fake_ci_env(tmp_path)
+
+    proc = _run_cloudbuild_step("Deploy", workspace, _cloudbuild_values(SHORT_SHA="abc1234"), env)
+    assert proc.returncode == 0, proc.stderr
+    ((tool, _, args),) = _read_calls(calls_log)
+    assert tool == "gcloud"
+    assert args[:3] == ["run", "deploy", "tech-news-search-api"]
     for flag in (
-        "--region=$_CLOUD_RUN_REGION",
+        f"--image={EXPANDED_IMAGE_REPO}:abc1234",
+        "--region=asia-northeast3",
         "--platform=managed",
-        "--service-account=$_CLOUD_RUN_SERVICE_ACCOUNT@$PROJECT_ID.iam.gserviceaccount.com",
+        f"--service-account=sa-pvt-pjt-cloudrun-tnsearch@{TEST_PROJECT_ID}.iam.gserviceaccount.com",
         "--port=8080",
         "--min-instances=0",
         "--max-instances=1",
@@ -544,56 +1003,15 @@ def test_cloudbuild_cloud_run_deploy_options() -> None:
     pairs = dict(item.split("=", 1) for item in env_args[0].split("=", 1)[1].split(","))
     assert pairs == {
         "STORAGE_MODE": "cloud_run_snapshot",
-        "GCS_BUCKET_NAME": "$_GCS_BUCKET_NAME",
-        "GCS_NEWS_DATA_PREFIX": "$_GCS_NEWS_DATA_PREFIX",
-        "GCS_SNAPSHOT_BLOB": "$_GCS_SNAPSHOT_BLOB",
+        "GCS_BUCKET_NAME": "gcs-private-pjt-data",
+        "GCS_NEWS_DATA_PREFIX": "news_data",
+        "GCS_SNAPSHOT_BLOB": "search_db/news_search.db.zst",
     }
     assert set(pairs) <= _config_env_keys(), "Cloud Run env vars must be read by backend/app/config.py"
-
-
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required (Cloud Build docker step uses bash)")
-@pytest.mark.parametrize("layout", ["project_root", "backend_dir", "invalid"])
-def test_cloudbuild_build_step_autodetects_context(tmp_path: Path, layout: str) -> None:
-    step = _cloudbuild_steps_by_id()["Build"]
-    assert step["entrypoint"] == "bash" and step["args"][0] == "-c"
-    script = _apply_cloudbuild_substitutions(
-        step["args"][1],
-        {"PROJECT_ID": "test-project", **EXPECTED_SUBSTITUTIONS},
-    )
-
-    workspace = tmp_path / "workspace"
-    if layout == "project_root":
-        (workspace / "backend" / "app").mkdir(parents=True)
-        (workspace / "backend" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-    elif layout == "backend_dir":
-        (workspace / "app").mkdir(parents=True)
-        (workspace / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-    else:
-        workspace.mkdir()
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    calls_file = tmp_path / "docker_calls.txt"
-    _write_executable(fake_bin / "docker", f'#!/bin/sh\nprintf "%s\\n" "$@" > "{calls_file}"\n')
-    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
-
-    proc = subprocess.run(
-        ["bash", "-c", script],
-        cwd=workspace,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    if layout == "invalid":
-        assert proc.returncode != 0
-        assert not calls_file.exists()
-        return
-
-    assert proc.returncode == 0, proc.stderr
-    expected_image = "asia-northeast3-docker.pkg.dev/test-project/gar-pvt-pjt-repository/tech-news-search-api:latest"
-    expected_context = "backend" if layout == "project_root" else "."
-    assert calls_file.read_text(encoding="utf-8").split() == ["build", "-t", expected_image, expected_context]
+    # The GCS values come from the substitutions (overridable with --substitutions), not hard-coded.
+    deploy_script = _cloudbuild_steps_by_id()["Deploy"]["args"][1]
+    for key in ("GCS_BUCKET_NAME", "GCS_NEWS_DATA_PREFIX", "GCS_SNAPSHOT_BLOB"):
+        assert f"{key}=$_{key}" in deploy_script
 
 
 # ---------------------------------------------------------------------------------------------

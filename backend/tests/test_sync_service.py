@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -507,3 +508,228 @@ def test_local_mode_sync_never_checks_gcs_snapshot(tmp_path: Path) -> None:
     assert res.snapshot_action is None
     assert res.snapshot_generation is None
     assert fake_gcs.buckets == {}
+
+
+# ---------------------------------------------------------------------------------------------
+# I4-2 (1단계): dry_run preview — classification metrics and zero side effects
+# ---------------------------------------------------------------------------------------------
+
+
+class _ExplodingEmbedder:
+    def embed_pending(self, **_kwargs):  # pragma: no cover - must never be called
+        raise AssertionError("dry run must not call the embedder")
+
+
+def _row_counts(cfg) -> dict[str, int]:
+    with db_session(cfg.db_path, settings=cfg, read_only=True) as conn:
+        return {
+            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("contents", "synced_files", "sync_history", "content_embeddings")
+        }
+
+
+def _db_file_state(cfg) -> tuple[bytes, int]:
+    return cfg.db_path.read_bytes(), cfg.db_path.stat().st_mtime_ns
+
+
+def _write_local_telegram(cfg, ymd: str, channel: str, messages: list[dict]) -> None:
+    folder = cfg.telegram_local_data_dir / ymd
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"telegram_{channel}_{ymd}.json").write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+
+
+def _insert_embedding(cfg, content_id: int) -> None:
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO content_embeddings (content_id, model, dimensions, content_hash, embedding, embedded_at)
+            VALUES (?, 'test-model', 768, 'hash', ?, '2026-12-08T00:00:00Z')
+            """,
+            (content_id, b"\x00" * 16),
+        )
+
+
+def test_local_dry_run_classifies_new_changed_skipped_and_forced_files_without_side_effects(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    _write_local_news(cfg, "etnews_it_articles.json", "https://etnews.com/1", "HBM4 공급 확대")
+    _write_local_news(cfg, "zdnet_semiconductor_articles.json", "https://zdnet.co.kr/view/?no=1", "DDR5 계약가")
+    _write_local_telegram(cfg, "20261001", "bumgore", [_telegram_msg(55036, "메모리 마켓 업데이트\n\nDRAM 수급 점검.")])
+    service = SyncService(cfg, embedder=_ExplodingEmbedder())
+
+    # 1) Empty state: no DB file yet -> everything is new, and the DB file is NOT created.
+    first = service.sync_local(dry_run=True, embed=True)
+    assert first.dry_run is True
+    assert first.errors == []
+    assert (first.scanned_files, first.skipped_files, first.pending_files) == (3, 0, 3)
+    assert (first.new_files, first.changed_files, first.forced_files) == (3, 0, 0)
+    assert first.pending_by_source_type == {"news": 2, "twitter": 0, "telegram": 1}
+    assert first.pending_embeds == 0
+    assert (first.processed_files, first.inserted_count, first.updated_count, first.embedded_count) == (0, 0, 0, 0)
+    assert first.snapshot_action is None
+    assert not cfg.db_path.exists()
+
+    # 2) Real sync shares the same plan metrics.
+    real = SyncService(cfg).sync_local()
+    assert real.dry_run is False
+    assert (real.processed_files, real.inserted_count) == (3, 3)
+    assert (real.new_files, real.pending_files, real.skipped_files) == (3, 3, 0)
+
+    # 3) One file changes (different size -> new fingerprint), one new Telegram file arrives,
+    #    one document gets embedded.
+    _write_local_news(cfg, "etnews_it_articles.json", "https://etnews.com/1", "HBM4 공급 확대 — 수정본 기사 제목")
+    _write_local_telegram(cfg, "20261002", "d_ticker", [_telegram_msg(4100, "AI 벤치마크 분석\n\n추론 모델 비교.")])
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        first_id = conn.execute("SELECT MIN(id) FROM contents").fetchone()[0]
+    _insert_embedding(cfg, first_id)
+
+    counts_before = _row_counts(cfg)
+    file_before = _db_file_state(cfg)
+
+    dry = service.sync_local(dry_run=True, embed=True)
+    assert dry.errors == []
+    assert (dry.scanned_files, dry.skipped_files, dry.pending_files) == (4, 2, 2)
+    assert (dry.new_files, dry.changed_files, dry.forced_files) == (1, 1, 0)
+    assert dry.pending_by_source_type == {"news": 1, "twitter": 0, "telegram": 1}
+    assert dry.pending_embeds == 2  # 3 documents, 1 embedded
+    assert dry.processed_files == 0
+
+    # 4) force=True: same-fingerprint files become "forced" re-ingests, nothing is skipped.
+    forced = service.sync_local(dry_run=True, force=True)
+    assert (forced.scanned_files, forced.skipped_files, forced.pending_files) == (4, 0, 4)
+    assert (forced.new_files, forced.changed_files, forced.forced_files) == (1, 1, 2)
+    assert forced.pending_by_source_type == {"news": 2, "twitter": 0, "telegram": 2}
+
+    # Scope/date filters apply to the preview exactly like a real run.
+    tele_only = service.sync_local(dry_run=True, scope="telegram", date_from="20261002")
+    assert (tele_only.scanned_files, tele_only.pending_files, tele_only.new_files) == (1, 1, 1)
+    assert tele_only.pending_by_source_type == {"news": 0, "twitter": 0, "telegram": 1}
+
+    # Zero side effects: no row changed, the main DB file is byte-identical and untouched.
+    assert _row_counts(cfg) == counts_before
+    assert _db_file_state(cfg) == file_before
+
+    # The real run then processes exactly what the preview announced.
+    after = SyncService(cfg).sync_local()
+    assert (after.processed_files, after.new_files, after.changed_files, after.skipped_files) == (2, 1, 1, 2)
+    assert after.pending_by_source_type == dry.pending_by_source_type
+
+
+def test_dry_run_treats_uninitialized_db_as_empty(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    _write_local_news(cfg, "etnews_it_articles.json", "https://etnews.com/2", "빈 DB 미리보기")
+    cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
+    sqlite3.connect(cfg.db_path).close()  # zero-byte / schema-less DB file
+    res = SyncService(cfg).sync_local(dry_run=True)
+    assert res.errors == []
+    assert (res.new_files, res.pending_files, res.pending_embeds) == (1, 1, 0)
+    assert cfg.db_path.stat().st_size == 0  # still schema-less: init_db was not run
+
+
+def test_gcs_dry_run_lists_metadata_only_and_never_reloads_or_uploads_snapshot(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path, storage_mode="cloud_run_snapshot")
+    fake_gcs = FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    bucket.put_json(
+        "news_data/20261020/etnews_it_articles.json",
+        [{"title": "HBM4 공급 확대", "url": "https://etnews.com/20261020000001",
+          "published_date": "2026-10-20", "content": "HBM4 양산 일정이 앞당겨지고 있다."}],
+        md5_hash="hash_news_v1",
+    )
+    bucket.put_json(
+        "news_data/20261020/telegram_d_ticker_20261020.json",
+        [_telegram_msg(4100, "AI 모델 평가 벤치마크 분석\n\n최신 추론 모델 성능 비교 정리.")],
+        md5_hash="hash_tele_v1",
+    )
+    service = SyncService(cfg, storage_client=fake_gcs, embedder=_ExplodingEmbedder())
+    window = {"date_from": "20261020", "date_to": "20261021"}
+
+    # No DB, no snapshot yet: pure listing, no downloads/uploads, DB file not created.
+    first = service.sync_gcs(dry_run=True, embed=True, **window)
+    assert first.errors == []
+    assert (first.scanned_files, first.new_files, first.pending_files) == (2, 2, 2)
+    assert first.pending_by_source_type == {"news": 1, "twitter": 0, "telegram": 1}
+    assert first.snapshot_action is None and first.snapshot_reload is None
+    assert bucket.download_calls == []
+    assert bucket.upload_calls == []
+    assert not cfg.db_path.exists()
+
+    real = SyncService(cfg, storage_client=fake_gcs).sync_gcs(**window)
+    assert (real.processed_files, real.snapshot_action, real.snapshot_generation) == (2, "uploaded", 1)
+
+    # Telegram file re-uploaded with a new message, a new X file arrives, and someone publishes a
+    # newer DB snapshot elsewhere (generation 1 -> 2).
+    bucket.put_json(
+        "news_data/20261020/telegram_d_ticker_20261020.json",
+        [_telegram_msg(4100, "AI 모델 평가 벤치마크 분석\n\n최신 추론 모델 성능 비교 정리."),
+         _telegram_msg(4101, "DRAM 계약가 상승세 점검\n\n서버용 DDR5 수요 견조.")],
+        md5_hash="hash_tele_v2",
+    )
+    bucket.put_json(
+        "news_data/20261021/pequityresearch_posts.json",
+        {"data": [{"url": "https://x.com/pequityresearch/status/9001", "id": "9001",
+                   "created_at": "2026-10-21T00:01:42.000Z", "text": "TPU shipments to double."}]},
+        md5_hash="hash_x_v1",
+    )
+    bucket.put_bytes(SNAPSHOT_BLOB, b"newer snapshot published elsewhere")
+    assert bucket.generation_of(SNAPSHOT_BLOB) == 2
+
+    downloads_before = list(bucket.download_calls)
+    uploads_before = list(bucket.upload_calls)
+    counts_before = _row_counts(cfg)
+    file_before = _db_file_state(cfg)
+    marker_gen_before = SnapshotManager(cfg, storage_client=fake_gcs).local_generation()
+
+    dry = service.sync_gcs(dry_run=True, embed=True, **window)
+    assert dry.errors == []
+    assert (dry.scanned_files, dry.skipped_files, dry.pending_files) == (3, 1, 2)
+    assert (dry.new_files, dry.changed_files, dry.forced_files) == (1, 1, 0)
+    assert dry.pending_by_source_type == {"news": 0, "twitter": 1, "telegram": 1}
+    assert dry.pending_embeds == 2  # nothing embedded yet
+    # The newer snapshot is reported, not reloaded.
+    assert (dry.snapshot_action, dry.snapshot_reload, dry.snapshot_generation) == ("reload_pending", "1->2", 1)
+
+    forced = service.sync_gcs(dry_run=True, force=True, **window)
+    assert (forced.skipped_files, forced.forced_files, forced.pending_files) == (0, 1, 3)
+
+    # Zero side effects: no blob content download (data files or snapshot), no snapshot upload,
+    # no DB/marker change.
+    assert bucket.download_calls == downloads_before
+    assert bucket.upload_calls == uploads_before
+    assert _row_counts(cfg) == counts_before
+    assert _db_file_state(cfg) == file_before
+    assert SnapshotManager(cfg, storage_client=fake_gcs).local_generation() == marker_gen_before == 1
+    assert bucket.generation_of(SNAPSHOT_BLOB) == 2
+
+
+def test_cli_dry_run_prints_preview_summary_without_creating_db(tmp_path: Path, monkeypatch, capsys) -> None:
+    from app.ingestion import sync_service as sync_module
+
+    cfg = _make_settings(tmp_path)
+    _write_local_news(cfg, "etnews_it_articles.json", "https://etnews.com/3", "CLI 미리보기")
+    _write_local_telegram(cfg, "20261001", "bumgore", [_telegram_msg(55036, "메모리 마켓\n\nDRAM 점검.")])
+    monkeypatch.setattr(sync_module, "get_settings", lambda: cfg)
+
+    for flag in ("--dry-run", "-n"):
+        assert sync_module.main([flag, "--scope", "all"]) == 0
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["dry_run"] is True
+        assert summary["scanned_files"] == 2
+        assert summary["pending_files"] == 2
+        assert summary["new_files"] == 2
+        assert summary["changed_files"] == 0
+        assert summary["forced_files"] == 0
+        assert summary["skipped_files"] == 0
+        assert summary["pending_by_source_type"] == {"news": 1, "twitter": 0, "telegram": 1}
+        assert summary["pending_embeds"] == 0
+        assert summary["processed_files"] == 0
+        assert summary["error_count"] == 0
+        assert not cfg.db_path.exists()
+
+    # Without the flag the CLI really syncs; the next preview then has nothing pending.
+    assert sync_module.main(["--scope", "all"]) == 0
+    real_summary = json.loads(capsys.readouterr().out)
+    assert real_summary["dry_run"] is False
+    assert real_summary["processed_files"] == 2
+    assert sync_module.main(["--dry-run"]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert (again["skipped_files"], again["pending_files"], again["pending_embeds"]) == (2, 0, 2)

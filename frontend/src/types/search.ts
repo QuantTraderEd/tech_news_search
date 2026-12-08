@@ -212,6 +212,8 @@ export interface SyncRequest {
   embed?: boolean;
   /** 1 ≤ max_embed ≤ 20000 */
   max_embed?: number | null;
+  /** Preview only: compare file metadata with synced_files; no download/DB write/embedding/upload. */
+  dry_run?: boolean;
 }
 
 /** schemas.SyncResponse */
@@ -229,9 +231,26 @@ export interface SyncResponse {
   skipped_records: number;
   embedded_count: number;
   by_source_type: Record<string, number>;
+  /** e.g. `uploaded`, `reloaded+uploaded`; dry run: `reload_pending` when a newer snapshot would be reloaded first. */
   snapshot_action: string | null;
+  snapshot_generation?: number | null;
+  snapshot_reload?: string | null;
   elapsed_ms: number;
   errors: string[];
+  // File plan & dry-run preview (I4-2). Optional so an older backend that omits them stays compatible.
+  // scanned_files = skipped_files + pending_files, pending_files = new_files + changed_files + forced_files
+  dry_run?: boolean;
+  /** Files a real run processes (all scanned files when force=true). */
+  pending_files?: number;
+  /** file_key not yet in synced_files. */
+  new_files?: number;
+  /** Known file whose fingerprint changed. */
+  changed_files?: number;
+  /** Same fingerprint, re-ingested only because force=true. */
+  forced_files?: number;
+  pending_by_source_type?: Record<string, number>;
+  /** Dry run only: documents already in the DB without an embedding. */
+  pending_embeds?: number;
 }
 
 // ---------------------------------------------------------------------------------------------

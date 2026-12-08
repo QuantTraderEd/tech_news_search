@@ -73,7 +73,18 @@ CREATE TRIGGER IF NOT EXISTS trg_contents_ad AFTER DELETE ON contents BEGIN
     VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_contents_au AFTER UPDATE ON contents BEGIN
+-- Re-index only when an FTS-indexed column (or the rowid link) actually changes. Display-only updates
+-- (source_label, metadata, categories, updated_at) and same-value upsert rewrites skip both FTS5 indexes.
+-- IS NOT is NULL-safe, so summary NULL -> text and text -> NULL are both detected.
+-- Existing databases with an older trg_contents_au are upgraded in place by init_db().
+CREATE TRIGGER IF NOT EXISTS trg_contents_au
+AFTER UPDATE OF id, title, summary, clean_content, original_text ON contents
+WHEN OLD.id IS NOT NEW.id
+    OR OLD.title IS NOT NEW.title
+    OR OLD.summary IS NOT NEW.summary
+    OR OLD.clean_content IS NOT NEW.clean_content
+    OR OLD.original_text IS NOT NEW.original_text
+BEGIN
     INSERT INTO contents_fts(contents_fts, rowid, title, summary, clean_content, original_text)
     VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
     INSERT INTO contents_fts(rowid, title, summary, clean_content, original_text)
