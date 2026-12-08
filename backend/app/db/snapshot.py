@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import gzip
+import json
 import logging
 import os
 import shutil
 import sqlite3
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +23,30 @@ logger = logging.getLogger(__name__)
 
 _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer
 
+# `<DB>.snapshot.json` records which GCS snapshot generation the DB file at db_path derives from.
+# Shared with app.db.pull_snapshot_cli (same file, same keys) so every SnapshotManager instance in a
+# process — bootstrap, per-request SyncService, CLI — agrees on the DB's lineage.
+SNAPSHOT_MARKER_SUFFIX = ".snapshot.json"
+
+
+class SnapshotConflictError(RuntimeError):
+    """Raised when the GCS snapshot changed since this DB was restored (HTTP 412 on upload)."""
+
+    def __init__(self, *, gcs_uri: str, expected_generation: int, message: str | None = None) -> None:
+        self.gcs_uri = gcs_uri
+        self.expected_generation = expected_generation
+        super().__init__(
+            message
+            or (
+                f"GCS snapshot {gcs_uri} was updated elsewhere (expected generation {expected_generation}); "
+                "upload aborted to avoid overwriting newer data."
+            )
+        )
+
 
 @dataclass(frozen=True)
 class SnapshotStatus:
-    """Result metadata returned by snapshot bootstrap, download, and upload operations."""
+    """Result metadata returned by snapshot bootstrap, download, upload, and refresh operations."""
 
     action: str
     storage_mode: str
@@ -32,6 +54,79 @@ class SnapshotStatus:
     gcs_uri: str | None = None
     raw_bytes: int = 0
     compressed_bytes: int = 0
+    generation: int | None = None  # GCS generation the DB derives from after the operation (0 = none)
+    previous_generation: int | None = None  # Base generation before a refresh/reload
+
+
+def snapshot_marker_path(db_path: Path) -> Path:
+    """Path of the `<DB>.snapshot.json` lineage marker next to db_path."""
+    return db_path.with_name(db_path.name + SNAPSHOT_MARKER_SUFFIX)
+
+
+def _coerce_generation(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def read_snapshot_marker(db_path: Path) -> dict[str, Any] | None:
+    """Return the parsed lineage marker for db_path, or None when absent/unreadable."""
+    marker = snapshot_marker_path(db_path)
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_snapshot_marker(
+    db_path: Path,
+    *,
+    gcs_uri: str,
+    generation: int | None,
+    action: str,
+    snapshot_size: int | None = None,
+    snapshot_updated: Any = None,
+) -> None:
+    """Atomically record the GCS generation db_path derives from (pull_snapshot_cli compatible keys)."""
+    updated = snapshot_updated.isoformat() if isinstance(snapshot_updated, dt.datetime) else snapshot_updated
+    payload: dict[str, Any] = {
+        "gcs_uri": gcs_uri,
+        "generation": generation,
+        "snapshot_size": snapshot_size,
+        "snapshot_updated": updated,
+        "action": action,
+        "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    }
+    if db_path.is_file():
+        st = db_path.stat()
+        payload["db_size"] = st.st_size
+        payload["db_mtime_ns"] = st.st_mtime_ns
+
+    marker = snapshot_marker_path(db_path)
+    fd, tmp_name = tempfile.mkstemp(dir=marker.parent, prefix=".snapshot_marker_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_name, marker)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _is_precondition_failed(exc: BaseException) -> bool:
+    """True for GCS HTTP 412 (if_generation_match mismatch)."""
+    if getattr(exc, "code", None) == 412:
+        return True
+    try:
+        from google.api_core.exceptions import PreconditionFailed
+    except ImportError:  # pragma: no cover - google-api-core ships with google-cloud-storage
+        return False
+    return isinstance(exc, PreconditionFailed)
 
 
 def _detect_compression(blob_name: str) -> str:
@@ -103,15 +198,124 @@ class SnapshotManager:
     def gcs_uri(self) -> str:
         return f"gs://{self.settings.gcs_bucket_name}/{self.settings.gcs_snapshot_blob}"
 
-    def _get_blob(self) -> Any:
+    def _get_bucket(self) -> Any:
         client = self._storage_client
         if client is None:
             from google.cloud import storage
 
             client = storage.Client()
             self._storage_client = client
-        bucket = client.bucket(self.settings.gcs_bucket_name)
-        return bucket.blob(self.settings.gcs_snapshot_blob)
+        return client.bucket(self.settings.gcs_bucket_name)
+
+    def _get_blob(self) -> Any:
+        """Fresh blob handle without generation metadata (used for unconditional/conditional uploads)."""
+        return self._get_bucket().blob(self.settings.gcs_snapshot_blob)
+
+    def _fetch_remote_blob(self) -> Any | None:
+        """Blob with server metadata (generation pinned), or None when the snapshot does not exist."""
+        return self._get_bucket().get_blob(self.settings.gcs_snapshot_blob)
+
+    def remote_generation(self) -> int:
+        """Current GCS snapshot generation (0 when the snapshot object does not exist)."""
+        blob = self._fetch_remote_blob()
+        if blob is None:
+            return 0
+        generation = _coerce_generation(getattr(blob, "generation", None))
+        if generation is None:
+            raise RuntimeError(f"GCS snapshot {self.gcs_uri} metadata has no generation.")
+        return generation
+
+    def local_generation(self) -> int | None:
+        """GCS generation db_path derives from per its marker (0 = started empty, None = unknown)."""
+        data = read_snapshot_marker(self.settings.db_path)
+        if data is None or data.get("gcs_uri") != self.gcs_uri:
+            return None
+        return _coerce_generation(data.get("generation"))
+
+    def _record(self, *, generation: int | None, action: str, blob: Any | None = None) -> None:
+        write_snapshot_marker(
+            self.settings.db_path,
+            gcs_uri=self.gcs_uri,
+            generation=generation,
+            action=action,
+            snapshot_size=getattr(blob, "size", None) if blob is not None else None,
+            snapshot_updated=getattr(blob, "updated", None) if blob is not None else None,
+        )
+
+    def refresh_if_stale(self) -> SnapshotStatus:
+        """Reload the GCS snapshot into db_path when its generation differs from the local base.
+
+        Called right before an incremental sync in cloud_run_snapshot mode so a warm instance never
+        layers new rows on top of a snapshot that was superseded elsewhere (e.g. a local bulk upload).
+        """
+        db_path = self.settings.db_path
+        if not self.settings.is_cloud_run_snapshot_mode:
+            return SnapshotStatus(
+                action="skipped_local_mode",
+                storage_mode=self.settings.storage_mode,
+                db_path=db_path,
+            )
+
+        local_gen = self.local_generation()
+        remote_gen = self.remote_generation()
+
+        if remote_gen == 0 and db_path.is_file():
+            if local_gen != 0:
+                logger.warning(
+                    "GCS snapshot %s is missing (local base generation=%s); keeping local DB %s, "
+                    "next upload will create the snapshot.",
+                    self.gcs_uri,
+                    local_gen,
+                    db_path,
+                )
+                self._record(generation=0, action="remote_missing")
+                return SnapshotStatus(
+                    action="remote_missing",
+                    storage_mode=self.settings.storage_mode,
+                    db_path=db_path,
+                    gcs_uri=self.gcs_uri,
+                    generation=0,
+                    previous_generation=local_gen,
+                )
+            return SnapshotStatus(
+                action="up_to_date",
+                storage_mode=self.settings.storage_mode,
+                db_path=db_path,
+                gcs_uri=self.gcs_uri,
+                generation=0,
+                previous_generation=0,
+            )
+
+        if local_gen == remote_gen and db_path.is_file():
+            return SnapshotStatus(
+                action="up_to_date",
+                storage_mode=self.settings.storage_mode,
+                db_path=db_path,
+                gcs_uri=self.gcs_uri,
+                generation=local_gen,
+                previous_generation=local_gen,
+            )
+
+        logger.info(
+            "GCS snapshot generation changed (local=%s -> remote=%s); reloading %s into %s before sync.",
+            local_gen,
+            remote_gen,
+            self.gcs_uri,
+            db_path,
+        )
+        status = self.download_snapshot()
+        logger.info(
+            "Reloaded GCS snapshot %s: generation %s -> %s (%s).",
+            self.gcs_uri,
+            local_gen,
+            status.generation,
+            status.action,
+        )
+        return replace(
+            status,
+            action="reloaded" if status.action == "restored" else status.action,
+            previous_generation=local_gen,
+        )
 
     def download_snapshot(self, *, force: bool = False) -> SnapshotStatus:
         """Download and atomically restore the compressed SQLite snapshot to db_path."""
@@ -124,16 +328,20 @@ class SnapshotManager:
 
         db_path = self.settings.db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        blob = self._get_blob()
+        # get_blob() returns metadata (generation) and pins the download to that exact generation,
+        # so the generation recorded in the marker always matches the restored bytes.
+        blob = self._fetch_remote_blob()
 
-        if not blob.exists():
+        if blob is None:
             logger.info("GCS snapshot %s not found; initializing empty DB at %s.", self.gcs_uri, db_path)
             init_db(db_path, settings=self.settings)
+            self._record(generation=0, action="initialized_empty")
             return SnapshotStatus(
                 action="initialized_empty",
                 storage_mode=self.settings.storage_mode,
                 db_path=db_path,
                 gcs_uri=self.gcs_uri,
+                generation=0,
             )
 
         compression = _detect_compression(self.settings.gcs_snapshot_blob)
@@ -165,8 +373,11 @@ class SnapshotManager:
 
             # Ensure newer tables/indexes/triggers are present without losing restored data.
             init_db(db_path, settings=self.settings)
+            generation = _coerce_generation(getattr(blob, "generation", None))
+            self._record(generation=generation, action="restored", blob=blob)
             logger.info(
-                "Restored snapshot (%d compressed -> %d raw bytes) to %s",
+                "Restored snapshot generation %s (%d compressed -> %d raw bytes) to %s",
+                generation,
                 compressed_bytes,
                 raw_bytes,
                 db_path,
@@ -178,6 +389,7 @@ class SnapshotManager:
                 gcs_uri=self.gcs_uri,
                 raw_bytes=raw_bytes,
                 compressed_bytes=compressed_bytes,
+                generation=generation,
             )
         finally:
             for tmp_path in (download_tmp, restored_tmp):
@@ -190,7 +402,14 @@ class SnapshotManager:
         force: bool = False,
         run_optimize: bool = True,
     ) -> SnapshotStatus:
-        """Create a consistent SQLite backup, compress it, and atomically upload to GCS."""
+        """Create a consistent SQLite backup, compress it, and atomically upload to GCS.
+
+        force=False uploads with ``if_generation_match`` set to the DB's base generation (0 when the
+        DB started empty or its lineage is unknown, i.e. "create only"), so a snapshot replaced
+        elsewhere is never overwritten; GCS answers 412 and SnapshotConflictError is raised.
+        force=True (explicit admin overwrite, e.g. from a local shell) uploads unconditionally.
+        Either way the new generation is recorded in the marker on success.
+        """
         if not force and not self.settings.is_cloud_run_snapshot_mode:
             return SnapshotStatus(
                 action="skipped_local_mode",
@@ -237,14 +456,43 @@ class SnapshotManager:
                     dst_conn.close()
 
             raw_bytes, compressed_bytes = compress_file(staging_db, compressed_tmp, compression)
+            expected_generation: int | None = None
+            if not force:
+                expected_generation = self.local_generation() or 0
             blob = self._get_blob()
             logger.info(
-                "Uploading SQLite snapshot (%d raw -> %d compressed bytes) to %s",
+                "Uploading SQLite snapshot (%d raw -> %d compressed bytes) to %s (%s)",
                 raw_bytes,
                 compressed_bytes,
                 self.gcs_uri,
+                "forced" if expected_generation is None else f"if_generation_match={expected_generation}",
             )
-            blob.upload_from_filename(str(compressed_tmp))
+            try:
+                if expected_generation is None:
+                    blob.upload_from_filename(str(compressed_tmp))
+                else:
+                    blob.upload_from_filename(str(compressed_tmp), if_generation_match=expected_generation)
+            except Exception as exc:
+                if expected_generation is not None and _is_precondition_failed(exc):
+                    logger.warning(
+                        "Snapshot upload rejected: %s changed since base generation %s (HTTP 412).",
+                        self.gcs_uri,
+                        expected_generation,
+                    )
+                    raise SnapshotConflictError(
+                        gcs_uri=self.gcs_uri,
+                        expected_generation=expected_generation,
+                    ) from exc
+                raise
+
+            new_generation = self._uploaded_generation(blob)
+            self._record(generation=new_generation, action="uploaded", blob=blob)
+            logger.info(
+                "Uploaded snapshot %s: generation %s -> %s",
+                self.gcs_uri,
+                "forced" if expected_generation is None else expected_generation,
+                new_generation,
+            )
 
             return SnapshotStatus(
                 action="uploaded",
@@ -253,11 +501,26 @@ class SnapshotManager:
                 gcs_uri=self.gcs_uri,
                 raw_bytes=raw_bytes,
                 compressed_bytes=compressed_bytes,
+                generation=new_generation,
+                previous_generation=expected_generation,
             )
         finally:
             for tmp_path in (staging_db, compressed_tmp):
                 if tmp_path is not None and tmp_path.exists():
                     tmp_path.unlink()
+
+
+    def _uploaded_generation(self, blob: Any) -> int | None:
+        """Generation of the object just written (upload response metadata, else a metadata re-read)."""
+        generation = _coerce_generation(getattr(blob, "generation", None))
+        if generation is not None:
+            return generation
+        try:
+            remote = self._fetch_remote_blob()
+        except Exception:  # pragma: no cover - best effort; marker falls back to "unknown"
+            logger.warning("Could not read generation of uploaded snapshot %s", self.gcs_uri, exc_info=True)
+            return None
+        return None if remote is None else _coerce_generation(getattr(remote, "generation", None))
 
 
 def bootstrap_database(

@@ -6,59 +6,16 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from app.config import get_settings
 from app.db.connection import db_session
+from app.db.snapshot import SnapshotConflictError, SnapshotManager, bootstrap_database
 from app.ingestion.sync_service import SyncService
+from tests.fake_gcs import FakeStorageClient
 
-
-class _FakeGcsBlob:
-    def __init__(self, name: str, data: bytes, md5_hash: str) -> None:
-        self.name = name
-        self._data = data
-        self.md5_hash = md5_hash
-        self.etag = md5_hash
-        self.size = len(data)
-        self.downloads = 0
-
-    def exists(self) -> bool:
-        return True
-
-    def download_as_bytes(self) -> bytes:
-        self.downloads += 1
-        return self._data
-
-    def download_to_filename(self, filename: str) -> None:
-        self.downloads += 1
-        Path(filename).write_bytes(self._data)
-
-    def upload_from_filename(self, filename: str) -> None:
-        self._data = Path(filename).read_bytes()
-
-
-class _FakeGcsBucket:
-    def __init__(self) -> None:
-        self.blobs: dict[str, _FakeGcsBlob] = {}
-
-    def put_json(self, name: str, payload: object, md5_hash: str) -> _FakeGcsBlob:
-        blob = _FakeGcsBlob(name, json.dumps(payload, ensure_ascii=False).encode("utf-8"), md5_hash)
-        self.blobs[name] = blob
-        return blob
-
-    def list_blobs(self, prefix: str = "") -> list[_FakeGcsBlob]:
-        return [b for name, b in sorted(self.blobs.items()) if name.startswith(prefix)]
-
-    def blob(self, name: str) -> _FakeGcsBlob:
-        if name not in self.blobs:
-            self.blobs[name] = _FakeGcsBlob(name, b"", "empty")
-        return self.blobs[name]
-
-
-class _FakeStorageClient:
-    def __init__(self) -> None:
-        self.buckets: dict[str, _FakeGcsBucket] = {}
-
-    def bucket(self, name: str) -> _FakeGcsBucket:
-        return self.buckets.setdefault(name, _FakeGcsBucket())
+# Re-exported for tests/test_telegram_archive.py.
+_FakeStorageClient = FakeStorageClient
 
 
 def _make_settings(tmp_path: Path, *, storage_mode: str = "local"):
@@ -387,3 +344,166 @@ def test_sync_refreshes_stale_source_labels_on_incremental_and_force_sync(tmp_pa
     with db_session(cfg.db_path, settings=cfg) as conn:
         label = conn.execute("SELECT source_label FROM contents WHERE source = 'bornlupin'").fetchone()["source_label"]
         assert label == "루팡 (@bornlupin)"
+
+
+# ---------------------------------------------------------------- I5-1 snapshot generation lock
+
+SNAPSHOT_BLOB = "search_db/news_search.db.zst"
+
+
+def _telegram_msg(msg_id: int, text: str) -> dict:
+    return {
+        "id": msg_id,
+        "date": "2026-10-20T10:00:00+00:00",
+        "text": text,
+        "views": 100,
+        "forwards": 1,
+        "url": f"https://t.me/d_ticker/{msg_id}",
+        "has_media": False,
+        "media_type": None,
+    }
+
+
+def _write_local_news(cfg, name: str, url: str, title: str) -> None:
+    cfg.mcp_local_data_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.mcp_local_data_dir / name).write_text(
+        json.dumps(
+            [{"title": title, "url": url, "published_date": "2026-10-19", "content": f"{title} 본문."}],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _urls(cfg) -> set[str]:
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        return {row[0] for row in conn.execute("SELECT canonical_url FROM contents")}
+
+
+def test_stale_warm_instance_reloads_newer_snapshot_before_sync_and_merges(tmp_path: Path) -> None:
+    for sub in ("dev", "a", "c"):
+        (tmp_path / sub).mkdir()
+    dev = _make_settings(tmp_path / "dev", storage_mode="local")  # developer's local DB
+    inst_a = _make_settings(tmp_path / "a", storage_mode="cloud_run_snapshot")  # warm Cloud Run instance
+    fake_gcs = FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+
+    # gen=1: developer publishes the first snapshot (DEV_PLAN §4.6 force upload).
+    _write_local_news(dev, "etnews_it_articles.json", "https://etnews.com/1", "HBM4 공급 확대")
+    SyncService(dev).sync_local()
+    assert SnapshotManager(dev, storage_client=fake_gcs).upload_snapshot(force=True).generation == 1
+
+    # Instance A cold-starts from gen=1 and stays warm.
+    boot = bootstrap_database(inst_a, storage_client=fake_gcs)
+    assert (boot.action, boot.generation) == ("restored", 1)
+    url_1 = next(iter(_urls(inst_a)))
+
+    # gen=2: developer bulk-syncs locally (new document) and force-uploads again.
+    _write_local_news(dev, "zdnet_semiconductor_articles.json", "https://zdnet.co.kr/view/?no=2", "DDR5 계약가 상승")
+    dev_res = SyncService(dev).sync_local()
+    assert dev_res.inserted_count == 1
+    assert SnapshotManager(dev, storage_client=fake_gcs).upload_snapshot(force=True).generation == 2
+    external_urls = _urls(dev)
+    assert len(external_urls) == 2
+
+    # A new GCS source file arrives; the stale instance A syncs it.
+    bucket.put_json(
+        "news_data/20261020/telegram_d_ticker_20261020.json",
+        [_telegram_msg(4100, "AI 모델 평가 벤치마크 분석\n\n최신 추론 모델 성능 비교 정리.")],
+        md5_hash="hash_tele_v1",
+    )
+    res = SyncService(inst_a, storage_client=fake_gcs).sync_gcs(date_from="20261020", date_to="20261020")
+
+    assert res.snapshot_reload == "1->2"
+    assert res.snapshot_action == "reloaded+uploaded"
+    assert res.inserted_count == 1
+    assert res.snapshot_generation == 3
+    assert bucket.upload_calls[-1] == (SNAPSHOT_BLOB, 2)  # conditional on the reloaded base
+    assert bucket.generation_of(SNAPSHOT_BLOB) == 3
+    assert SnapshotManager(inst_a, storage_client=fake_gcs).local_generation() == 3
+
+    # gen=3 keeps the developer's gen=2 documents AND the new incremental document.
+    merged = external_urls | {"https://t.me/d_ticker/4100"}
+    assert url_1 in merged
+    assert _urls(inst_a) == merged
+    inst_c = _make_settings(tmp_path / "c", storage_mode="cloud_run_snapshot")
+    assert bootstrap_database(inst_c, storage_client=fake_gcs).generation == 3
+    assert _urls(inst_c) == merged
+
+    # Same container, next sync: base is already gen=3 -> no reload, conditional upload on 3.
+    bucket.put_json(
+        "news_data/20261020/telegram_d_ticker_20261020.json",
+        [_telegram_msg(4100, "AI 모델 평가 벤치마크 분석\n\n최신 추론 모델 성능 비교 정리."),
+         _telegram_msg(4101, "DRAM 계약가 상승세 점검\n\n서버용 DDR5 수요 견조.")],
+        md5_hash="hash_tele_v2",
+    )
+    downloads_before = bucket.download_calls.count(SNAPSHOT_BLOB)
+    res2 = SyncService(inst_a, storage_client=fake_gcs).sync_gcs(date_from="20261020", date_to="20261020")
+    assert res2.snapshot_reload is None
+    assert res2.snapshot_action == "uploaded"
+    assert bucket.upload_calls[-1] == (SNAPSHOT_BLOB, 3)
+    assert res2.snapshot_generation == 4
+    assert bucket.download_calls.count(SNAPSHOT_BLOB) == downloads_before
+
+
+def test_concurrent_external_upload_during_sync_raises_conflict_then_retry_recovers(tmp_path: Path) -> None:
+    for sub in ("ext", "a"):
+        (tmp_path / sub).mkdir()
+    ext = _make_settings(tmp_path / "ext", storage_mode="local")
+    inst_a = _make_settings(tmp_path / "a", storage_mode="cloud_run_snapshot")
+    fake_gcs = FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+
+    bootstrap_database(inst_a, storage_client=fake_gcs)  # no snapshot yet -> generation 0
+    bucket.put_json(
+        "news_data/20261020/telegram_d_ticker_20261020.json",
+        [_telegram_msg(4100, "AI 모델 평가 벤치마크 분석\n\n최신 추론 모델 성능 비교 정리.")],
+        md5_hash="hash_tele_v1",
+    )
+
+    # While A is syncing, someone else publishes a snapshot right before A's upload.
+    _write_local_news(ext, "etnews_it_articles.json", "https://etnews.com/77", "외부 업로드 문서")
+    SyncService(ext).sync_local()
+
+    def _external_upload(_name: str) -> None:
+        bucket.before_upload = None  # one-shot
+        SnapshotManager(ext, storage_client=fake_gcs).upload_snapshot(force=True)
+
+    bucket.before_upload = _external_upload
+    with pytest.raises(SnapshotConflictError) as excinfo:
+        SyncService(inst_a, storage_client=fake_gcs).sync_gcs(date_from="20261020", date_to="20261020")
+    assert excinfo.value.expected_generation == 0
+    assert bucket.generation_of(SNAPSHOT_BLOB) == 1  # external snapshot survives
+    assert SnapshotManager(inst_a, storage_client=fake_gcs).local_generation() == 0
+
+    # Retrying reloads the external snapshot first, re-ingests the file, and uploads gen=2.
+    res = SyncService(inst_a, storage_client=fake_gcs).sync_gcs(date_from="20261020", date_to="20261020")
+    assert res.snapshot_reload == "0->1"
+    assert res.processed_files == 1
+    assert res.snapshot_generation == 2
+    assert _urls(inst_a) == {"https://etnews.com/77", "https://t.me/d_ticker/4100"}
+
+
+def test_snapshot_metadata_check_failure_is_reported_and_sync_continues(tmp_path: Path, monkeypatch) -> None:
+    cfg = _make_settings(tmp_path, storage_mode="cloud_run_snapshot")
+    _write_local_news(cfg, "etnews_it_articles.json", "https://etnews.com/5", "로컬 문서")
+
+    def _boom(self) -> int:
+        raise RuntimeError("GCS unavailable")
+
+    monkeypatch.setattr(SnapshotManager, "remote_generation", _boom)
+    res = SyncService(cfg, storage_client=FakeStorageClient()).sync_local(upload_snapshot=False)
+    assert res.processed_files == 1
+    assert res.snapshot_action is None
+    assert any(err.startswith("snapshot_check: RuntimeError") for err in res.errors)
+
+
+def test_local_mode_sync_never_checks_gcs_snapshot(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path, storage_mode="local")
+    _write_local_news(cfg, "etnews_it_articles.json", "https://etnews.com/6", "로컬 모드 문서")
+    fake_gcs = FakeStorageClient()
+    res = SyncService(cfg, storage_client=fake_gcs).sync_local()
+    assert res.processed_files == 1
+    assert res.snapshot_action is None
+    assert res.snapshot_generation is None
+    assert fake_gcs.buckets == {}

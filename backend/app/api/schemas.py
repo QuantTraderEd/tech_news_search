@@ -164,6 +164,8 @@ class SyncResponse(BaseModel):
     embedded_count: int = 0
     by_source_type: dict[str, int]
     snapshot_action: str | None = None
+    snapshot_generation: int | None = None
+    snapshot_reload: str | None = None
     elapsed_ms: float
     errors: list[str] = Field(default_factory=list)
 

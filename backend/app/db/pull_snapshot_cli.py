@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.config import Settings, get_settings
-from app.db.snapshot import SnapshotManager
+from app.db.snapshot import SNAPSHOT_MARKER_SUFFIX, SnapshotManager, snapshot_marker_path
 
 # `python -m` 으로 실행하면 __name__ 이 "__main__" 이 되므로 이름을 고정해 app.* 로거 계층에 둔다.
 logger = logging.getLogger("app.db.pull_snapshot_cli")
@@ -38,7 +38,7 @@ logger = logging.getLogger("app.db.pull_snapshot_cli")
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(filename)s %(lineno)d: %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 
-MARKER_SUFFIX = ".snapshot.json"
+MARKER_SUFFIX = SNAPSHOT_MARKER_SUFFIX  # 마커 파일은 SnapshotManager(Cloud Run 동기화)와 공유한다
 SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 DEFAULT_KEEP_BACKUPS = 3
 
@@ -67,7 +67,7 @@ class PullResult:
 
 
 def marker_path(db_path: Path) -> Path:
-    return db_path.with_name(db_path.name + MARKER_SUFFIX)
+    return snapshot_marker_path(db_path)
 
 
 def _sidecars(db_path: Path) -> list[Path]:
@@ -345,6 +345,10 @@ def pull_snapshot(
     status = manager.download_snapshot(force=True)
     if status.action != "restored":
         raise PullError(f"스냅샷 복원 실패: {status.action}")
+    if status.generation is not None and status.generation != remote.generation:
+        # 메타데이터 조회와 다운로드 사이에 스냅샷이 바뀌었다 → 실제로 받은 generation 을 기록한다.
+        remote = fetch_remote(settings, storage_client)
+        result.remote = remote
     os.chmod(db_path, file_mode)
 
     check = quick_check(db_path)
