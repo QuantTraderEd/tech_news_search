@@ -212,6 +212,189 @@ def test_telegram_normalization_empty_skip_and_archive_header_title() -> None:
     }
 
 
+def test_telegram_title_skips_emoji_only_lines_and_falls_back() -> None:
+    # Emoji-only first line (breaking-news marker) is skipped; the next line is the headline.
+    assert (
+        extract_telegram_title(
+            "⚡️⚡️⚡️⚡️⚡️⚡️\n앤트로픽이 기업공개(IPO)를 앞두고 새로운 AI 모델 출시를 검토 중.\n\n세부 내용"
+        )
+        == "앤트로픽이 기업공개(IPO)를 앞두고 새로운 AI 모델 출시를 검토 중."
+    )
+    assert extract_telegram_title("❤️❤️❤️\n\n코스피 신고가") == "코스피 신고가"
+    assert extract_telegram_title("⚠️⚡️⚡️⚡️⚡️⚡️⚡️⚠️\n[속보] DMZ서 폭발") == "[속보] DMZ서 폭발"
+    assert extract_telegram_title("🚨🚨\n→ ➡️ ...\n----\n미 중부사령부, 이란 공격 시작 발표") == (
+        "미 중부사령부, 이란 공격 시작 발표"
+    )
+
+    # Emoji glued to real text is a normal headline and stays untouched.
+    assert extract_telegram_title("🎯 뉴욕증시\n\n- 다우 +0.5%") == "🎯 뉴욕증시"
+    assert extract_telegram_title("⚡️⚡️⚡️ 트럼프 “이란 문제 결정 단계”\n\n본문") == "⚡️⚡️⚡️ 트럼프 “이란 문제 결정 단계”"
+    # A keycap digit counts as a meaningful character.
+    assert extract_telegram_title("1️⃣\n둘째 줄") == "1️⃣"
+
+    # A post with nothing but emoji/symbols falls back to its first non-empty line (never "").
+    assert extract_telegram_title("\n  ❤️❤️❤️  \n😉😉😉\n") == "❤️❤️❤️"
+    assert extract_telegram_title("?????") == "?????"
+    assert extract_telegram_title("   \n\n ") == ""
+
+    msg = normalize_telegram_message(
+        {
+            "id": 1,
+            "date": "2026-11-06T00:00:05+00:00",
+            "text": "😭😭😭😭",
+            "url": "https://t.me/one_going/1",
+        },
+        channel_name="one_going",
+        collected_ymd="20261106",
+    )
+    assert msg is not None
+    assert msg.title == "😭😭😭😭"
+    assert msg.clean_content == "😭😭😭😭"
+
+
+def test_telegram_title_archive_date_header_with_emoji_line() -> None:
+    # Date header -> emoji-only line -> real headline (3-line structure).
+    assert (
+        extract_telegram_title("🗓 2026.01.13 원문\n⚡️⚡️⚡️⚡️⚡️⚡️\n\nSK하이닉스, 인텔과 미국 내 메모리 생산 협력 논의\n본문")
+        == "[2026.01.13] SK하이닉스, 인텔과 미국 내 메모리 생산 협력 논의"
+    )
+    # Date header followed by a byline tag combines all three parts.
+    assert (
+        extract_telegram_title("🗓 2026.01.13 원문\n[SK증권 반도체 한동희]\n7월 반도체 수출액 잠정치")
+        == "[2026.01.13] [SK증권 반도체 한동희] 7월 반도체 수출액 잠정치"
+    )
+    # Header only (or header + emoji only) keeps the header line.
+    assert extract_telegram_title("🗓 2026.01.13 원문") == "🗓 2026.01.13 원문"
+    assert extract_telegram_title("🗓 2026.01.13 원문\n⚡️⚡️⚡️") == "🗓 2026.01.13 원문"
+
+
+def test_telegram_title_skips_forwarding_preamble() -> None:
+    # '제목 [삼성증권]' -> '[Web발신]' -> actual report title (s_esthermobility).
+    assert (
+        extract_telegram_title(
+            "제목 [삼성증권]\n[Web발신]\n[HL만도 2Q26Review: 2027년에 확인될 신규수주] \n\n- 2분기에 역대 최대 매출 달성."
+        )
+        == "[HL만도 2Q26Review: 2027년에 확인될 신규수주]"
+    )
+    # '제목 XXX' is skipped only because '[Web발신]' follows it.
+    assert (
+        extract_telegram_title("제목 테슬라 \n[Web발신] \n[테슬라 3Q26Preview: 벌여 놓은 일은 많은데]\n- 3분기 판매")
+        == "[테슬라 3Q26Preview: 벌여 놓은 일은 많은데]"
+    )
+    assert extract_telegram_title("[Web발신]\n[현대위아: 두번째 전성기 개막]\n- 본문") == "[현대위아: 두번째 전성기 개막]"
+    # Forward marker + greeting + self-introduction lines are all skipped.
+    assert (
+        extract_telegram_title("[Web발신]\n안녕하십니까\n=버블 형성 3단계=\n\n* 본문")
+        == "=버블 형성 3단계="
+    )
+    assert extract_telegram_title("(광고)\n[국제발신]\n신규 펀드 출시 안내") == "신규 펀드 출시 안내"
+    assert (
+        extract_telegram_title("안녕하세요? 삼성 모빌리티 임은영입니다.\n하반기 전망자료를 발간했습니다.")
+        == "하반기 전망자료를 발간했습니다."
+    )
+
+    # Ordinary lines that merely contain '제목'/'광고'/'안녕하세요' are kept.
+    assert extract_telegram_title("제목) 트럼프는 되고 왜 나는 안되는건데\n본문") == "제목) 트럼프는 되고 왜 나는 안되는건데"
+    assert extract_telegram_title("제목 현대차\n본문 첫 줄") == "제목 현대차"
+    assert extract_telegram_title("(광고 아님)\n본문") == "(광고 아님)"
+    assert extract_telegram_title("안녕하세요 책 발간합니다\n본문") == "안녕하세요 책 발간합니다"
+
+    # Only boilerplate: fall back to the first line instead of an empty title.
+    assert extract_telegram_title("[Web발신]") == "[Web발신]"
+    assert extract_telegram_title("제목 [삼성증권]\n[Web발신]") == "제목 [삼성증권]"
+
+
+def test_telegram_title_standalone_tag_combination() -> None:
+    # Broker/analyst byline + next headline (leading ▶ decoration stripped).
+    assert (
+        extract_telegram_title(
+            "[메리츠증권 반도체/디스플레이 김선우] \n\n▶ SK하이닉스 청주 공장서 화재…\"불길 잡혀\"\n\n- 1일 오전 화재 발생"
+        )
+        == '[메리츠증권 반도체/디스플레이 김선우] SK하이닉스 청주 공장서 화재…"불길 잡혀"'
+    )
+    assert (
+        extract_telegram_title("[메리츠증권 반도체/디스플레이 김선우]\n\n[DRAMeXchange 11월 PC DRAM 고정가 발표]\n- 내용")
+        == "[메리츠증권 반도체/디스플레이 김선우] [DRAMeXchange 11월 PC DRAM 고정가 발표]"
+    )
+    # Byline + greeting line + headline: the greeting is skipped.
+    assert (
+        extract_telegram_title(
+            "[교보증권 음식료/화장품 권우정]\n안녕하세요, 금일 코스맥스 2Q26 리뷰 발간했습니다. 전 법인이 호조\n코스맥스(192820)"
+        )
+        == "[교보증권 음식료/화장품 권우정] 코스맥스(192820)"
+    )
+    # Corner tag + greeting (skipped) + short headline line.
+    assert (
+        extract_telegram_title(
+            "[Japan Market Comment]\n\n안녕하세요. 삼성증권 리서치센터에서 일본 주식시장을 담당하고 있는 이창희입니다. "
+            "오늘의 일본 소식 공유해 드리오니 아래 내용 확인 부탁드립니다.\n\nTOPIX　　　4,096.78　　-0.34%"
+        )
+        == "[Japan Market Comment] TOPIX 4,096.78 -0.34%"
+    )
+    assert extract_telegram_title("[Official]\nKevin Warsh 차기 연준 의장으로 지명") == (
+        "[Official] Kevin Warsh 차기 연준 의장으로 지명"
+    )
+
+    # Corner tag followed by a bullet / numbered section / note is not joined.
+    assert extract_telegram_title("[Memory]\n* 피어슨 ceo 코멘트 기다리는 중") == "[Memory]"
+    assert extract_telegram_title("[Japan Market Comment]\n① Market & Company News\n■ 내용") == "[Japan Market Comment]"
+    assert extract_telegram_title("[10월 FOMC 의사록]\n■ 통화정책\n• 대부분 동결 지지") == "[10월 FOMC 의사록]"
+    # Corner tag followed by a long paragraph keeps the tag (the tag itself carries the topic).
+    long_para = "역시나 문제는 에너지. 9월 CPI는 전월 대비 0.6% 상승했고 전년 대비로는 3.7%를 기록. 근원은 전월 대비 0.3%로 예상치를 웃돌았음."
+    assert extract_telegram_title(f"[9월 CPI와 인플레 세부 흐름]\n{long_para}") == "[9월 CPI와 인플레 세부 흐름]"
+    # A URL or a too-short fragment is never joined.
+    assert extract_telegram_title("[SK증권 해외주식 박제민]\nhttps://example.com/report.pdf") == "[SK증권 해외주식 박제민]"
+    assert extract_telegram_title("[Apple 이슈]\n가격") == "[Apple 이슈]"
+    # ...but a byline tag has no topic of its own, so even a short report title is joined.
+    assert extract_telegram_title("[SK증권 반도체 한동희, 손 건]\n되돌림\n코어위브에서 확인된 우려의 완화") == (
+        "[SK증권 반도체 한동희, 손 건] 되돌림"
+    )
+
+    # '[속보] 제목' already has a headline after the closing bracket: not joined.
+    assert extract_telegram_title("[속보] 엔비디아 차세대 루빈 공개\n\n엔비디아가 오늘 발표했다.") == "[속보] 엔비디아 차세대 루빈 공개"
+    # Bracketed headlines (commas, quotes, ellipsis, colon, padded, '증권' inside words) are not tags.
+    assert (
+        extract_telegram_title("[미 하원, 중국 AI칩 수출허가 공개…엔비디아·AMD 88만개 승인]\n*미국 정부, 87만9,000개 승인")
+        == "[미 하원, 중국 AI칩 수출허가 공개…엔비디아·AMD 88만개 승인]"
+    )
+    assert (
+        extract_telegram_title("[메타 3분기 실적 예상 상회, 광고 성장 지속과 AI 투자 확대]\n3분기 주요 실적")
+        == "[메타 3분기 실적 예상 상회, 광고 성장 지속과 AI 투자 확대]"
+    )
+    assert (
+        extract_telegram_title("[Kioxia(285A·도쿄증권거래소) — 매도 주문 집중에 따른 거래 미체결]\n키옥시아에 매도 주문 집중")
+        == "[Kioxia(285A·도쿄증권거래소) — 매도 주문 집중에 따른 거래 미체결]"
+    )
+    assert extract_telegram_title("[ 구글 나노바나나2 공개 ]\n새벽에 공개된 소식입니다") == "[ 구글 나노바나나2 공개 ]"
+
+    # A standalone tag with nothing else (short post) falls back to the tag itself.
+    assert extract_telegram_title("[코스피 매수 사이드카 발동 🚨]") == "[코스피 매수 사이드카 발동 🚨]"
+    assert extract_telegram_title("[메리츠증권 반도체/디스플레이 김선우]\n⚡️⚡️⚡️") == "[메리츠증권 반도체/디스플레이 김선우]"
+    assert extract_telegram_title("[SK증권 반도체 한동희]\n안녕하세요, SK증권 반도체 한동희입니다.") == "[SK증권 반도체 한동희]"
+
+
+def test_telegram_title_max_len_truncation() -> None:
+    long_line = "가" * 100
+    title = extract_telegram_title(long_line)
+    assert len(title) == 80
+    assert title == "가" * 79 + "…"
+
+    # Exactly max_len is kept as is.
+    assert extract_telegram_title("나" * 80) == "나" * 80
+
+    # The joined '[tag] headline' is truncated as a whole, with trailing spaces stripped before '…'.
+    joined = extract_telegram_title(
+        "[메리츠증권 전기전자/IT부품 양승수]\n어제 장 초반 두산 전자BG가 북미 NV사 공급망에서 탈락하고, 중국 CCL 업체가 해당 물량을 독점 공급한다는 내용이 확산"
+    )
+    assert joined == (
+        "[메리츠증권 전기전자/IT부품 양승수] 어제 장 초반 두산 전자BG가 북미 NV사 공급망에서 탈락하고, 중국 CCL 업체가 해당 물량을 독점…"
+    )
+    assert len(joined) <= 80
+    assert not joined[:-1].endswith(" ")
+
+    assert extract_telegram_title("⚡️⚡️⚡️\n" + "다" * 30, max_len=10) == "다" * 9 + "…"
+
+
 def test_filename_classification_edge_cases() -> None:
     # SemiAnalysis_ ends with an underscore -> SemiAnalysis__posts.json
     semi = classify_data_filename("SemiAnalysis__posts.json", default_ymd="20261117")

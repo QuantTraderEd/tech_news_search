@@ -156,6 +156,29 @@ def test_normalize_archive_restores_dates_titles_and_metadata() -> None:
     assert "date_source" not in regular.metadata
 
 
+def test_normalize_archive_titles_skip_emoji_lines_and_join_byline_tags() -> None:
+    """Archive bodies (header stripped) use the same cleaned-up title extraction as regular posts."""
+    payload = [
+        _msg(1, "2026-11-06T00:00:01+00:00", "🗓 2026.07.01 원문\n⚡️⚡️⚡️⚡️⚡️⚡️\nSK하이닉스, 인텔과 메모리 협력 논의"),
+        _msg(
+            2,
+            "2026-11-06T00:00:02+00:00",
+            "🗓 2026.07.01 원문\n[메리츠증권 반도체/디스플레이 김선우]\n\n▶ 반도체: 서버 DRAM 고정가 상방 압력\n- 세부",
+        ),
+        _msg(3, "2026-11-06T00:00:03+00:00", "🗓 2026.07.01 원문\n😉😉😉"),
+    ]
+    records, skipped = normalize_archive_channel_messages(
+        payload, channel_name="aethersemiconductor", collected_ymd="20261106", anchors={}
+    )
+    assert skipped == 0
+    titles = {rec.external_id: rec.title for rec in records}
+    assert titles == {
+        "1": "SK하이닉스, 인텔과 메모리 협력 논의",
+        "2": "[메리츠증권 반도체/디스플레이 김선우] 반도체: 서버 DRAM 고정가 상방 압력",
+        "3": "😉😉😉",  # emoji-only body falls back to its first line instead of being dropped
+    }
+
+
 def test_match_archive_anchors_uses_kst_dates_priority_and_chronological_order() -> None:
     payload = [
         _msg(1, "2026-11-06T00:00:01+00:00", "🗓 2026.07.01 원문\n\nAAAA 첫번째 리포트 본문입니다"),
