@@ -72,6 +72,30 @@ def compute_content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def compute_embedding_hash(
+    *,
+    title: str,
+    summary: str | None = None,
+    clean_content: str = "",
+    original_text: str = "",
+) -> str:
+    """Return the label-independent change-detection hash stored in content_embeddings.content_hash.
+
+    The text sent to Gemini still starts with ``[source_label]``, but the hash covers only the
+    semantic body (title/summary/clean_content/original_text, with the same truncation rules), so
+    renaming a channel's display label in config.py never triggers a paid re-embedding.
+    """
+    return compute_content_hash(
+        build_embedding_text(
+            title=title,
+            summary=summary,
+            clean_content=clean_content,
+            original_text=original_text,
+            source_label="",
+        )
+    )
+
+
 def l2_normalize(vector: np.ndarray) -> np.ndarray:
     """Normalize a 1D float32 vector to unit L2 length (safely returning zeros if norm is 0)."""
     arr = np.asarray(vector, dtype=np.float32)
@@ -276,6 +300,9 @@ class GeminiEmbedder:
             ).fetchall()
 
             pending: list[tuple[int, str, str]] = []
+            # (content_id, legacy_hash, new_hash) rows whose body is unchanged but whose stored hash
+            # still uses the pre-I2-4 label-inclusive format.
+            hash_migrations: list[tuple[int, str, str]] = []
             for row in rows:
                 emb_text = build_embedding_text(
                     title=row["title"],
@@ -286,17 +313,30 @@ class GeminiEmbedder:
                 )
                 if not emb_text:
                     continue
-                content_hash = compute_content_hash(emb_text)
-                if (
-                    row["emb_model"] == model
-                    and row["emb_dim"] == dim
-                    and row["emb_hash"] == content_hash
-                ):
-                    stats.skipped_unchanged += 1
-                    continue
+                content_hash = compute_embedding_hash(
+                    title=row["title"],
+                    summary=row["summary"],
+                    clean_content=row["clean_content"],
+                    original_text=row["original_text"],
+                )
+                stored_hash = row["emb_hash"]
+                if row["emb_model"] == model and row["emb_dim"] == dim and stored_hash is not None:
+                    if stored_hash == content_hash:
+                        stats.skipped_unchanged += 1
+                        continue
+                    # Legacy hash = sha256 of the full label-prefixed text. A match means the body is
+                    # unchanged, so only the stored hash is upgraded (no Gemini API call).
+                    legacy_hash = compute_content_hash(emb_text)
+                    if stored_hash == legacy_hash:
+                        stats.skipped_unchanged += 1
+                        hash_migrations.append((int(row["id"]), legacy_hash, content_hash))
+                        continue
                 pending.append((int(row["id"]), content_hash, emb_text))
                 if max_items is not None and len(pending) >= max_items:
                     break
+
+            if hash_migrations:
+                self._migrate_legacy_hashes(conn, hash_migrations)
 
             stats.candidates = len(pending)
             for idx in range(0, len(pending), batch_sz):
@@ -341,6 +381,33 @@ class GeminiEmbedder:
 
         stats.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return stats
+
+    @staticmethod
+    def _migrate_legacy_hashes(
+        conn: Any,
+        migrations: list[tuple[int, str, str]],
+        *,
+        chunk_size: int = 1000,
+    ) -> int:
+        """Rewrite legacy label-inclusive content_hash values to label-independent ones in place.
+
+        Committed before any API batch so the upgrade survives a later embedding failure. The
+        ``content_hash = legacy`` guard avoids clobbering a hash another process just rewrote.
+        """
+        migrated = 0
+        for idx in range(0, len(migrations), chunk_size):
+            chunk = migrations[idx : idx + chunk_size]
+            with conn:
+                cur = conn.executemany(
+                    "UPDATE content_embeddings SET content_hash = ? WHERE content_id = ? AND content_hash = ?",
+                    [(new_hash, content_id, legacy_hash) for content_id, legacy_hash, new_hash in chunk],
+                )
+                migrated += max(cur.rowcount, 0)
+        logger.info(
+            "Migrated %d legacy embedding hashes to label-independent hashes without API calls.",
+            migrated,
+        )
+        return migrated
 
 
 def main(argv: list[str] | None = None) -> int:

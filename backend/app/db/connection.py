@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from app.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_PATH = Path(__file__).resolve().with_name("schema.sql")
 
@@ -89,8 +93,70 @@ def init_db(
 
     with db_session(target, settings=cfg, commit=True) as conn:
         conn.executescript(schema_sql)
+        _reconcile_triggers(conn, schema_sql)
 
     return None if is_memory else Path(target)
+
+
+_TRIGGER_DDL_RE = re.compile(
+    r"CREATE\s+TRIGGER\s+IF\s+NOT\s+EXISTS\s+(\w+)\b.*?\bEND\s*;",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _schema_trigger_ddl(schema_sql: str) -> dict[str, str]:
+    """Extract {trigger_name: CREATE TRIGGER statement} from schema.sql (single source of truth)."""
+    return {m.group(1): m.group(0) for m in _TRIGGER_DDL_RE.finditer(schema_sql)}
+
+
+def _normalize_trigger_sql(sql: str) -> str:
+    """Normalize trigger DDL the way sqlite_master stores it: no IF NOT EXISTS, no ';', single spaces."""
+    text = re.sub(r"^\s*CREATE\s+TRIGGER\s+IF\s+NOT\s+EXISTS\s+", "CREATE TRIGGER ", sql, flags=re.IGNORECASE)
+    text = text.strip().rstrip(";").strip()
+    return " ".join(text.split())
+
+
+def _stale_triggers(conn: sqlite3.Connection, expected: dict[str, str]) -> list[str]:
+    stored = {
+        row[0]: row[1]
+        for row in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall()
+    }
+    return [
+        name
+        for name, ddl in expected.items()
+        if name in stored and _normalize_trigger_sql(stored[name] or "") != _normalize_trigger_sql(ddl)
+    ]
+
+
+def _reconcile_triggers(conn: sqlite3.Connection, schema_sql: str) -> list[str]:
+    """Replace outdated triggers in existing databases with the schema.sql definitions.
+
+    CREATE TRIGGER IF NOT EXISTS never replaces an existing trigger, so databases created before a
+    trigger change (e.g. the pre-I2-4 column-agnostic trg_contents_au) would keep the old behavior.
+    This is read-only when every trigger already matches, so repeated init_db() calls do not touch
+    the database file. Returns the names of replaced triggers.
+    """
+    expected = _schema_trigger_ddl(schema_sql)
+    if not expected or not _stale_triggers(conn, expected):
+        return []
+
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Re-check under the write lock: a concurrent init_db() may have already upgraded them.
+        stale = _stale_triggers(conn, expected)
+        for name in stale:
+            conn.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+            conn.execute(expected[name])
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+    if stale:
+        logger.info("Upgraded outdated SQLite triggers to schema.sql definitions: %s", ", ".join(stale))
+    return stale
 
 
 def optimize_fts(conn: sqlite3.Connection) -> None:
