@@ -13,7 +13,14 @@ from fastapi.testclient import TestClient
 from app.config import get_settings
 from app.db.connection import db_session, init_db
 from app.main import create_app
-from app.rag.embedder import GeminiEmbedder, pack_embedding, unpack_embedding
+from app.rag.embedder import (
+    GeminiEmbedder,
+    build_embedding_text,
+    compute_content_hash,
+    compute_embedding_hash,
+    pack_embedding,
+    unpack_embedding,
+)
 from app.rag.retriever import HybridRetriever, extract_rag_keywords
 from app.rag.service import RagService, extract_cited_indices
 from app.search.repository import SearchFilters
@@ -241,6 +248,166 @@ def test_embedder_incremental_hash_dedup_and_retry_backoff(tmp_path: Path) -> No
     st3 = embedder.embed_pending(batch_size=10)
     assert st3.embedded_count == 1
     assert st3.skipped_unchanged == 3
+
+
+def _counting_embedder(cfg) -> tuple[GeminiEmbedder, dict[str, int]]:
+    counter = {"calls": 0, "texts": 0}
+
+    def embed_fn(texts: list[str], task_type: str) -> list[list[float]]:
+        counter["calls"] += 1
+        counter["texts"] += len(texts)
+        return _topic_embed_fn(texts, task_type)
+
+    return GeminiEmbedder(settings=cfg, embed_fn=embed_fn, sleep_fn=lambda _sec: None), counter
+
+
+def _embedding_rows(cfg) -> dict[int, tuple[str, bytes, str]]:
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        return {
+            int(r["content_id"]): (r["content_hash"], bytes(r["embedding"]), r["embedded_at"])
+            for r in conn.execute("SELECT content_id, content_hash, embedding, embedded_at FROM content_embeddings")
+        }
+
+
+def _set_label(cfg, source: str, label: str) -> None:
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        cur = conn.execute("UPDATE contents SET source_label = ? WHERE source = ?", (label, source))
+        assert cur.rowcount == 1
+
+
+def test_embedder_label_only_change_skips_reembedding(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    embedder, counter = _counting_embedder(cfg)
+
+    st1 = embedder.embed_pending(batch_size=10)
+    assert st1.embedded_count == 4
+    stored = _embedding_rows(cfg)
+
+    # Stored hash is label-independent; the text sent to Gemini still carries the display label.
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        row = conn.execute("SELECT * FROM contents WHERE source = 'bumgore'").fetchone()
+    body = {k: row[k] for k in ("title", "summary", "clean_content", "original_text")}
+    assert stored[int(row["id"])][0] == compute_embedding_hash(**body)
+    assert build_embedding_text(**body, source_label=row["source_label"]).startswith("[시장이야기 by 제이슨 (@bumgore)]")
+
+    # Rename display labels (e.g. config.py alias polish) without touching the body.
+    _set_label(cfg, "bumgore", "지엘리서치 (@valjuman)")
+    _set_label(cfg, "d_ticker", "@d_ticker")
+    calls_before = counter["calls"]
+    st2 = embedder.embed_pending(batch_size=10)
+    assert st2.api_calls == 0
+    assert st2.embedded_count == 0
+    assert st2.candidates == 0
+    assert st2.skipped_unchanged == 4
+    assert counter["calls"] == calls_before
+    assert _embedding_rows(cfg) == stored
+
+
+def test_embedder_migrates_legacy_label_hashes_without_api_calls(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    embedder, counter = _counting_embedder(cfg)
+    assert embedder.embed_pending(batch_size=10).embedded_count == 4
+
+    # Rewrite every stored hash into the pre-I2-4 format: sha256 of the label-prefixed text.
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        rows = conn.execute("SELECT * FROM contents").fetchall()
+        legacy = {}
+        for r in rows:
+            text = build_embedding_text(
+                title=r["title"],
+                summary=r["summary"],
+                clean_content=r["clean_content"],
+                original_text=r["original_text"],
+                source_label=r["source_label"],
+            )
+            legacy[int(r["id"])] = compute_content_hash(text)
+            conn.execute(
+                "UPDATE content_embeddings SET content_hash = ? WHERE content_id = ?",
+                (legacy[int(r["id"])], int(r["id"])),
+            )
+    before = _embedding_rows(cfg)
+    assert {cid: h for cid, (h, _, _) in before.items()} == legacy
+
+    calls_before = counter["calls"]
+    st = embedder.embed_pending(batch_size=10)
+    assert st.api_calls == 0
+    assert st.embedded_count == 0
+    assert st.skipped_unchanged == 4
+    assert counter["calls"] == calls_before
+
+    after = _embedding_rows(cfg)
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        for r in conn.execute("SELECT * FROM contents").fetchall():
+            cid = int(r["id"])
+            expected = compute_embedding_hash(
+                title=r["title"],
+                summary=r["summary"],
+                clean_content=r["clean_content"],
+                original_text=r["original_text"],
+            )
+            assert after[cid][0] == expected != legacy[cid]
+            # Vector BLOB and embedded_at are untouched: only the hash was migrated in place.
+            assert after[cid][1:] == before[cid][1:]
+
+    # After migration, label renames remain free.
+    _set_label(cfg, "bumgore", "지엘리서치 (@valjuman)")
+    st2 = embedder.embed_pending(batch_size=10)
+    assert st2.api_calls == 0
+    assert st2.embedded_count == 0
+    assert st2.skipped_unchanged == 4
+    assert counter["calls"] == calls_before
+    assert _embedding_rows(cfg) == after
+
+
+def test_embedder_reembeds_on_real_body_changes_including_legacy_rows(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    embedder, counter = _counting_embedder(cfg)
+    assert embedder.embed_pending(batch_size=10).embedded_count == 4
+
+    # title change -> exactly one re-embedding
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute("UPDATE contents SET title = ? WHERE source = 'artificialanlys'", ("GPQA leaderboard shake-up",))
+    st1 = embedder.embed_pending(batch_size=10)
+    assert (st1.embedded_count, st1.api_calls, st1.skipped_unchanged) == (1, 1, 3)
+
+    # clean_content change -> exactly one re-embedding
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            "UPDATE contents SET clean_content = ? WHERE source = 'thelec'",
+            ("전고체 배터리 양산 일정이 1년 앞당겨졌다.",),
+        )
+    st2 = embedder.embed_pending(batch_size=10)
+    assert (st2.embedded_count, st2.api_calls, st2.skipped_unchanged) == (1, 1, 3)
+
+    # Legacy-hash row whose body also changed matches neither hash -> re-embedded, not migrated.
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        r = conn.execute("SELECT * FROM contents WHERE source = 'd_ticker'").fetchone()
+        legacy_hash = compute_content_hash(
+            build_embedding_text(
+                title=r["title"],
+                summary=r["summary"],
+                clean_content=r["clean_content"],
+                original_text=r["original_text"],
+                source_label=r["source_label"],
+            )
+        )
+        conn.execute("UPDATE content_embeddings SET content_hash = ? WHERE content_id = ?", (legacy_hash, r["id"]))
+        conn.execute("UPDATE contents SET clean_content = ? WHERE id = ?", ("AI 모델 평가 인증 사업 확대.", r["id"]))
+    texts_before = counter["texts"]
+    st3 = embedder.embed_pending(batch_size=10)
+    assert (st3.embedded_count, st3.api_calls, st3.skipped_unchanged) == (1, 1, 3)
+    assert counter["texts"] - texts_before == 1
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        r2 = conn.execute("SELECT * FROM contents WHERE id = ?", (r["id"],)).fetchone()
+        stored_hash = conn.execute(
+            "SELECT content_hash FROM content_embeddings WHERE content_id = ?", (r["id"],)
+        ).fetchone()[0]
+    assert stored_hash == compute_embedding_hash(
+        title=r2["title"],
+        summary=r2["summary"],
+        clean_content=r2["clean_content"],
+        original_text=r2["original_text"],
+    )
 
 
 def test_hybrid_retriever_semantic_plus_fts_and_filters(tmp_path: Path) -> None:

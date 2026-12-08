@@ -299,3 +299,258 @@ def test_source_type_constraint_and_synced_files(tmp_path: Path) -> None:
         assert row["source_type"] == "telegram"
         assert row["fingerprint"] == "md5:abc123"
         assert row["record_count"] == 42
+
+
+# ---------------------------------------------------------------------------------------------
+# I2-4: trg_contents_au fires only for FTS-indexed columns (doc/DEV_PLAN_I2_4_FTS_TRIGGER_EMBEDDING_HASH_20261208.md)
+# ---------------------------------------------------------------------------------------------
+
+_LEGACY_AU_TRIGGER = """
+CREATE TRIGGER trg_contents_au AFTER UPDATE ON contents BEGIN
+    INSERT INTO contents_fts(contents_fts, rowid, title, summary, clean_content, original_text)
+    VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
+    INSERT INTO contents_fts(rowid, title, summary, clean_content, original_text)
+    VALUES (new.id, new.title, new.summary, new.clean_content, new.original_text);
+
+    INSERT INTO contents_fts_word(contents_fts_word, rowid, title, summary, clean_content, original_text)
+    VALUES ('delete', old.id, old.title, old.summary, old.clean_content, old.original_text);
+    INSERT INTO contents_fts_word(rowid, title, summary, clean_content, original_text)
+    VALUES (new.id, new.title, new.summary, new.clean_content, new.original_text);
+END
+"""
+
+
+def _fts_fingerprint(conn: sqlite3.Connection) -> tuple:
+    """Commit, then snapshot both FTS5 shadow b-tree tables; any FTS write (even delete+reinsert) changes it.
+
+    FTS5 buffers pending terms in memory until the transaction commits, so the commit is required
+    for trigger-driven writes to become visible in the *_data tables.
+    """
+    if conn.in_transaction:
+        conn.commit()
+    return tuple(
+        tuple((r[0], bytes(r[1])) for r in conn.execute(f"SELECT id, block FROM {table} ORDER BY id").fetchall())
+        for table in ("contents_fts_data", "contents_fts_word_data")
+    )
+
+
+def _fts_ids(conn: sqlite3.Connection, table: str, query: str) -> list[int]:
+    return [int(r[0]) for r in conn.execute(f"SELECT rowid FROM {table} WHERE {table} MATCH ?", (query,)).fetchall()]
+
+
+def _assert_fts_integrity(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT INTO contents_fts(contents_fts) VALUES ('integrity-check')")
+    conn.execute("INSERT INTO contents_fts_word(contents_fts_word) VALUES ('integrity-check')")
+
+
+def _au_trigger_sql(conn: sqlite3.Connection) -> str:
+    return conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_contents_au'").fetchone()[0]
+
+
+def _seed_telegram_doc(conn: sqlite3.Connection) -> int:
+    return _insert_sample_content(
+        conn,
+        canonical_url="https://t.me/valjuman/101",
+        source_type="telegram",
+        source="valjuman",
+        source_label="@valjuman",
+        title="HBM4 공급망 점검",
+        summary=None,
+        clean_content="엔비디아 루빈 플랫폼향 HBM4 12단 퀄 진행 상황입니다.",
+        original_text="Rubin HBM4 qualification update",
+    )
+
+
+def test_au_trigger_skips_fts_for_non_indexed_column_updates(tmp_path: Path) -> None:
+    db_file = tmp_path / "au_skip.db"
+    init_db(db_file)
+
+    with db_session(db_file, commit=True) as conn:
+        doc_id = _seed_telegram_doc(conn)
+        conn.commit()
+        assert _fts_ids(conn, "contents_fts", '"엔비디아"') == [doc_id]
+        assert _fts_ids(conn, "contents_fts_word", '"HBM4"') == [doc_id]
+
+        updates = [
+            ("UPDATE contents SET source_label = ? WHERE id = ?", ("지엘리서치 (@valjuman)", doc_id)),
+            ("UPDATE contents SET metadata = ? WHERE id = ?", (json.dumps({"views": 9999, "forwards": 12}), doc_id)),
+            ("UPDATE contents SET updated_at = ? WHERE id = ?", ("2026-12-08T00:00:00Z", doc_id)),
+            ("UPDATE contents SET categories = ? WHERE id = ?", (json.dumps(["메모리"], ensure_ascii=False), doc_id)),
+            # refresh_source_labels() shape: label + updated_at together.
+            (
+                "UPDATE contents SET source_label = ?, updated_at = ? WHERE id = ?",
+                ("지엘리서치 리서치 (@valjuman)", "2026-12-08T01:00:00Z", doc_id),
+            ),
+            # Upsert re-processing shape: indexed columns rewritten with identical values (WHEN guard).
+            (
+                """
+                UPDATE contents
+                SET title = title, summary = summary, clean_content = clean_content,
+                    original_text = original_text, metadata = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps({"views": 10001}), "2026-12-08T02:00:00Z", doc_id),
+            ),
+        ]
+        for sql, params in updates:
+            before_fts = _fts_fingerprint(conn)
+            before_changes = conn.total_changes
+            conn.execute(sql, params)
+            # Exactly one row changed (the contents row itself) -> zero trigger-driven FTS5 writes.
+            assert conn.total_changes - before_changes == 1, sql
+            assert _fts_fingerprint(conn) == before_fts, sql  # commits, then compares shadow tables
+
+        row = conn.execute("SELECT source_label, metadata, categories FROM contents WHERE id = ?", (doc_id,)).fetchone()
+        assert row["source_label"] == "지엘리서치 리서치 (@valjuman)"
+        assert json.loads(row["metadata"]) == {"views": 10001}
+        assert json.loads(row["categories"]) == ["메모리"]
+
+        # Existing search results stay intact and indexes remain consistent.
+        assert _fts_ids(conn, "contents_fts", '"엔비디아"') == [doc_id]
+        assert _fts_ids(conn, "contents_fts", '"qualification"') == [doc_id]
+        assert _fts_ids(conn, "contents_fts_word", '"HBM4"') == [doc_id]
+        _assert_fts_integrity(conn)
+
+        # Sanity check of the measurement itself: an indexed-column change does produce FTS writes.
+        before_fts = _fts_fingerprint(conn)
+        before_changes = conn.total_changes
+        conn.execute("UPDATE contents SET title = ? WHERE id = ?", ("HBM4 공급망 재점검", doc_id))
+        assert conn.total_changes - before_changes > 1
+        assert _fts_fingerprint(conn) != before_fts
+
+
+def test_au_trigger_reindexes_each_indexed_column_including_null_transitions(tmp_path: Path) -> None:
+    db_file = tmp_path / "au_fire.db"
+    init_db(db_file)
+
+    with db_session(db_file, commit=True) as conn:
+        doc_id = _seed_telegram_doc(conn)
+
+        def both(query: str) -> tuple[list[int], list[int]]:
+            return _fts_ids(conn, "contents_fts", query), _fts_ids(conn, "contents_fts_word", query)
+
+        # title
+        conn.execute("UPDATE contents SET title = ? WHERE id = ?", ("마이크론 실적 프리뷰", doc_id))
+        assert both('"마이크론"') == ([doc_id], [doc_id])
+        assert both('"공급망"') == ([], [])
+        _assert_fts_integrity(conn)
+
+        # summary NULL -> text
+        conn.execute("UPDATE contents SET summary = ? WHERE id = ?", ("SK하이닉스 점유율 확대 요약", doc_id))
+        assert both('"점유율"') == ([doc_id], [doc_id])
+        _assert_fts_integrity(conn)
+
+        # summary text -> text
+        conn.execute("UPDATE contents SET summary = ? WHERE id = ?", ("삼성전자 파운드리 수율 요약", doc_id))
+        assert both('"파운드리"') == ([doc_id], [doc_id])
+        assert both('"점유율"') == ([], [])
+        _assert_fts_integrity(conn)
+
+        # summary text -> NULL
+        conn.execute("UPDATE contents SET summary = NULL WHERE id = ?", (doc_id,))
+        assert both('"파운드리"') == ([], [])
+        _assert_fts_integrity(conn)
+
+        # clean_content
+        conn.execute("UPDATE contents SET clean_content = ? WHERE id = ?", ("TSMC CoWoS 증설 계획입니다.", doc_id))
+        assert both('"CoWoS"') == ([doc_id], [doc_id])
+        assert both('"엔비디아"') == ([], [])
+        _assert_fts_integrity(conn)
+
+        # original_text
+        conn.execute("UPDATE contents SET original_text = ? WHERE id = ?", ("Broadcom Tomahawk roadmap", doc_id))
+        assert both('"Tomahawk"') == ([doc_id], [doc_id])
+        assert both('"qualification"') == ([], [])
+        _assert_fts_integrity(conn)
+
+        # Display-only update after indexed edits keeps the index consistent ('delete' uses indexed values).
+        conn.execute("UPDATE contents SET source_label = ? WHERE id = ?", ("지엘리서치 (@valjuman)", doc_id))
+        conn.execute("UPDATE contents SET title = ? WHERE id = ?", ("파운드리 2나노 수주", doc_id))
+        assert both('"2나노"') == ([doc_id], [doc_id])
+        assert both('"마이크론"') == ([], [])
+        _assert_fts_integrity(conn)
+
+        # rowid relink keeps external-content FTS5 consistent.
+        conn.execute("UPDATE contents SET id = ? WHERE id = ?", (doc_id + 100, doc_id))
+        assert both('"Tomahawk"') == ([doc_id + 100], [doc_id + 100])
+        _assert_fts_integrity(conn)
+
+
+def test_init_db_upgrades_legacy_au_trigger_and_is_mtime_idempotent(tmp_path: Path) -> None:
+    import os
+
+    db_file = tmp_path / "legacy.db"
+    init_db(db_file)
+
+    # Recreate a pre-I2-4 database: legacy column-agnostic trigger + existing indexed rows.
+    with db_session(db_file, commit=True) as conn:
+        conn.execute("DROP TRIGGER trg_contents_au")
+        conn.execute(_LEGACY_AU_TRIGGER)
+        doc_id = _seed_telegram_doc(conn)
+    with db_session(db_file) as conn:
+        legacy_sql = _au_trigger_sql(conn)
+        assert "UPDATE OF" not in legacy_sql
+        before_changes = conn.total_changes
+        conn.execute("UPDATE contents SET source_label = ? WHERE id = ?", ("x", doc_id))
+        # Legacy trigger rewrites both FTS5 indexes on a label-only update (trigger-driven FTS writes).
+        assert conn.total_changes - before_changes > 1
+        conn.rollback()
+
+    init_db(db_file)
+
+    with db_session(db_file, commit=True) as conn:
+        upgraded_sql = _au_trigger_sql(conn)
+        assert "AFTER UPDATE OF id, title, summary, clean_content, original_text ON contents" in upgraded_sql
+        assert "OLD.summary IS NOT NEW.summary" in upgraded_sql
+        triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+        assert triggers == {"trg_contents_ai", "trg_contents_ad", "trg_contents_au"}
+
+        before_fts = _fts_fingerprint(conn)
+        before_changes = conn.total_changes
+        conn.execute("UPDATE contents SET source_label = ? WHERE id = ?", ("지엘리서치 (@valjuman)", doc_id))
+        assert conn.total_changes - before_changes == 1
+        assert _fts_fingerprint(conn) == before_fts
+        conn.execute("UPDATE contents SET clean_content = ? WHERE id = ?", ("마이크론 HBM3E 증산", doc_id))
+        assert _fts_ids(conn, "contents_fts", '"마이크론"') == [doc_id]
+        assert _fts_ids(conn, "contents_fts_word", '"HBM3E"') == [doc_id]
+        _assert_fts_integrity(conn)
+
+    # Subsequent init_db() calls on an up-to-date DB must not write anything (I2-3 /stats cache key).
+    init_db(db_file)
+    wal_file = Path(f"{db_file}-wal")
+
+    def file_state() -> tuple:
+        st = os.stat(db_file)
+        wal = os.stat(wal_file) if wal_file.exists() else None
+        return (st.st_size, st.st_mtime_ns, None if wal is None else (wal.st_size, wal.st_mtime_ns))
+
+    before_state = file_state()
+    with db_session(db_file) as conn:
+        before_version = _au_trigger_sql(conn)
+    init_db(db_file)
+    init_db(db_file)
+    assert file_state() == before_state
+    with db_session(db_file) as conn:
+        assert _au_trigger_sql(conn) == before_version
+
+
+def test_trigger_ddl_normalization_matches_sqlite_master(tmp_path: Path) -> None:
+    from app.db.connection import (
+        SCHEMA_PATH,
+        _normalize_trigger_sql,
+        _reconcile_triggers,
+        _schema_trigger_ddl,
+    )
+
+    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    expected = _schema_trigger_ddl(schema_sql)
+    assert set(expected) == {"trg_contents_ai", "trg_contents_ad", "trg_contents_au"}
+
+    db_file = tmp_path / "norm.db"
+    init_db(db_file)
+    with db_session(db_file) as conn:
+        for name, ddl in expected.items():
+            stored = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0]
+            assert _normalize_trigger_sql(stored) == _normalize_trigger_sql(ddl)
+        # Fresh DB: nothing to reconcile.
+        assert _reconcile_triggers(conn, schema_sql) == []
