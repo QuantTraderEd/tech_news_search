@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router as api_v1_router
 from app.config import Settings, get_settings
 from app.db.snapshot import bootstrap_database
+from app.ingestion.sync_service import SyncPlanStore
 from app.rag.embedder import GeminiEmbedder
 from app.rag.service import RagService
 from app.search.repository import SearchRepository
@@ -77,6 +78,7 @@ def create_app(
     application.state.embedder = resolved_embedder
     application.state.rag_service = resolved_rag
     application.state.sync_lock = asyncio.Lock()
+    application.state.sync_plan_store = SyncPlanStore()
 
     application.add_middleware(
         CORSMiddleware,

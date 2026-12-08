@@ -53,6 +53,11 @@ def get_connection(
     conn.execute(f"PRAGMA mmap_size = {int(cfg.sqlite_mmap_size_bytes)}")
 
     if not is_memory and not read_only:
+        # Must precede journal_mode = WAL: on a brand-new (0-page) file the first page written fixes the
+        # page size, and once the file is in WAL mode PRAGMA page_size is ignored even by VACUUM. On an
+        # existing database this only sets the connection's pending size (no I/O, no file change), so
+        # init_db() stays write-free and existing files keep their page size until compact_database().
+        conn.execute(f"PRAGMA page_size = {int(cfg.sqlite_page_size)}")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
 
@@ -173,3 +178,29 @@ def checkpoint_truncate(conn: sqlite3.Connection) -> tuple[int, int, int]:
     if row is None:
         return (0, 0, 0)
     return (int(row[0]), int(row[1]), int(row[2]))
+
+
+def vacuum_into(conn: sqlite3.Connection, dest_path: Path | str, *, page_size: int | None = None) -> Path:
+    """Write a compact, defragmented standalone copy of conn's main database to dest_path.
+
+    VACUUM INTO only holds a read transaction on the source (WAL writers keep going) and, unlike an
+    in-place VACUUM, honours a pending PRAGMA page_size even when the source is in WAL mode (verified on
+    SQLite 3.45). The output file uses the rollback (DELETE) journal header; get_connection() switches it
+    to WAL on first use. dest_path must not exist yet (an empty placeholder file is replaced).
+    """
+    dest = Path(dest_path)
+    if dest.exists():
+        if dest.stat().st_size != 0:
+            raise FileExistsError(f"VACUUM INTO target already exists and is not empty: {dest}")
+        dest.unlink()
+    if conn.in_transaction:
+        conn.commit()
+    if page_size is not None:
+        conn.execute(f"PRAGMA page_size = {int(page_size)}")
+    conn.execute("VACUUM INTO ?", (str(dest),))
+    return dest
+
+
+def database_page_size(conn: sqlite3.Connection) -> int:
+    """Actual page size of conn's main database file."""
+    return int(conn.execute("PRAGMA page_size").fetchone()[0])

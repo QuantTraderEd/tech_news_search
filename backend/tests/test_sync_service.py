@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -733,3 +734,211 @@ def test_cli_dry_run_prints_preview_summary_without_creating_db(tmp_path: Path, 
     assert sync_module.main(["--dry-run"]) == 0
     again = json.loads(capsys.readouterr().out)
     assert (again["skipped_files"], again["pending_files"], again["pending_embeds"]) == (2, 0, 2)
+
+
+# ---------------------------------------------------------------------------------------------
+# I4-2 (2·3단계): client-driven paging (plan_id, cursor, time_budget_sec, finalize)
+# ---------------------------------------------------------------------------------------------
+
+
+def test_gcs_paged_sync_reuses_plan_id_and_uploads_snapshot_once_on_finalize(tmp_path: Path) -> None:
+    from app.ingestion.sync_service import SyncPlanStore
+
+    cfg = _make_settings(tmp_path, storage_mode="cloud_run_snapshot")
+    fake_gcs = FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+
+    for day, msg_id in (("20261020", 1), ("20261021", 2), ("20261022", 3), ("20261023", 4), ("20261024", 5)):
+        bucket.put_json(
+            f"news_data/{day}/telegram_d_ticker_{day}.json",
+            [_telegram_msg(msg_id, f"헤드라인 {msg_id}\n\n본문 {msg_id} 내용입니다.")],
+            md5_hash=f"hash_{msg_id}",
+        )
+
+    list_calls = {"count": 0}
+    orig_list_blobs = bucket.list_blobs
+
+    def _counting_list_blobs(*, prefix: str = ""):
+        list_calls["count"] += 1
+        return orig_list_blobs(prefix=prefix)
+
+    bucket.list_blobs = _counting_list_blobs  # type: ignore[method-assign]
+
+    plan_store = SyncPlanStore()
+    service = SyncService(cfg, storage_client=fake_gcs, plan_store=plan_store)
+    window = {"date_from": "20261020", "date_to": "20261024"}
+
+    # Stage 1: dry_run lists GCS once and returns plan_id.
+    plan = service.sync_gcs(dry_run=True, **window)
+    assert plan.plan_id is not None
+    assert (plan.scanned_files, plan.pending_files, plan.has_more_files, plan.remaining_files) == (5, 5, True, 5)
+    assert plan.finalized is False
+    list_count_after_dry_run = list_calls["count"]
+    assert list_count_after_dry_run >= 1
+    assert bucket.download_calls == []
+    assert bucket.upload_calls == []
+
+    # Stage 2: 3 file pages reuse plan_id -> 0 additional list_blobs calls, 0 snapshot uploads, 0 sync_history rows.
+    p1 = service.sync_gcs(max_files=2, plan_id=plan.plan_id, finalize=False, upload_snapshot=False, **window)
+    assert (p1.processed_files, p1.inserted_count, p1.has_more_files, p1.remaining_files) == (2, 2, True, 3)
+    assert p1.next_cursor is not None and p1.finalized is False
+    assert list_calls["count"] == list_count_after_dry_run
+    assert _row_counts(cfg)["sync_history"] == 0
+    assert bucket.upload_calls == []
+
+    p2 = service.sync_gcs(
+        max_files=2,
+        cursor=p1.next_cursor,
+        plan_id=p1.plan_id,
+        finalize=False,
+        upload_snapshot=False,
+        **window,
+    )
+    assert (p2.processed_files, p2.inserted_count, p2.has_more_files, p2.remaining_files) == (2, 2, True, 1)
+    assert p2.next_cursor is not None and p2.next_cursor != p1.next_cursor
+    assert list_calls["count"] == list_count_after_dry_run
+    assert _row_counts(cfg)["sync_history"] == 0
+    assert bucket.upload_calls == []
+
+    p3 = service.sync_gcs(
+        max_files=2,
+        cursor=p2.next_cursor,
+        plan_id=p2.plan_id,
+        finalize=False,
+        upload_snapshot=False,
+        **window,
+    )
+    assert (p3.processed_files, p3.inserted_count, p3.has_more_files, p3.remaining_files) == (1, 1, False, 0)
+    assert p3.next_cursor is None
+    assert list_calls["count"] == list_count_after_dry_run
+    assert _row_counts(cfg)["sync_history"] == 0
+    assert bucket.upload_calls == []
+
+    # Finalize once (max_files=0): skips GCS listing, writes 1 consolidated sync_history row, uploads snapshot once.
+    fin = service.sync_gcs(max_files=0, plan_id=p3.plan_id, finalize=True, upload_snapshot=True, **window)
+    assert fin.finalized is True
+    assert fin.snapshot_action == "uploaded"
+    assert fin.snapshot_generation == 1
+    assert list_calls["count"] == list_count_after_dry_run
+    assert bucket.upload_calls == [(SNAPSHOT_BLOB, 0)]
+
+    with db_session(cfg.db_path, settings=cfg, read_only=True) as conn:
+        history = conn.execute(
+            "SELECT scanned_files, processed_files, upserted_count, embedded_count FROM sync_history"
+        ).fetchall()
+    assert len(history) == 1
+    assert tuple(history[0]) == (5, 5, 5, 0)
+    assert _row_counts(cfg)["contents"] == 5
+
+
+def test_paged_sync_force_true_with_cursor_never_loops_and_survives_plan_expiry(tmp_path: Path) -> None:
+    from app.ingestion.sync_service import SyncPlanStore
+
+    cfg = _make_settings(tmp_path)
+    for idx, day in enumerate(("20261001", "20261002", "20261003", "20261004"), start=1):
+        _write_local_telegram(cfg, day, "d_ticker", [_telegram_msg(idx, f"제목 {idx}\n\n내용 {idx}")])
+
+    # Initial ingest so all 4 files exist in synced_files.
+    assert SyncService(cfg).sync_local().processed_files == 4
+
+    store = SyncPlanStore()
+    service = SyncService(cfg, plan_store=store)
+
+    p1 = service.sync_local(force=True, max_files=2, finalize=False, upload_snapshot=False)
+    assert (p1.processed_files, p1.has_more_files, p1.remaining_files) == (2, True, 2)
+    assert p1.next_cursor is not None and p1.plan_id is not None
+
+    # Simulate plan TTL expiration / container restart before page 2.
+    store.delete_plan(p1.plan_id)
+
+    p2 = service.sync_local(
+        force=True,
+        max_files=2,
+        cursor=p1.next_cursor,
+        plan_id=p1.plan_id,
+        finalize=False,
+        upload_snapshot=False,
+    )
+    assert (p2.processed_files, p2.has_more_files, p2.remaining_files) == (2, False, 0)
+    assert p2.next_cursor is None
+
+
+def test_paged_sync_stops_cleanly_on_time_budget_and_advances_cursor(tmp_path: Path, monkeypatch) -> None:
+    from app.ingestion import sync_service as sync_module
+
+    cfg = _make_settings(tmp_path)
+    for idx, day in enumerate(("20261001", "20261002", "20261003", "20261004"), start=1):
+        _write_local_telegram(cfg, day, "d_ticker", [_telegram_msg(idx, f"예산 테스트 {idx}\n\n본문 {idx}")])
+
+    # Advance clock past the 5s budget right after the 1st file is attempted.
+    real_perf = time.perf_counter
+    ticks = iter([100.0, 106.0, 106.5, 107.0])
+    monkeypatch.setattr(sync_module.time, "perf_counter", lambda: next(ticks, 107.0))
+
+    service = SyncService(cfg)
+    p1 = service.sync_local(max_files=10, time_budget_sec=5.0, finalize=False, upload_snapshot=False)
+    assert (p1.processed_files, p1.has_more_files, p1.remaining_files) == (1, True, 3)
+    assert p1.next_cursor is not None
+
+    monkeypatch.setattr(sync_module.time, "perf_counter", real_perf)
+    p2 = service.sync_local(
+        max_files=10,
+        cursor=p1.next_cursor,
+        plan_id=p1.plan_id,
+        time_budget_sec=30.0,
+        finalize=True,
+        upload_snapshot=False,
+    )
+    assert (p2.processed_files, p2.has_more_files, p2.remaining_files, p2.finalized) == (3, False, 0, True)
+    assert _row_counts(cfg)["contents"] == 4
+
+
+def test_paged_sync_invalidates_stale_plan_when_remote_snapshot_reloads(tmp_path: Path) -> None:
+    from app.ingestion.sync_service import SyncPlanStore
+
+    (tmp_path / "ext").mkdir()
+    (tmp_path / "inst").mkdir()
+    ext = _make_settings(tmp_path / "ext", storage_mode="local")
+    inst = _make_settings(tmp_path / "inst", storage_mode="cloud_run_snapshot")
+    fake_gcs = FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+
+    # Initial snapshot gen=1 with 1 doc.
+    _write_local_news(ext, "etnews_it_articles.json", "https://etnews.com/1", "초기 문서")
+    SyncService(ext).sync_local()
+    SnapshotManager(ext, storage_client=fake_gcs).upload_snapshot(force=True)
+    assert bootstrap_database(inst, storage_client=fake_gcs).generation == 1
+
+    bucket.put_json(
+        "news_data/20261020/telegram_d_ticker_20261020.json",
+        [_telegram_msg(4100, "신규 문서\n\n내용")],
+        md5_hash="hash_1",
+    )
+    store = SyncPlanStore()
+    service = SyncService(inst, storage_client=fake_gcs, plan_store=store)
+    preview = service.sync_gcs(dry_run=True, date_from="20261020", date_to="20261020")
+    assert preview.plan_id is not None
+
+    # External writer publishes gen=2 containing that exact file already synced.
+    bucket.put_json(
+        "news_data/20261021/telegram_d_ticker_20261021.json",
+        [_telegram_msg(4101, "추가 문서\n\n내용 2")],
+        md5_hash="hash_2",
+    )
+    SyncService(ext, storage_client=fake_gcs).sync_gcs(date_from="20261020", date_to="20261020")
+    SnapshotManager(ext, storage_client=fake_gcs).upload_snapshot(force=True)
+    assert bucket.generation_of(SNAPSHOT_BLOB) == 2
+
+    # Starting real paged sync with stale plan_id must reload gen=2, drop stale plan, and re-scan.
+    res = service.sync_gcs(
+        date_from="20261020",
+        date_to="20261021",
+        max_files=5,
+        plan_id=preview.plan_id,
+        finalize=True,
+        upload_snapshot=True,
+    )
+    assert res.snapshot_reload == "1->2"
+    assert res.snapshot_action == "reloaded+uploaded"
+    assert res.snapshot_generation == 3
+    assert res.processed_files == 1  # only 20261021 was missing after gen=2 reload!

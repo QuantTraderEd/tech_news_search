@@ -337,3 +337,100 @@ def test_refresh_if_stale_reloads_only_when_remote_generation_differs(tmp_path: 
     assert _titles(cfg_a.db_path, cfg_a) == ["문서 7"]
     assert manager.upload_snapshot().generation == 2
     assert bucket.upload_calls[-1] == (_BLOB, 0)
+
+
+# ---------------------------------------------------------------- I2-2 page_size compaction on upload
+
+
+def _seed_embeddings(db_path: Path, cfg, n: int) -> None:
+    init_db(db_path, settings=cfg)
+    with db_session(db_path, settings=cfg, commit=True) as conn:
+        for i in range(n):
+            conn.execute(
+                """
+                INSERT INTO contents (
+                    canonical_url, url, external_id, source_type, source, source_label,
+                    source_group, categories, author, published_date, published_at,
+                    title, summary, clean_content, original_text, image_urls, metadata,
+                    collected_ymd, created_at, updated_at
+                ) VALUES (?, ?, ?, 'news', 'etnews', '전자신문', 'news', '[]', '', '2026-12-01',
+                          '2026-12-01T00:00:00+00:00', ?, NULL, '하이닉스 HBM 본문', '', '[]', '{}', '20261201',
+                          '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')
+                """,
+                (f"https://etnews.com/{i}", f"https://etnews.com/{i}", str(i), f"문서 {i}"),
+            )
+        ids = [row[0] for row in conn.execute("SELECT id FROM contents ORDER BY id DESC")]
+        for content_id in ids:  # newest-first backfill -> fragmented 4 KiB leaves
+            conn.execute(
+                "INSERT INTO content_embeddings VALUES (?, 'gemini-embedding-001', 768, ?, ?, '2026-12-08T00:00:00Z')",
+                (content_id, f"h{content_id}", bytes([content_id % 256]) * 1536),
+            )
+
+
+def _page_size_of(db_path: Path) -> int:
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    try:
+        return int(conn.execute("PRAGMA page_size").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_upload_auto_compacts_legacy_page_size_snapshot_without_touching_live_db(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "dst").mkdir()
+    legacy_cfg = replace(_make_settings(tmp_path / "src", storage_mode="cloud_run_snapshot"), sqlite_page_size=4096)
+    _seed_embeddings(legacy_cfg.db_path, legacy_cfg, 400)
+    assert _page_size_of(legacy_cfg.db_path) == 4096
+    fake_gcs = _FakeStorageClient()
+
+    # Same 4 KiB DB, but the deployment now targets 16 KiB pages (default compact_page_size=None = auto).
+    src_cfg = replace(legacy_cfg, sqlite_page_size=16384)
+    status = SnapshotManager(src_cfg, storage_client=fake_gcs).upload_snapshot(run_optimize=False)
+    assert status.action == "uploaded"
+    assert status.compacted is True and status.page_size == 16384
+
+    # Legacy deployments (SQLITE_PAGE_SIZE=4096) keep the byte-for-byte backup path.
+    plain = SnapshotManager(legacy_cfg, storage_client=_FakeStorageClient()).upload_snapshot(
+        force=True, run_optimize=False
+    )
+    assert plain.compacted is False and plain.page_size == 4096
+    assert status.raw_bytes < plain.raw_bytes  # defragmented staging copy is smaller than the backup copy
+    assert _page_size_of(legacy_cfg.db_path) == 4096  # live DB is never rewritten by an upload
+    assert not list((tmp_path / "src").glob(".snapshot_*"))
+
+    # A fresh instance restores the 16 KiB snapshot into WAL mode with all data intact.
+    dst_cfg = replace(_make_settings(tmp_path / "dst", storage_mode="cloud_run_snapshot"), sqlite_page_size=16384)
+    restored = bootstrap_database(dst_cfg, storage_client=fake_gcs)
+    assert restored.action == "restored" and restored.generation == status.generation
+    assert _page_size_of(dst_cfg.db_path) == 16384
+    with db_session(dst_cfg.db_path, settings=dst_cfg) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("SELECT COUNT(*) FROM content_embeddings").fetchone()[0] == 400
+        assert conn.execute("SELECT SUM(LENGTH(embedding)) FROM content_embeddings").fetchone()[0] == 400 * 1536
+        assert conn.execute("SELECT COUNT(*) FROM contents_fts WHERE contents_fts MATCH '\"하이닉스\"'").fetchone()[0] == 400
+        conn.execute("INSERT INTO contents_fts(contents_fts, rank) VALUES ('integrity-check', 1)")
+        conn.execute("INSERT INTO contents_fts_word(contents_fts_word, rank) VALUES ('integrity-check', 1)")
+
+    # Once the live DB already has the target page size, auto mode takes the plain backup path again.
+    again = SnapshotManager(dst_cfg, storage_client=fake_gcs).upload_snapshot(run_optimize=False)
+    assert again.compacted is False and again.page_size == 16384
+    assert again.generation is not None and again.generation > status.generation
+
+
+def test_upload_compact_page_size_explicit_true_and_false(tmp_path: Path) -> None:
+    cfg = replace(_make_settings(tmp_path, storage_mode="cloud_run_snapshot"), sqlite_page_size=4096)
+    _seed_embeddings(cfg.db_path, cfg, 50)
+
+    forced_compact = SnapshotManager(cfg, storage_client=_FakeStorageClient()).upload_snapshot(
+        force=True, compact_page_size=True
+    )
+    assert forced_compact.compacted is True and forced_compact.page_size == 4096
+
+    target_cfg = replace(cfg, sqlite_page_size=8192)
+    legacy = SnapshotManager(target_cfg, storage_client=_FakeStorageClient()).upload_snapshot(
+        force=True, compact_page_size=False
+    )
+    assert legacy.compacted is False and legacy.page_size == 4096
+    assert read_snapshot_marker(cfg.db_path)["generation"] == legacy.generation

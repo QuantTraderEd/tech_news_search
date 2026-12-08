@@ -173,6 +173,30 @@ def _parse_thinking_level(raw_value: str | None, default: str | None) -> str | N
     return value
 
 
+# SQLite page sizes accepted by SQLITE_PAGE_SIZE. 4096 is the SQLite default; larger pages pack the
+# ~1.66KB content_embeddings rows densely (I2-2). Values below 4096 are rejected on purpose: they would
+# push every 1,536B float16 vector into overflow pages.
+SQLITE_PAGE_SIZES: tuple[int, ...] = (4096, 8192, 16384, 32768, 65536)
+# Default page size for newly created databases and compact_database() (chosen from the I2-2 benchmark
+# on a copy of the 55,913-row production DB, see doc/DEV_PLAN_I2_2_SQLITE_PAGE_SIZE_20261208.md).
+DEFAULT_SQLITE_PAGE_SIZE = 16384
+
+
+def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_SIZE) -> int:
+    """Unset/empty -> default, otherwise one of SQLITE_PAGE_SIZES (anything else raises ValueError)."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        value = int(raw_value.strip())
+    except ValueError:
+        value = -1
+    if value not in SQLITE_PAGE_SIZES:
+        raise ValueError(
+            f"Unsupported SQLITE_PAGE_SIZE '{raw_value}'. Expected one of {list(SQLITE_PAGE_SIZES)}."
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded from environment variables."""
@@ -202,6 +226,9 @@ class Settings:
     sqlite_busy_timeout_ms: int
     sqlite_cache_size_kb: int
     sqlite_mmap_size_bytes: int
+    # Page size applied when a new database file is created (existing files keep theirs until
+    # compact_database() rebuilds them). Defaulted so Settings(...) call sites stay compatible.
+    sqlite_page_size: int = DEFAULT_SQLITE_PAGE_SIZE
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -292,4 +319,5 @@ def get_settings() -> Settings:
         sqlite_busy_timeout_ms=_parse_int(os.environ.get("SQLITE_BUSY_TIMEOUT_MS"), 5000),
         sqlite_cache_size_kb=_parse_int(os.environ.get("SQLITE_CACHE_SIZE_KB"), 64000),
         sqlite_mmap_size_bytes=_parse_int(os.environ.get("SQLITE_MMAP_SIZE_BYTES"), 268435456),
+        sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
     )

@@ -885,3 +885,182 @@ def test_configure_app_logging_is_idempotent() -> None:
     assert len(handlers) == 1
     assert app_logger.getEffectiveLevel() <= logging.INFO
     assert app_logger.propagate is True
+
+
+def test_embed_pending_fast_scan_and_paged_max_items(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    embedder, counter = _counting_embedder(cfg)
+
+    # Page 1: embed 2 of 4 missing docs using fast_scan.
+    st1 = embedder.embed_pending(batch_size=2, max_items=2, fast_scan=True)
+    assert st1.embedded_count == 2
+    assert st1.has_more is True
+    assert st1.remaining_candidates == 2
+    assert st1.stopped_reason == "max_items"
+
+    # Page 2: remaining 2 docs finish cleanly.
+    st2 = embedder.embed_pending(batch_size=2, max_items=2, fast_scan=True)
+    assert st2.embedded_count == 2
+    assert st2.has_more is False
+    assert st2.remaining_candidates == 0
+    assert st2.stopped_reason == "completed"
+
+    # Update 1 doc's body + updated_at, and 1 doc's label-only + updated_at.
+    future_ts = "2099-01-01T00:00:00Z"
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            "UPDATE contents SET clean_content = ?, updated_at = ? WHERE source = 'thelec'",
+            ("전고체 배터리 파일럿 라인 가동 개시.", future_ts),
+        )
+        conn.execute(
+            "UPDATE contents SET source_label = ?, updated_at = ? WHERE source = 'bumgore'",
+            ("표시명 변경 테스트 (@bumgore)", future_ts),
+        )
+
+    calls_before = counter["calls"]
+    st3 = embedder.embed_pending(batch_size=10, fast_scan=True)
+    assert st3.embedded_count == 1
+    assert st3.api_calls == 1
+    assert counter["calls"] == calls_before + 1
+    assert st3.skipped_unchanged == 1  # only the updated label-only row was inspected; untouched rows skipped by SQL
+    assert st3.has_more is False
+    assert st3.remaining_candidates == 0
+
+
+def test_embed_pending_fail_fast_429_and_time_budget(tmp_path: Path, monkeypatch) -> None:
+    from app.rag import embedder as embedder_module
+
+    cfg = _seed_rag_db(tmp_path)
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    class _Fake429Error(Exception):
+        code = 429
+        details = {
+            "error": {
+                "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "12s"}]
+            }
+        }
+
+    def rate_limited_fn(texts: list[str], task_type: str) -> list[list[float]]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise _Fake429Error("RESOURCE_EXHAUSTED")
+        return _topic_embed_fn(texts, task_type)
+
+    embedder = GeminiEmbedder(
+        settings=cfg,
+        embed_fn=rate_limited_fn,
+        sleep_fn=lambda sec: sleeps.append(sec),
+    )
+
+    # Batch 1 commits 2 docs; Batch 2 hits 429 -> returns immediately with 0 server sleep & retry_after_sec=13.0.
+    st1 = embedder.embed_pending(batch_size=2, fail_fast_on_rate_limit=True, fast_scan=True)
+    assert sleeps == []
+    assert st1.embedded_count == 2
+    assert st1.failed_batches == 0
+    assert st1.error is None
+    assert st1.retry_after_sec == 13.0
+    assert st1.stopped_reason == "rate_limited"
+    assert st1.has_more is True
+    assert st1.remaining_candidates == 2
+
+    # Next page embeds the remaining 2 docs cleanly.
+    st2 = embedder.embed_pending(batch_size=2, fail_fast_on_rate_limit=True, fast_scan=True)
+    assert (st2.embedded_count, st2.has_more, st2.remaining_candidates, st2.retry_after_sec) == (2, False, 0, None)
+
+    # Time budget test on a fresh DB: stops after batch 1 when clock passes budget.
+    cfg2 = _seed_rag_db(tmp_path / "budget")
+    emb2, counter2 = _counting_embedder(cfg2)
+    ticks = iter([50.0, 56.0, 56.5])
+    monkeypatch.setattr(embedder_module.time, "perf_counter", lambda: next(ticks, 57.0))
+
+    st_budget = emb2.embed_pending(batch_size=2, time_budget_sec=5.0, fast_scan=True)
+    assert st_budget.embedded_count == 2
+    assert counter2["calls"] == 1
+    assert st_budget.stopped_reason == "time_budget"
+    assert st_budget.has_more is True
+    assert st_budget.remaining_candidates == 2
+
+
+def _write_telegram_day(cfg, ymd: str, channel: str, msg_id: int, text: str) -> None:
+    day_dir = cfg.telegram_local_data_dir / ymd
+    day_dir.mkdir(parents=True, exist_ok=True)
+    (day_dir / f"telegram_{channel}_{ymd}.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": msg_id,
+                    "date": f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}T09:00:00+00:00",
+                    "text": text,
+                    "views": 10,
+                    "forwards": 1,
+                    "url": f"https://t.me/{channel}/{msg_id}",
+                    "has_media": False,
+                    "media_type": None,
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_sync_invalidates_rag_vector_cache_only_for_real_runs(tmp_path: Path, monkeypatch) -> None:
+    base = get_settings()
+    cfg = replace(
+        base,
+        storage_mode="local",
+        db_path=tmp_path / "rag_cache_sync.db",
+        mcp_local_data_dir=tmp_path / "mcp_data",
+        telegram_local_data_dir=tmp_path / "tele_data",
+        gemini_api_key=None,
+        gemini_fallback_config_path=None,
+        gemini_embedding_dim=8,
+    )
+    cfg.mcp_local_data_dir.mkdir(parents=True)
+    _write_telegram_day(cfg, "20261029", "bumgore", 55036, "메모리 마켓 업데이트\n\nDRAM 계약가격 상승 및 수급 타이트.")
+
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=_topic_embed_fn)
+    rag_service = RagService(
+        settings=cfg,
+        embedder=embedder,
+        generate_fn=lambda sys_p, usr_p: "### DRAM\n- 요약 [1].",
+    )
+    invalidations: list[int] = []
+    original_invalidate = rag_service.invalidate_cache
+
+    def _counting_invalidate() -> None:
+        invalidations.append(1)
+        original_invalidate()
+
+    monkeypatch.setattr(rag_service, "invalidate_cache", _counting_invalidate)
+    app = create_app(settings=cfg, embedder=embedder, rag_service=rag_service)
+    cache = rag_service.retriever.vector_cache
+
+    with TestClient(app) as client:
+        preview = client.post("/api/v1/sync", json={"source": "local", "dry_run": True, "embed": True})
+        assert preview.status_code == 200 and preview.json()["dry_run"] is True
+        assert invalidations == []
+
+        assert client.post("/api/v1/sync", json={"source": "local", "embed": True}).status_code == 200
+        assert invalidations == [1]
+
+        first = client.post("/api/v1/rag/ask", json={"question": "DRAM 가격 추이", "source_type": "telegram"}).json()
+        assert [r["url"] for r in first["references"]] == ["https://t.me/bumgore/55036"]
+        assert cache.stats.builds == 1
+
+        assert client.post("/api/v1/sync", json={"dry_run": True}).status_code == 200
+        assert invalidations == [1]
+
+        # New channel synced + embedded: the very next RAG request must see it (no stale vector cache).
+        _write_telegram_day(cfg, "20261030", "d_ticker", 3941, "HBM 메모리 DRAM 가격 강세 지속")
+        assert client.post("/api/v1/sync", json={"source": "local", "embed": True}).status_code == 200
+        assert invalidations == [1, 1]
+        second = client.post(
+            "/api/v1/rag/ask",
+            json={"question": "DRAM 가격 추이", "telegram_channel": "d_ticker"},
+        ).json()
+        assert [r["url"] for r in second["references"]] == ["https://t.me/d_ticker/3941"]
+        assert second["references"][0]["vector_score"] is not None  # served by the (reloaded) vector cache
+        assert cache.stats.builds == 2
