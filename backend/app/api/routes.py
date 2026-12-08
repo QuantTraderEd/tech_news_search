@@ -327,6 +327,9 @@ async def trigger_sync(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(exc),
             ) from exc
+        finally:
+            # File fingerprints already catch the writes; this just drops the cache immediately.
+            _get_repository(request).invalidate_cache()
 
     return SyncResponse(
         sync_source=result.sync_source,

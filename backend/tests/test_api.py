@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -171,8 +173,12 @@ def test_optional_app_and_sync_token_authentication(tmp_path: Path) -> None:
     )
 
     with TestClient(app) as client:
-        # Health remains open for Cloud Run health probes
-        assert client.get("/api/v1/health").status_code == 200
+        # Health remains open for Cloud Run health probes; stats stays token-protected
+        health_res = client.get("/api/v1/health")
+        assert health_res.status_code == 200
+        assert set(health_res.json()) == {"status", "storage_mode", "totals", "last_synced_at"}
+        assert client.get("/api/v1/stats").status_code == 401
+        assert client.get("/api/v1/stats", headers={"X-Access-Token": "my-app-secret"}).status_code == 200
 
         # Search requires APP_ACCESS_TOKEN
         assert client.get("/api/v1/search").status_code == 401
@@ -202,3 +208,36 @@ def test_optional_app_and_sync_token_authentication(tmp_path: Path) -> None:
             ).status_code
             == 200
         )
+
+
+def _age_db_files(db_path: Path) -> None:
+    old_ns = time.time_ns() - 60 * 1_000_000_000
+    for suffix in ("", "-wal"):
+        target = Path(f"{db_path}{suffix}")
+        if target.exists():
+            os.utime(target, ns=(old_ns, old_ns))
+
+
+def test_health_and_stats_cache_reflects_sync_immediately(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    db_path = tmp_path / "api_test.db"
+
+    with TestClient(app) as client:
+        _age_db_files(db_path)
+        for _ in range(2):  # second round is served from the cache
+            health = client.get("/api/v1/health").json()
+            stats = client.get("/api/v1/stats").json()
+            assert health["status"] == "ok"
+            assert health["storage_mode"] == "local"
+            assert health["totals"]["all"] == stats["totals"]["all"] == 0
+            assert health["last_synced_at"] is stats["last_synced_at"] is None
+
+        assert client.post("/api/v1/sync", json={"source": "local"}).status_code == 200
+
+        health = client.get("/api/v1/health").json()
+        stats = client.get("/api/v1/stats").json()
+        assert health["totals"] == stats["totals"]
+        assert health["totals"]["all"] == 3
+        assert health["last_synced_at"] is not None
+        assert health["last_synced_at"] == stats["last_synced_at"]
+        assert {c["source"] for c in stats["telegram_channels"]} == {"bumgore"}
