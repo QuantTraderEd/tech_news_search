@@ -1,10 +1,18 @@
-# tech_news_search 백엔드 API: Cloud Build -> Artifact Registry -> Cloud Run(asia-northeast3) 배포 템플릿
+# tech_news_search 백엔드 API: Cloud Build -> (테스트·린트 게이트) -> Artifact Registry -> Cloud Run(asia-northeast3) 배포 템플릿
 #
-# 실행 경로 (모두 지원 — Build 스텝이 빌드 컨텍스트를 자동 판별):
+# 실행 경로 (모두 지원 — Build/Test 스텝이 빌드 컨텍스트를 자동 판별):
 #   0) 트리거(자동):   trigger-tech-news-search-api — GitHub main 브랜치에 backend/** 변경이 push 되면 실행
 #                      (리전 asia-northeast3, 빌드 SA sa-pvt-pjt-cloudbuild, doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md 11.3 참고)
 #   1) 프로젝트 루트:  gcloud builds submit --config=backend/cloudbuild.yml .
 #   2) backend 폴더:   cd backend && gcloud builds submit --config=cloudbuild.yml .
+#      (저장소 루트 파일이 없으므로 tests/test_deployment_configs.py 만 제외하고 나머지 테스트를 실행한다)
+#
+# 파이프라인: Build -> Test(ruff + pytest) -> Push(불변 태그 + latest) -> Deploy(불변 태그)
+#   - Test 가 실패하면 빌드가 즉시 중단되어 Artifact Registry 푸시와 Cloud Run 배포가 일어나지 않는다.
+#   - 불변 이미지 태그: _IMAGE_TAG(지정 시) > $SHORT_SHA(트리거 빌드) > manual-$BUILD_ID(수동 제출).
+#     Build 스텝이 결정·검증해 워크스페이스의 .cloudbuild-image-tag 에 기록하고 Push/Deploy 가 읽는다.
+#   - 롤백: gcloud run deploy <서비스> --region=<리전> --image=<IMAGE>:<이전 태그>
+#           또는 gcloud run services update-traffic <서비스> --to-revisions=<이전 리비전>=100
 #
 # 공개 접근(allUsers -> roles/run.invoker)은 서비스 최초 생성 후 1회만 수동 바인딩한다.
 # 빌드 SA 는 roles/run.developer 라 IAM 정책을 바꿀 수 없으므로 --allow-unauthenticated 를 넣지 않는다.
@@ -27,10 +35,77 @@ steps:
           echo "backend Dockerfile 을 찾을 수 없습니다 (프로젝트 루트 또는 backend/ 에서 제출하세요)." >&2
           exit 1
         fi
-        echo "Docker build context: $${BUILD_CONTEXT}"
+
+        # 불변 이미지 태그 결정: _IMAGE_TAG > SHORT_SHA(트리거) > manual-BUILD_ID(수동 gcloud builds submit)
+        IMAGE_TAG="$_IMAGE_TAG"
+        if [ -z "$${IMAGE_TAG}" ]; then
+          IMAGE_TAG="$SHORT_SHA"
+        fi
+        if [ -z "$${IMAGE_TAG}" ] && [ -n "$BUILD_ID" ]; then
+          IMAGE_TAG="manual-$BUILD_ID"
+        fi
+        TAG_PATTERN='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$$'
+        if [ -z "$${IMAGE_TAG}" ] || [ "$${IMAGE_TAG}" = latest ] || ! [[ "$${IMAGE_TAG}" =~ $${TAG_PATTERN} ]]; then
+          echo "유효한 불변 이미지 태그를 결정할 수 없습니다: '$${IMAGE_TAG}' (latest 및 빈 값 불가)" >&2
+          exit 1
+        fi
+        printf '%s\n' "$${IMAGE_TAG}" > .cloudbuild-image-tag
+
+        IMAGE="asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME"
+        echo "Docker build context: $${BUILD_CONTEXT}, image tag: $${IMAGE_TAG}"
+        # 세 번째 태그는 Test 스텝 전용 로컬 이미지(레지스트리 호스트가 없어 푸시되지 않음)
         docker build \
-          -t asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:latest \
+          -t "$${IMAGE}:$${IMAGE_TAG}" \
+          -t "$${IMAGE}:latest" \
+          -t "$_IMAGE_NAME:ci-$BUILD_ID" \
           "$${BUILD_CONTEXT}"
+
+  # 방금 빌드한 런타임 이미지(python:3.12-slim + requirements.txt 의 pytest/httpx/PyYAML)를 스텝 이미지로 재사용한다.
+  # 이미지에는 tests/ 가 없으므로(.dockerignore) /workspace 의 소스를 검사한다. 의존성 재설치 없이 배포 런타임에서 검증.
+  # ci-$BUILD_ID 는 빌드마다 고유한 로컬 전용 태그라 로컬 이미지가 없으면 pull 실패로 빌드가 중단된다(이전 이미지로 대체되지 않음).
+  - name: $_IMAGE_NAME:ci-$BUILD_ID
+    id: Test
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        PYTEST_ARGS=(-p no:cacheprovider)
+        if [ -f backend/pytest.ini ] && [ -d backend/tests ]; then
+          BACKEND_DIR=backend
+          # 프로젝트 루트 제출: test_deployment_configs.py 가 읽는 저장소 루트 파일이 모두 있으면 전체 테스트
+          for root_file in firebase.json docker-compose.yml .env.example frontend/cloudbuild.yml frontend/package.json; do
+            if [ ! -f "$${root_file}" ]; then
+              echo "경고: 저장소 루트 파일 $${root_file} 이 없어 tests/test_deployment_configs.py 를 제외합니다." >&2
+              PYTEST_ARGS+=(--ignore=tests/test_deployment_configs.py)
+              break
+            fi
+          done
+        elif [ -f pytest.ini ] && [ -d tests ] && [ -d app ]; then
+          BACKEND_DIR=.
+          echo "경고: backend/ 단독 제출이라 저장소 루트 파일이 없어 tests/test_deployment_configs.py 를 제외합니다." >&2
+          PYTEST_ARGS+=(--ignore=tests/test_deployment_configs.py)
+        else
+          echo "backend 테스트 소스(pytest.ini, tests/)를 찾을 수 없습니다. 테스트 없이 배포하지 않습니다." >&2
+          exit 1
+        fi
+
+        # ruff 는 운영 이미지 의존성이 아니므로 이 스텝에서만 고정 버전으로 설치한다.
+        pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore "ruff==$_RUFF_VERSION"
+
+        cd "$${BACKEND_DIR}"
+        # ruff.toml 과 같은 옵션을 명시해 backend/ 단독 제출(ruff.toml 미업로드)에서도 같은 결과를 낸다.
+        # E501(줄 길이)은 기존 코드 잔존 항목이 있어 제외하고, 구문·import·미사용 변수 오류는 모두 검사한다.
+        echo "[Test] ruff check ($$(pwd))"
+        ruff check --no-cache --select E,F,I,W --ignore E501 --line-length 120 --target-version py312 .
+        # Cloud Build 스텝은 root 로 실행되지만 운영 컨테이너는 docker-entrypoint.sh 가 비루트 app(10001)으로 낮춰 실행한다.
+        # 운영과 같은 사용자로 테스트한다 (root 의 SQLite 는 WAL 을 열 때마다 fchown 해 ctime 을 바꾸므로 동작이 달라진다).
+        RUN_AS=()
+        if [ "$$(id -u)" = 0 ]; then
+          RUN_AS=(setpriv --reuid=10001 --regid=10001 --clear-groups --)
+        fi
+        echo "[Test] $${RUN_AS[*]} pytest $${PYTEST_ARGS[*]}"
+        "$${RUN_AS[@]}" pytest "$${PYTEST_ARGS[@]}"
 
   - name: gcr.io/cloud-builders/docker
     id: Push
@@ -39,33 +114,56 @@ steps:
       - '-c'
       - |
         set -euo pipefail
-        docker push asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:latest
+        IMAGE_TAG="$$(cat .cloudbuild-image-tag)"
+        if [ -z "$${IMAGE_TAG}" ]; then
+          echo ".cloudbuild-image-tag 가 비어 있습니다 (Build 스텝을 확인하세요)." >&2
+          exit 1
+        fi
+        IMAGE="asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME"
+        # 불변 태그를 먼저 올린 뒤 latest 를 이동한다.
+        docker push "$${IMAGE}:$${IMAGE_TAG}"
+        docker push "$${IMAGE}:latest"
 
   - name: gcr.io/cloud-builders/gcloud
     id: Deploy
-    entrypoint: gcloud
+    entrypoint: bash
     args:
-      - 'run'
-      - 'deploy'
-      - '$_CLOUD_RUN_SERVICE_NAME' # 배포할 Cloud Run 서비스 이름
-      - '--image=asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:latest'
-      - '--region=$_CLOUD_RUN_REGION' # GCS 버킷과 동일 리전(서울) 유지 -> 네트워크 Egress $0
-      - '--platform=managed'
-      # 런타임 전용 SA: GCS 버킷(gs://$_GCS_BUCKET_NAME)에만 roles/storage.objectUser 부여 (스냅샷 다운로드·업로드)
-      - '--service-account=$_CLOUD_RUN_SERVICE_ACCOUNT@$PROJECT_ID.iam.gserviceaccount.com'
-      - '--port=8080'
-      # 개인용 비용 최적화: 유휴 시 0대(과금 $0), 단일 인스턴스(/tmp SQLite 스냅샷 충돌 방지)
-      - '--min-instances=0'
-      - '--max-instances=1'
-      - '--cpu-boost' # 콜드스타트(스냅샷 다운로드·압축 해제) 가속
-      # /tmp 는 RAM: DB(약 450MB) + 기동 시 압축본, 동기화 후 스냅샷 업로드 시 백업 사본·압축본까지 수용.
-      # 1 vCPU 의 최대 메모리가 4Gi 이므로 더 올리려면 --cpu=2 이상이 필요하다.
-      - '--memory=4Gi'
-      - '--timeout=600' # 대량 동기화·임베딩 요청 허용 (Firebase Hosting 경유 시 60초 제한 별도)
-      # --set-env-vars 가 아닌 --update-env-vars 를 사용해 콘솔/CLI 로 등록해 둔
-      # GEMINI_API_KEY, SYNC_API_TOKEN, APP_ACCESS_TOKEN 등이 재배포 시 지워지지 않도록 한다.
-      - '--update-env-vars=STORAGE_MODE=cloud_run_snapshot,GCS_BUCKET_NAME=$_GCS_BUCKET_NAME,GCS_NEWS_DATA_PREFIX=$_GCS_NEWS_DATA_PREFIX,GCS_SNAPSHOT_BLOB=$_GCS_SNAPSHOT_BLOB'
+      - '-c'
+      - |
+        set -euo pipefail
+        IMAGE_TAG="$$(cat .cloudbuild-image-tag)"
+        if [ -z "$${IMAGE_TAG}" ]; then
+          echo ".cloudbuild-image-tag 가 비어 있습니다 (Build 스텝을 확인하세요)." >&2
+          exit 1
+        fi
+        DEPLOY_ARGS=(
+          # latest 가 아닌 이번 빌드의 불변 태그로 배포 -> 리비전마다 정확한 이미지가 기록되고 즉시 롤백 가능
+          "--image=asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:$${IMAGE_TAG}"
+          # GCS 버킷과 동일 리전(서울) 유지 -> 네트워크 Egress $0
+          "--region=$_CLOUD_RUN_REGION"
+          "--platform=managed"
+          # 런타임 전용 SA: GCS 버킷(gs://$_GCS_BUCKET_NAME)에만 roles/storage.objectUser 부여 (스냅샷 다운로드·업로드)
+          "--service-account=$_CLOUD_RUN_SERVICE_ACCOUNT@$PROJECT_ID.iam.gserviceaccount.com"
+          "--port=8080"
+          # 개인용 비용 최적화: 유휴 시 0대(과금 $0), 단일 인스턴스(/tmp SQLite 스냅샷 충돌 방지)
+          "--min-instances=0"
+          "--max-instances=1"
+          # 콜드스타트(스냅샷 다운로드·압축 해제) 가속
+          "--cpu-boost"
+          # /tmp 는 RAM: DB(약 450MB) + 기동 시 압축본, 동기화 후 스냅샷 업로드 시 백업 사본·압축본까지 수용.
+          # 1 vCPU 의 최대 메모리가 4Gi 이므로 더 올리려면 --cpu=2 이상이 필요하다.
+          "--memory=4Gi"
+          # 대량 동기화·임베딩 요청 허용 (Firebase Hosting 경유 시 60초 제한 별도)
+          "--timeout=600"
+          # --set-env-vars 가 아닌 --update-env-vars 를 사용해 콘솔/CLI 로 등록해 둔
+          # GEMINI_API_KEY, SYNC_API_TOKEN, APP_ACCESS_TOKEN 등이 재배포 시 지워지지 않도록 한다.
+          "--update-env-vars=STORAGE_MODE=cloud_run_snapshot,GCS_BUCKET_NAME=$_GCS_BUCKET_NAME,GCS_NEWS_DATA_PREFIX=$_GCS_NEWS_DATA_PREFIX,GCS_SNAPSHOT_BLOB=$_GCS_SNAPSHOT_BLOB"
+        )
+        echo "Deploy image tag: $${IMAGE_TAG}"
+        gcloud run deploy "$_CLOUD_RUN_SERVICE_NAME" "$${DEPLOY_ARGS[@]}"
 
+# images 는 모든 스텝 성공 후 푸시·다이제스트 기록용 정적 목록이다. 셸에서 결정하는 불변 태그는 넣을 수 없고
+# $SHORT_SHA 는 수동 제출 시 빈 값(image:)이 되므로 항상 유효한 latest 만 둔다 (불변 태그와 같은 다이제스트).
 images:
   - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/$_REPO_NAME/$_IMAGE_NAME:latest'
 
@@ -81,3 +179,5 @@ substitutions:
   _GCS_BUCKET_NAME: gcs-private-pjt-data
   _GCS_NEWS_DATA_PREFIX: news_data
   _GCS_SNAPSHOT_BLOB: search_db/news_search.db.zst
+  _IMAGE_TAG: '' # 불변 이미지 태그 직접 지정(선택). 비우면 $SHORT_SHA -> manual-$BUILD_ID
+  _RUFF_VERSION: '0.11.11' # Test 스텝 ruff 버전 고정 (로컬 개발 버전과 동일)
