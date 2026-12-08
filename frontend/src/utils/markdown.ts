@@ -3,8 +3,10 @@
  *
  * Produces a plain data structure (no HTML strings) that React renders as elements:
  * headings (#..####), bullet / ordered lists (with one nesting level), blockquotes, horizontal
- * rules, paragraphs, and inline **bold**, `code`, and citation badges `[1]`, `[1, 2]`.
- * Unclosed markers during streaming simply render as literal text until completed.
+ * rules, GFM pipe tables, fenced code blocks (``` / ~~~), paragraphs, and inline **bold**, `code`,
+ * and citation badges `[1]`, `[1, 2]`.
+ * Unclosed markers during streaming simply render as literal text until completed; an unclosed code
+ * fence renders as an open code block, and a table appears as soon as its delimiter row starts.
  */
 
 export type InlineToken =
@@ -18,12 +20,19 @@ export interface ListItem {
   inline: InlineToken[];
 }
 
+/** Column alignment from the GFM delimiter row (`null` = unspecified, rendered left-aligned). */
+export type TableAlign = 'left' | 'center' | 'right' | null;
+
 export type MarkdownBlock =
   | { type: 'heading'; level: 1 | 2 | 3 | 4; inline: InlineToken[] }
   | { type: 'paragraph'; lines: InlineToken[][] }
   | { type: 'list'; ordered: boolean; start: number; items: ListItem[] }
   | { type: 'quote'; lines: InlineToken[][] }
-  | { type: 'hr' };
+  | { type: 'hr' }
+  /** Every row (and `align`) is normalized to `header.length` columns. */
+  | { type: 'table'; align: TableAlign[]; header: InlineToken[][]; rows: InlineToken[][][] }
+  /** Raw code (no markdown parsing). `closed` is false while the closing fence has not arrived yet. */
+  | { type: 'code_block'; language: string; code: string; closed: boolean };
 
 /** Same grammar as backend `_CITATION_GROUP_RE`: [1] or [1, 2, 3]. */
 export const CITATION_GROUP_RE = /\[(\d+(?:\s*,\s*\d+)*)\]/g;
@@ -158,11 +167,189 @@ class BlockBuilder {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Fenced code blocks
+// ---------------------------------------------------------------------------------------------
+
+/** Opening fence: indent, ``` or ~~~ (3+), optional info string (no backticks for ``` fences). */
+const FENCE_OPEN_RE = /^(\s*)(`{3,}|~{3,})\s*(.*)$/;
+
+interface FenceOpen {
+  indent: number;
+  marker: string;
+  language: string;
+}
+
+function matchFenceOpen(line: string): FenceOpen | null {
+  const m = FENCE_OPEN_RE.exec(line);
+  if (!m) return null;
+  const marker = m[2] ?? '';
+  const info = (m[3] ?? '').trim();
+  if (marker.startsWith('`') && info.includes('`')) return null;
+  const language = info.split(/\s+/)[0]?.replace(/^\{+|\}+$/g, '') ?? '';
+  return { indent: (m[1] ?? '').replace(/\t/g, '    ').length, marker, language };
+}
+
+function isFenceClose(line: string, open: FenceOpen): boolean {
+  const trimmed = line.trim();
+  const ch = open.marker.charAt(0);
+  if (trimmed.length < open.marker.length) return false;
+  for (const c of trimmed) if (c !== ch) return false;
+  return true;
+}
+
+/** Remove up to `width` leading spaces (the opening fence's indentation), as CommonMark does. */
+function stripIndent(line: string, width: number): string {
+  let i = 0;
+  while (i < width && i < line.length && line[i] === ' ') i += 1;
+  return line.slice(i);
+}
+
+/** Consume a fenced code block starting at `start`; returns the block and the index of its last line. */
+function consumeFence(lines: string[], start: number, open: FenceOpen): { block: MarkdownBlock; end: number } {
+  const body: string[] = [];
+  let i = start + 1;
+  let closed = false;
+  for (; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    if (isFenceClose(line, open)) {
+      closed = true;
+      break;
+    }
+    body.push(stripIndent(line, open.indent));
+  }
+  // Streaming (no closing fence yet): drop the empty artifact after a trailing newline.
+  if (!closed && body.length > 0 && body[body.length - 1] === '') body.pop();
+  return {
+    block: { type: 'code_block', language: open.language, code: body.join('\n'), closed },
+    end: closed ? i : lines.length - 1,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// GFM pipe tables
+// ---------------------------------------------------------------------------------------------
+
+const DELIMITER_CELL_RE = /^:?-+:?$/;
+/** A delimiter row still being typed (streaming): only pipes, colons, dashes and spaces. */
+const DELIMITER_PREFIX_RE = /^[\s|:-]*$/;
+
+function hasUnescapedPipe(line: string): boolean {
+  for (let i = 0; i < line.length; i += 1) {
+    if (line[i] === '\\') i += 1;
+    else if (line[i] === '|') return true;
+  }
+  return false;
+}
+
+/**
+ * Split a table row into trimmed cells on unescaped pipes. Optional leading / trailing pipes are
+ * dropped and `\|` becomes a literal `|` inside the cell (other backslashes are kept verbatim).
+ */
+export function splitTableRow(line: string): string[] {
+  let text = line.trim();
+  if (text.startsWith('|')) text = text.slice(1);
+  if (text.endsWith('|') && !text.endsWith('\\|')) text = text.slice(0, -1);
+
+  const cells: string[] = [];
+  let cell = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\\' && text[i + 1] === '|') {
+      cell += '|';
+      i += 1;
+    } else if (ch === '|') {
+      cells.push(cell.trim());
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+function cellAlign(cell: string): TableAlign {
+  const left = cell.startsWith(':');
+  const right = cell.length > 1 && cell.endsWith(':');
+  if (left && right) return 'center';
+  if (right) return 'right';
+  if (left) return 'left';
+  return null;
+}
+
+/**
+ * Parse a delimiter row (`| --- | :---: | ---: |`). When `partial` (last line of a streamed
+ * document), a delimiter row that is still being typed is accepted; only complete cells contribute
+ * an alignment. Returns null when the line is not a delimiter row.
+ */
+function parseDelimiterRow(line: string, partial: boolean): TableAlign[] | null {
+  if (!line.includes('|')) return null;
+  const cells = splitTableRow(line);
+  if (cells.every((c) => DELIMITER_CELL_RE.test(c))) return cells.map(cellAlign);
+  if (partial && DELIMITER_PREFIX_RE.test(line)) {
+    return cells.map((c) => (DELIMITER_CELL_RE.test(c) ? cellAlign(c) : null));
+  }
+  return null;
+}
+
+function normalizeCells<T>(cells: T[], width: number, fill: () => T): T[] {
+  const out = cells.slice(0, width);
+  while (out.length < width) out.push(fill());
+  return out;
+}
+
+const rowToInline = (line: string, width: number): InlineToken[][] =>
+  normalizeCells(
+    splitTableRow(line).map((cell) => parseInline(cell)),
+    width,
+    () => [],
+  );
+
+/**
+ * Try to read a table whose header is `lines[start]`. Returns null unless the next line is a
+ * delimiter row; otherwise returns the table block and the index of its last consumed line.
+ */
+function consumeTable(lines: string[], start: number): { block: MarkdownBlock; end: number } | null {
+  const headerLine = lines[start] ?? '';
+  const delimiterIndex = start + 1;
+  if (!hasUnescapedPipe(headerLine) || delimiterIndex >= lines.length) return null;
+  const delimiterAlign = parseDelimiterRow(lines[delimiterIndex] ?? '', delimiterIndex === lines.length - 1);
+  if (!delimiterAlign) return null;
+
+  const header = splitTableRow(headerLine).map((cell) => parseInline(cell));
+  const width = header.length;
+  const align = normalizeCells(delimiterAlign, width, () => null);
+  const rows: InlineToken[][][] = [];
+
+  let end = delimiterIndex;
+  for (let i = delimiterIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    if (!line.trim() || !hasUnescapedPipe(line)) break;
+    if (HEADING_RE.test(line) || QUOTE_RE.test(line) || matchFenceOpen(line)) break;
+    end = i;
+    // A row that has only just started streaming (`|`) would flash an empty row; skip it.
+    if (line.trim() === '|' && i === lines.length - 1) continue;
+    rows.push(rowToInline(line, width));
+  }
+  return { block: { type: 'table', align, header, rows }, end };
+}
+
 export function parseMarkdown(source: string): MarkdownBlock[] {
   const lines = (source ?? '').replace(/\r\n?/g, '\n').split('\n');
   const builder = new BlockBuilder();
 
-  for (const line of lines) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      const { block, end } = consumeFence(lines, index, fence);
+      builder.addBlock(block);
+      index = end;
+      continue;
+    }
+
     if (!line.trim()) {
       builder.flush();
       continue;
@@ -196,6 +383,13 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
     const quote = QUOTE_RE.exec(line);
     if (quote) {
       builder.addQuoteLine(parseInline(quote[1] ?? ''));
+      continue;
+    }
+
+    const table = consumeTable(lines, index);
+    if (table) {
+      builder.addBlock(table.block);
+      index = table.end;
       continue;
     }
 

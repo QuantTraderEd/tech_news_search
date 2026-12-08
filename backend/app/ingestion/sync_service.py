@@ -14,7 +14,7 @@ from typing import Any, Callable, Literal
 
 from app.config import NEWS_MEDIA_LABELS, TELEGRAM_CHANNEL_META, Settings, get_settings
 from app.db.connection import db_session, init_db, optimize_fts
-from app.db.snapshot import SnapshotManager
+from app.db.snapshot import SnapshotConflictError, SnapshotManager
 from app.ingestion.gcs_loader import discover_gcs_files, load_gcs_json
 from app.ingestion.local_loader import (
     SourceFileItem,
@@ -54,6 +54,8 @@ class SyncResult:
         default_factory=lambda: {"news": 0, "twitter": 0, "telegram": 0}
     )
     snapshot_action: str | None = None
+    snapshot_generation: int | None = None  # GCS snapshot generation the DB is based on after this run
+    snapshot_reload: str | None = None  # "<old>-><new>" when a newer snapshot was reloaded before syncing
     elapsed_ms: float = 0.0
     errors: list[str] = field(default_factory=list)
 
@@ -546,6 +548,44 @@ class SyncService:
             embed_batch_size=embed_batch_size,
         )
 
+    def _refresh_snapshot_before_sync(self, result: SyncResult) -> None:
+        """In cloud_run_snapshot mode, reload the GCS snapshot first if it moved past this DB's base.
+
+        A warm Cloud Run instance may still hold /tmp DB restored from an older snapshot generation
+        while a newer snapshot was uploaded elsewhere (local bulk sync, another instance). Syncing on
+        top of the stale DB would be rejected at upload time (if_generation_match), so reload first.
+        If the GCS metadata check itself fails, continue: the conditional upload still prevents loss.
+        """
+        if not self.settings.is_cloud_run_snapshot_mode:
+            return
+        manager = SnapshotManager(self.settings, storage_client=self._storage_client)
+        try:
+            local_gen = manager.local_generation()
+            remote_gen = manager.remote_generation()
+        except Exception as exc:
+            msg = f"snapshot_check: {type(exc).__name__}: {exc}"
+            logger.warning("Could not check GCS snapshot generation before sync (%s); continuing.", msg)
+            result.errors.append(msg)
+            return
+
+        if local_gen == remote_gen and self.settings.db_path.is_file():
+            result.snapshot_generation = local_gen
+            return
+
+        status = manager.refresh_if_stale()
+        result.snapshot_generation = status.generation
+        if status.action == "reloaded":
+            result.snapshot_reload = f"{status.previous_generation}->{status.generation}"
+            result.snapshot_action = "reloaded"
+            logger.warning(
+                "Reloaded newer GCS snapshot before sync: generation %s -> %s (%s).",
+                status.previous_generation,
+                status.generation,
+                status.gcs_uri,
+            )
+        elif status.action not in ("up_to_date", "skipped_local_mode"):
+            logger.info("Snapshot pre-sync check: %s (generation %s).", status.action, status.generation)
+
     def _run_sync(
         self,
         *,
@@ -566,14 +606,16 @@ class SyncService:
         ymd_to = normalize_ymd(date_to)
         date_range = f"{ymd_from or '*'}..{ymd_to or '*'}"
 
-        init_db(self.settings.db_path, settings=self.settings)
-
         result = SyncResult(
             sync_source=sync_source,
             date_range=date_range,
             content_scope=scope or "all",
             scanned_files=len(items),
         )
+
+        # Must run before synced_files is read so incremental decisions use the latest snapshot.
+        self._refresh_snapshot_before_sync(result)
+        init_db(self.settings.db_path, settings=self.settings)
 
         with db_session(self.settings.db_path, settings=self.settings, commit=False) as conn:
             existing_fingerprints: dict[str, str] = {
@@ -702,8 +744,13 @@ class SyncService:
         )
         if should_upload_snap:
             snap_manager = SnapshotManager(self.settings, storage_client=self._storage_client)
+            # Uploads with if_generation_match=<base generation>; raises SnapshotConflictError when the
+            # snapshot was replaced elsewhere while this sync was running.
             snap_status = snap_manager.upload_snapshot(run_optimize=False)
-            result.snapshot_action = snap_status.action
+            result.snapshot_action = (
+                f"reloaded+{snap_status.action}" if result.snapshot_reload else snap_status.action
+            )
+            result.snapshot_generation = snap_status.generation
 
         result.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return result
@@ -711,6 +758,14 @@ class SyncService:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for running local or GCS incremental data sync."""
+    try:
+        return _main(argv)
+    except SnapshotConflictError as exc:
+        logger.error("Snapshot conflict: %s Re-run the sync to reload the latest snapshot first.", exc)
+        return 3
+
+
+def _main(argv: list[str] | None) -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -806,6 +861,8 @@ def main(argv: list[str] | None = None) -> int:
         "embedded_count": res.embedded_count,
         "by_source_type": res.by_source_type,
         "snapshot_action": res.snapshot_action,
+        "snapshot_generation": res.snapshot_generation,
+        "snapshot_reload": res.snapshot_reload,
         "elapsed_ms": res.elapsed_ms,
         "error_count": len(res.errors),
     }

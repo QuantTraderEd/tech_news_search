@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
+import os
 import re
+import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from app.config import Settings, get_settings
 from app.db.connection import db_session
@@ -308,12 +312,142 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
     return {}
 
 
-class SearchRepository:
-    """Encapsulates all read queries against SQLite contents, dual FTS5, and sync stats."""
+_FileStat = tuple[int, int, int, int, int]
+_DbFingerprint = tuple[str, _FileStat, _FileStat | None]
 
-    def __init__(self, settings: Settings | None = None, db_path: Path | str | None = None) -> None:
+
+@dataclass(frozen=True)
+class _CacheEntry:
+    fingerprint: _DbFingerprint
+    value: dict[str, Any]
+
+
+def _stat_signature(path: str) -> tuple[_FileStat, int] | None:
+    """Return ((dev, ino, size, mtime_ns, ctime_ns), mtime_ns) for path, or None if it is missing."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns), st.st_mtime_ns
+
+
+def _query_totals(conn: sqlite3.Connection) -> dict[str, int]:
+    """Per-source-type content counts (covering index scan) plus embedded vector count."""
+    totals = {"all": 0, "news": 0, "twitter": 0, "telegram": 0, "embedded": 0}
+    for row in conn.execute(
+        "SELECT source_type, COUNT(*) AS cnt FROM contents GROUP BY source_type"
+    ).fetchall():
+        st = row["source_type"]
+        cnt = int(row["cnt"])
+        if st in totals:
+            totals[st] = cnt
+            totals["all"] += cnt
+    totals["embedded"] = int(conn.execute("SELECT COUNT(*) FROM content_embeddings").fetchone()[0])
+    return totals
+
+
+def _query_last_synced_at(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("SELECT synced_at FROM sync_history ORDER BY id DESC LIMIT 1").fetchone()
+    return row["synced_at"] if row else None
+
+
+class SearchRepository:
+    """Encapsulates all read queries against SQLite contents, dual FTS5, and sync stats.
+
+    ``get_stats()`` / ``get_health()`` results are cached in memory and keyed by a filesystem
+    fingerprint of the database file and its ``-wal`` sidecar, so any commit (from this process,
+    the CLI, ``SyncService`` or tests) and any snapshot file replacement triggers a re-aggregation.
+    """
+
+    # Files modified within this window of the fingerprint capture are "racy": their mtime may
+    # share a coarse timestamp tick with a later same-size write, so results are not cached.
+    RACY_WINDOW_NS: ClassVar[int] = 2_000_000_000
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        db_path: Path | str | None = None,
+        *,
+        cache_enabled: bool = True,
+    ) -> None:
         self.settings = settings or get_settings()
         self.db_path = db_path if db_path is not None else self.settings.db_path
+        self.cache_enabled = cache_enabled
+        self._cache: dict[str, _CacheEntry] = {}
+        self._cache_generation = 0
+        self._cache_lock = threading.Lock()
+        self._compute_locks = {"stats": threading.Lock(), "health": threading.Lock()}
+
+    # ------------------------------------------------------------------------------------------
+    # Change-detection cache
+    # ------------------------------------------------------------------------------------------
+
+    def invalidate_cache(self) -> None:
+        """Drop cached stats/health so the next call re-aggregates (also discards in-flight results)."""
+        with self._cache_lock:
+            self._cache.clear()
+            self._cache_generation += 1
+
+    def _capture_fingerprint(self) -> tuple[_DbFingerprint | None, bool]:
+        """Return (fingerprint, cacheable). fingerprint is None when the DB is not a regular file."""
+        if not self.cache_enabled:
+            return None, False
+        raw = str(self.db_path)
+        if raw == ":memory:" or raw.startswith("file:"):
+            return None, False
+        path = str(Path(raw).expanduser())
+        now_ns = time.time_ns()
+        main = _stat_signature(path)
+        if main is None:
+            return None, False
+        wal = _stat_signature(path + "-wal")
+        if wal is not None and wal[0][2] == 0:
+            # An empty WAL holds no frames: same data as no WAL (readers create/remove it freely).
+            wal = None
+        newest_mtime = max(main[1], wal[1] if wal else main[1])
+        cacheable = newest_mtime < now_ns - self.RACY_WINDOW_NS
+        return (path, main[0], wal[0] if wal else None), cacheable
+
+    def _cache_get(self, kind: str, fingerprint: _DbFingerprint | None) -> dict[str, Any] | None:
+        if fingerprint is None:
+            return None
+        with self._cache_lock:
+            entry = self._cache.get(kind)
+        if entry is not None and entry.fingerprint == fingerprint:
+            return entry.value
+        return None
+
+    def _cache_put(
+        self,
+        values: dict[str, dict[str, Any]],
+        fingerprint: _DbFingerprint | None,
+        cacheable: bool,
+        generation: int,
+    ) -> None:
+        if fingerprint is None or not cacheable:
+            return
+        with self._cache_lock:
+            if generation != self._cache_generation:
+                return
+            for kind, value in values.items():
+                self._cache[kind] = _CacheEntry(fingerprint, value)
+
+    def _health_payload(self, totals: dict[str, int], last_synced_at: str | None) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "storage_mode": self.settings.storage_mode,
+            "totals": dict(totals),
+            "last_synced_at": last_synced_at,
+        }
+
+    def _cached_health(self, fingerprint: _DbFingerprint | None) -> dict[str, Any] | None:
+        cached = self._cache_get("health", fingerprint)
+        if cached is not None:
+            return cached
+        stats = self._cache_get("stats", fingerprint)
+        if stats is not None:
+            return self._health_payload(stats["totals"], stats["last_synced_at"])
+        return None
 
     def search(self, filters: SearchFilters) -> dict[str, Any]:
         """Execute dual-FTS5 unified search with source filtering, facets, and pagination."""
@@ -518,21 +652,32 @@ class SearchRepository:
         }
 
     def get_stats(self) -> dict[str, Any]:
-        """Return aggregated counts per source type, media, Twitter user, Telegram channel, category, and date range."""
-        with db_session(self.db_path, settings=self.settings) as conn:
-            totals = {"all": 0, "news": 0, "twitter": 0, "telegram": 0, "embedded": 0}
-            for row in conn.execute(
-                "SELECT source_type, COUNT(*) AS cnt FROM contents GROUP BY source_type"
-            ).fetchall():
-                st = row["source_type"]
-                cnt = int(row["cnt"])
-                if st in totals:
-                    totals[st] = cnt
-                    totals["all"] += cnt
+        """Return aggregated counts per source type, media, Twitter user, Telegram channel, category, and date range.
 
-            totals["embedded"] = int(
-                conn.execute("SELECT COUNT(*) FROM content_embeddings").fetchone()[0]
-            )
+        Served from the in-memory cache while the database files are unchanged.
+        """
+        fingerprint, _ = self._capture_fingerprint()
+        cached = self._cache_get("stats", fingerprint)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+        with self._compute_locks["stats"]:
+            # Re-capture: another thread may have filled the cache, or the DB changed meanwhile.
+            with self._cache_lock:
+                generation = self._cache_generation
+            fingerprint, cacheable = self._capture_fingerprint()
+            cached = self._cache_get("stats", fingerprint)
+            if cached is not None:
+                return copy.deepcopy(cached)
+
+            stats = self._query_stats()
+            health = self._health_payload(stats["totals"], stats["last_synced_at"])
+            self._cache_put({"stats": stats, "health": health}, fingerprint, cacheable, generation)
+            return copy.deepcopy(stats)
+
+    def _query_stats(self) -> dict[str, Any]:
+        with db_session(self.db_path, settings=self.settings) as conn:
+            totals = _query_totals(conn)
 
             news_sources = [
                 {
@@ -605,9 +750,7 @@ class SearchRepository:
             date_row = conn.execute(
                 "SELECT MIN(published_date) AS min_date, MAX(published_date) AS max_date FROM contents"
             ).fetchone()
-            sync_row = conn.execute(
-                "SELECT synced_at FROM sync_history ORDER BY id DESC LIMIT 1"
-            ).fetchone()
+            last_synced_at = _query_last_synced_at(conn)
 
         return {
             "totals": totals,
@@ -619,15 +762,31 @@ class SearchRepository:
                 "min_date": date_row["min_date"] if date_row else None,
                 "max_date": date_row["max_date"] if date_row else None,
             },
-            "last_synced_at": sync_row["synced_at"] if sync_row else None,
+            "last_synced_at": last_synced_at,
         }
 
     def get_health(self) -> dict[str, Any]:
-        """Return lightweight health & index status payload."""
-        stats = self.get_stats()
-        return {
-            "status": "ok",
-            "storage_mode": self.settings.storage_mode,
-            "totals": stats["totals"],
-            "last_synced_at": stats["last_synced_at"],
-        }
+        """Return lightweight health & index status payload (totals + last sync only).
+
+        Never runs the per-source / category aggregation of ``get_stats()``: it reuses a fresh
+        cached stats result when available, otherwise runs three index-only queries.
+        """
+        fingerprint, _ = self._capture_fingerprint()
+        cached = self._cached_health(fingerprint)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+        with self._compute_locks["health"]:
+            with self._cache_lock:
+                generation = self._cache_generation
+            fingerprint, cacheable = self._capture_fingerprint()
+            cached = self._cached_health(fingerprint)
+            if cached is not None:
+                return copy.deepcopy(cached)
+
+            with db_session(self.db_path, settings=self.settings) as conn:
+                totals = _query_totals(conn)
+                last_synced_at = _query_last_synced_at(conn)
+            health = self._health_payload(totals, last_synced_at)
+            self._cache_put({"health": health}, fingerprint, cacheable, generation)
+            return copy.deepcopy(health)

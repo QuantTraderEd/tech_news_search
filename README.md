@@ -112,6 +112,8 @@ tech_news_search/
 │   ├── run_dev.sh                # 백엔드 + 프론트엔드 동시 실행
 │   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
 │   ├── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
+│   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
+│   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
 │   └── telegram_archive.sh       # 텔레그램 채널 이관 아카이브 일자 보정 도구 (scan / build-overrides / reindex)
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
@@ -263,6 +265,57 @@ scripts/telegram_archive.sh reindex --channel <새채널> [--source gcs] [--embe
 ```
 
 > `reindex`는 로컬 DB만 바꿉니다. Cloud Run에 반영하려면 개발 계획서 11.2의 스냅샷 업로드를 다시 실행하세요.
+
+### 4.5 운영(Cloud Run) 일자 구간 동기화 (`scripts/sync_prod.sh`)
+
+운영 서비스의 `POST /api/v1/sync`를 **Cloud Run URL로 직접** 호출해(Firebase Hosting 경유 60초 제한 회피) 지정한 일자 구간의 GCS 증분 동기화와 임베딩을 실행합니다. URL은 `gcloud run services describe`로, 토큰은 Secret Manager(`tns_app_access_token`, `tns_sync_api_token`)에서 읽습니다. 토큰은 명령행에 넣지 않고 임시 헤더 파일로 넘깁니다.
+
+```bash
+scripts/sync_prod.sh 20261201 20261207 --dry-run          # 호출 계획만 확인 (운영 API 호출 없음)
+scripts/sync_prod.sh 20261201 20261207                    # 확인 질문 후 실행
+scripts/sync_prod.sh 2026-11-01 2026-11-30 -s telegram -c 3 -m 3000 -y
+```
+
+| 옵션 | 설명 |
+| --- | --- |
+| `<FROM> [TO]` | `YYYYMMDD` 또는 `YYYY-MM-DD`. `TO`를 생략하면 하루만 처리 |
+| `-s, --scope` | `all`(기본) 또는 `news,twitter,telegram` 조합 |
+| `-c, --chunk-days N` | API 1회 호출로 처리할 일수 (기본 7). Cloud Run 요청 제한(600초)을 넘지 않도록 구간을 나눠 순서대로 호출 |
+| `-m, --max-embed N` | 호출당 임베딩 최대 건수 (기본 2000, 1~20000) |
+| `--no-embed` / `--no-drain` | 임베딩 생략 / 구간 처리 뒤 남은 임베딩을 반복 호출로 소진하지 않음 |
+| `--max-drain N` | 남은 임베딩 소진 호출 최대 횟수 (기본 20) |
+| `--force` | 지문이 같아도 다시 적재 |
+| `-n, --dry-run` / `-y, --yes` | 계획만 출력 / 확인 질문 생략 (cron 등 비대화식 실행 시 필요) |
+
+- 호출마다 신규 파일·임베딩이 있으면 서버가 GCS 스냅샷을 갱신하므로, 중간에 실패해도 그 전 구간 결과는 유지됩니다. 실패하면 이어서 실행할 명령을 출력하고 종료 코드 `3`을 반환합니다 (응답 `errors`가 있으면 `1`).
+- 임베딩은 구간과 무관하게 **DB 전체의 미임베딩 문서를 최신순**으로 처리합니다. 마지막 호출이 `--max-embed`를 다 채웠으면 남은 건이 없을 때까지 임베딩 호출을 반복합니다. 이 호출은 `TO` 하루를 강제 적재 없이 다시 보내므로 파일은 건너뜁니다.
+- 다른 동기화가 진행 중이면(`409`) 30초 간격으로 최대 10회 재시도합니다. 시작 전·완료 후 `/api/v1/health` 색인·임베딩 건수를 함께 출력합니다.
+- 환경변수 `PROD_API_URL`, `PROD_APP_ACCESS_TOKEN`, `PROD_SYNC_API_TOKEN`, `GCP_PROJECT`로 조회 대상을 바꿀 수 있습니다 (`-h` 참고).
+
+### 4.6 운영 DB·임베딩을 로컬로 받기 (`scripts/pull_prod_db.sh`)
+
+운영 Cloud Run이 동기화 뒤 올리는 GCS 스냅샷(`gs://$GCS_BUCKET_NAME/$GCS_SNAPSHOT_BLOB`, 기본 `search_db/news_search.db.zst`)을 받아 로컬 `data/news_search.db`를 통째로 교체합니다. 스냅샷 하나에 색인·FTS5·임베딩(`content_embeddings`)·`synced_files`가 모두 들어 있어, 받은 뒤에는 로컬 검색·AI 분석이 운영과 같은 데이터로 동작합니다. `gcloud auth application-default login` 인증이 필요합니다 (`python -m app.db.pull_snapshot_cli`).
+
+```bash
+scripts/pull_prod_db.sh --dry-run                 # 운영 스냅샷·로컬 DB 건수만 비교 (다운로드 없음)
+scripts/pull_prod_db.sh                           # 확인 질문 후 백업 → 다운로드 → 교체
+scripts/pull_prod_db.sh -y                        # 확인 생략 (cron 등 비대화식 실행)
+scripts/pull_prod_db.sh --output /tmp/prod.db -y  # 로컬 DB는 두고 다른 경로에 받기
+```
+
+| 옵션 | 설명 |
+| --- | --- |
+| `-n, --dry-run` | 운영 스냅샷(크기·갱신 시각·generation)과 로컬 DB 건수만 출력 |
+| `-y, --yes` | 교체 확인 질문 생략 |
+| `--force` | 마지막으로 받은 스냅샷과 같아도 다시 받기 |
+| `--output PATH` | `DB_PATH` 대신 지정 경로에 저장 (기존 로컬 DB 유지) |
+| `--no-backup` / `--backup-dir DIR` / `--keep-backups N` | 백업 생략 / 백업 폴더(기본 `data/backups/`) / 유지 개수(기본 3, `0`은 모두 유지) |
+
+- **로컬에만 있는 변경은 사라집니다.** 교체 전 기존 DB를 SQLite 백업 API로 `data/backups/news_search_YYYYMMDD_HHMMSS.db`에 보관하므로, 되돌리려면 그 파일을 `data/news_search.db`로 복사하면 됩니다.
+- 받은 스냅샷의 generation과 DB 파일 지문을 `data/news_search.db.snapshot.json`에 기록합니다. 운영 스냅샷도 로컬 DB도 그 뒤로 바뀌지 않았으면 다운로드를 건너뜁니다.
+- DB 파일을 열고 있는 프로세스가 있으면 교체하지 않습니다. 열려 있는 연결의 WAL이 새 DB에 섞이는 것을 막기 위해서입니다. 로컬 API를 먼저 멈추세요 (`scripts/stop_dev.sh` 또는 `docker compose stop backend`).
+- 교체 뒤 `PRAGMA quick_check`로 무결성을 확인하고, 교체 전·후 건수(전체·유형별·임베딩)를 출력합니다. 약 290MB 압축본 기준 20초 안팎이 걸립니다.
+- 반대 방향(로컬 → 운영 스냅샷 업로드)은 개발 계획서 11.2를 참고하세요. 운영 스냅샷을 로컬 DB로 덮어쓰면 운영에서만 동기화한 내용이 사라집니다.
 
 ---
 

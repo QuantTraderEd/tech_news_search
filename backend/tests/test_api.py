@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
+from app.db.connection import db_session, init_db
+from app.db.snapshot import SnapshotManager
 from app.main import create_app
+from tests.fake_gcs import FakeStorageClient
 
 
 def _make_test_app(
@@ -17,12 +23,16 @@ def _make_test_app(
     *,
     app_access_token: str | None = None,
     sync_api_token: str | None = None,
+    storage_mode: str = "local",
+    storage_client: Any | None = None,
 ):
     base = get_settings()
     cfg = replace(
         base,
-        storage_mode="local",
+        storage_mode=storage_mode,  # type: ignore[arg-type]
         db_path=tmp_path / "api_test.db",
+        gcs_bucket_name="test-bucket",
+        gcs_snapshot_blob="search_db/news_search.db.zst",
         mcp_local_data_dir=tmp_path / "mcp_data",
         telegram_local_data_dir=tmp_path / "telegram_data",
         cors_origins=("http://localhost:5173",),
@@ -82,7 +92,7 @@ def _make_test_app(
         encoding="utf-8",
     )
 
-    return create_app(settings=cfg)
+    return create_app(settings=cfg, storage_client=storage_client)
 
 
 def test_api_endpoints_sync_search_detail_stats_and_cors(tmp_path: Path) -> None:
@@ -171,8 +181,12 @@ def test_optional_app_and_sync_token_authentication(tmp_path: Path) -> None:
     )
 
     with TestClient(app) as client:
-        # Health remains open for Cloud Run health probes
-        assert client.get("/api/v1/health").status_code == 200
+        # Health remains open for Cloud Run health probes; stats stays token-protected
+        health_res = client.get("/api/v1/health")
+        assert health_res.status_code == 200
+        assert set(health_res.json()) == {"status", "storage_mode", "totals", "last_synced_at"}
+        assert client.get("/api/v1/stats").status_code == 401
+        assert client.get("/api/v1/stats", headers={"X-Access-Token": "my-app-secret"}).status_code == 200
 
         # Search requires APP_ACCESS_TOKEN
         assert client.get("/api/v1/search").status_code == 401
@@ -202,3 +216,82 @@ def test_optional_app_and_sync_token_authentication(tmp_path: Path) -> None:
             ).status_code
             == 200
         )
+
+
+def _age_db_files(db_path: Path) -> None:
+    old_ns = time.time_ns() - 60 * 1_000_000_000
+    for suffix in ("", "-wal"):
+        target = Path(f"{db_path}{suffix}")
+        if target.exists():
+            os.utime(target, ns=(old_ns, old_ns))
+
+
+def test_health_and_stats_cache_reflects_sync_immediately(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    db_path = tmp_path / "api_test.db"
+
+    with TestClient(app) as client:
+        _age_db_files(db_path)
+        for _ in range(2):  # second round is served from the cache
+            health = client.get("/api/v1/health").json()
+            stats = client.get("/api/v1/stats").json()
+            assert health["status"] == "ok"
+            assert health["storage_mode"] == "local"
+            assert health["totals"]["all"] == stats["totals"]["all"] == 0
+            assert health["last_synced_at"] is stats["last_synced_at"] is None
+
+        assert client.post("/api/v1/sync", json={"source": "local"}).status_code == 200
+
+        health = client.get("/api/v1/health").json()
+        stats = client.get("/api/v1/stats").json()
+        assert health["totals"] == stats["totals"]
+        assert health["totals"]["all"] == 3
+        assert health["last_synced_at"] is not None
+        assert health["last_synced_at"] == stats["last_synced_at"]
+        assert {c["source"] for c in stats["telegram_channels"]} == {"bumgore"}
+
+
+def test_sync_returns_409_when_snapshot_changes_during_sync_and_retry_reloads(tmp_path: Path) -> None:
+    (tmp_path / "ext").mkdir()
+    fake_gcs = FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    app = _make_test_app(tmp_path, storage_mode="cloud_run_snapshot", storage_client=fake_gcs)
+
+    # An external writer (local developer) with one document of its own.
+    ext_cfg = replace(app.state.settings, storage_mode="local", db_path=tmp_path / "ext" / "ext.db")
+    init_db(ext_cfg.db_path, settings=ext_cfg)
+    with db_session(ext_cfg.db_path, settings=ext_cfg, commit=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO contents (
+                canonical_url, url, external_id, source_type, source, source_label, source_group,
+                categories, author, published_date, published_at, title, summary, clean_content,
+                original_text, image_urls, metadata, collected_ymd, created_at, updated_at
+            ) VALUES ('https://etnews.com/ext', 'https://etnews.com/ext', 'ext', 'news', 'etnews', '전자신문',
+                      'news', '[]', '', '2026-12-01', '2026-12-01T00:00:00+00:00', '외부 문서', NULL, '본문',
+                      '', '[]', '{}', '20261201', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')
+            """
+        )
+
+    def _external_upload(_name: str) -> None:
+        bucket.before_upload = None  # one-shot: publish right before the instance's own upload
+        SnapshotManager(ext_cfg, storage_client=fake_gcs).upload_snapshot(force=True)
+
+    with TestClient(app) as client:  # lifespan bootstrap: no snapshot -> empty DB, generation 0
+        bucket.before_upload = _external_upload
+        conflict = client.post("/api/v1/sync", json={"source": "local"})
+        assert conflict.status_code == 409
+        detail = conflict.json()["detail"]
+        assert "generation 0" in detail
+        assert "gs://test-bucket/search_db/news_search.db.zst" in detail
+        assert "다시 동기화" in detail
+        assert bucket.generation_of("search_db/news_search.db.zst") == 1  # external snapshot preserved
+
+        retry = client.post("/api/v1/sync", json={"source": "local"})
+        assert retry.status_code == 200
+        data = retry.json()
+        assert data["snapshot_reload"] == "0->1"
+        assert data["snapshot_action"] == "reloaded+uploaded"
+        assert data["snapshot_generation"] == 2
+        assert data["inserted_count"] == 3
+        assert client.get("/api/v1/health").json()["totals"]["all"] == 4

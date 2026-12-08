@@ -1,6 +1,6 @@
 import { Fragment, memo, useMemo, type ReactNode } from 'react';
 
-import { parseMarkdown, type InlineToken, type MarkdownBlock } from '../utils/markdown';
+import { parseMarkdown, type InlineToken, type MarkdownBlock, type TableAlign } from '../utils/markdown';
 
 export interface MarkdownLiteProps {
   text: string;
@@ -58,6 +58,20 @@ function renderInline(
     }
   });
 }
+
+const ALIGN_CLASS: Record<'left' | 'center' | 'right', string> = {
+  left: 'text-left',
+  center: 'text-center',
+  right: 'text-right tabular-nums',
+};
+
+const alignClass = (align: TableAlign | undefined): string => ALIGN_CLASS[align ?? 'left'];
+
+/** Restrict a fence info word to safe class-name characters (`c++`, `objective-c`, `c#`, `x.y`). */
+const languageClass = (language: string): string | undefined => {
+  const safe = language.replace(/[^\w+#.-]/g, '');
+  return safe ? `language-${safe}` : undefined;
+};
 
 function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLiteProps, 'refCount' | 'onCite' | 'citeTitle'>) {
   const key = `b${index}`;
@@ -123,6 +137,54 @@ function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLite
       );
     case 'hr':
       return <hr key={key} className="my-4 border-slate-200" />;
+    case 'table':
+      return (
+        <div key={key} className="md-table-wrap my-3 overflow-x-auto rounded-xl border border-slate-200 bg-white">
+          <table className="md-table min-w-full border-collapse text-sm">
+            <thead className="bg-slate-50">
+              <tr>
+                {block.header.map((cell, c) => (
+                  <th
+                    key={c}
+                    scope="col"
+                    className={`border-b border-slate-200 px-3 py-2 font-semibold whitespace-nowrap text-slate-900 ${alignClass(block.align[c])}`}
+                  >
+                    {renderInline(cell, ctx, `${key}-h${c}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {block.rows.map((row, r) => (
+                <tr key={r} className="even:bg-slate-50/60">
+                  {row.map((cell, c) => (
+                    <td key={c} className={`px-3 py-2 align-top leading-6 text-slate-700 ${alignClass(block.align[c])}`}>
+                      {renderInline(cell, ctx, `${key}-${r}-${c}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    case 'code_block':
+      return (
+        <div
+          key={key}
+          className="md-code my-3 overflow-hidden rounded-xl border border-slate-800 bg-slate-900"
+          data-closed={block.closed ? undefined : 'false'}
+        >
+          {block.language && (
+            <div className="border-b border-slate-700/70 px-4 py-1.5 font-mono text-[11px] tracking-wide text-slate-400 select-none">
+              {block.language}
+            </div>
+          )}
+          <pre className="overflow-x-auto px-4 py-3 text-[13px] leading-6 text-slate-100">
+            <code className={`font-mono ${languageClass(block.language) ?? ''}`.trim()}>{block.code}</code>
+          </pre>
+        </div>
+      );
   }
 }
 
