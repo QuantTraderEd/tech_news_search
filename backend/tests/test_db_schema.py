@@ -152,6 +152,8 @@ def test_init_db_creates_schema_wal_triggers_and_is_idempotent(tmp_path: Path) -
         assert str(journal_mode).lower() == "wal"
         assert foreign_keys == 1
         assert busy_timeout == 5000
+        # I2-2: new DBs get SQLITE_PAGE_SIZE (default 16 KiB) at creation, before WAL is enabled.
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == get_settings().sqlite_page_size
 
         tables = {
             row["name"]
