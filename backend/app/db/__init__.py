@@ -8,10 +8,11 @@ from .connection import (
     init_db,
     optimize_fts,
 )
-from .snapshot import SnapshotManager, SnapshotStatus, bootstrap_database
+from .snapshot import SnapshotConflictError, SnapshotManager, SnapshotStatus, bootstrap_database
 
 __all__ = [
     "SCHEMA_PATH",
+    "SnapshotConflictError",
     "SnapshotManager",
     "SnapshotStatus",
     "bootstrap_database",

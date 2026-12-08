@@ -23,6 +23,7 @@ from app.api.schemas import (
     SyncResponse,
 )
 from app.config import Settings
+from app.db.snapshot import SnapshotConflictError
 from app.ingestion.sync_service import SyncService
 from app.rag.service import RagNotConfiguredError, RagService
 from app.search.repository import SearchFilters, SearchRepository
@@ -322,6 +323,16 @@ async def trigger_sync(
                     embed=payload.embed,
                     max_embed=payload.max_embed,
                 )
+        except SnapshotConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "동기화 도중 GCS 스냅샷이 다른 곳(로컬 업로드 또는 다른 인스턴스)에서 갱신되어 "
+                    f"스냅샷 업로드를 중단했습니다 (기준 generation {exc.expected_generation}, {exc.gcs_uri}). "
+                    "최신 스냅샷은 그대로 보존되었습니다. "
+                    "다시 동기화하면 최신 스냅샷을 먼저 내려받은 뒤 이어서 처리합니다."
+                ),
+            ) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -343,6 +354,8 @@ async def trigger_sync(
         embedded_count=result.embedded_count,
         by_source_type=result.by_source_type,
         snapshot_action=result.snapshot_action,
+        snapshot_generation=result.snapshot_generation,
+        snapshot_reload=result.snapshot_reload,
         elapsed_ms=result.elapsed_ms,
         errors=result.errors,
     )
