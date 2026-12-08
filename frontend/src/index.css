@@ -85,6 +85,20 @@
     @apply ring-2 ring-indigo-500 outline-none;
   }
 
+  /* Markdown tables / fenced code in RAG reports (MarkdownLite) */
+  .md-table th,
+  .md-table td {
+    /* Undo the global `overflow-wrap: anywhere` so narrow screens scroll instead of crushing columns. */
+    overflow-wrap: normal;
+    min-width: 4.5rem;
+  }
+  .md-code pre {
+    white-space: pre;
+    overflow-wrap: normal;
+    word-break: normal;
+    tab-size: 4;
+  }
+
   /* Blinking caret appended while streaming */
   .stream-caret {
     @apply ml-0.5 inline-block h-[1.1em] w-[2px] translate-y-[3px] bg-indigo-500;

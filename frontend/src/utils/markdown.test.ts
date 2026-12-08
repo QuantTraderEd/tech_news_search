@@ -1,6 +1,31 @@
 import { describe, expect, it } from 'vitest';
 
-import { extractCitedIndices, parseInline, parseMarkdown } from './markdown';
+import { extractCitedIndices, parseInline, parseMarkdown, splitTableRow, type InlineToken, type MarkdownBlock } from './markdown';
+
+type TableBlock = Extract<MarkdownBlock, { type: 'table' }>;
+type CodeBlock = Extract<MarkdownBlock, { type: 'code_block' }>;
+
+const txt = (text: string): InlineToken[] => [{ type: 'text', text }];
+
+function onlyTable(source: string): TableBlock {
+  const blocks = parseMarkdown(source);
+  const table = blocks.find((b): b is TableBlock => b.type === 'table');
+  if (!table) throw new Error(`no table in: ${JSON.stringify(blocks.map((b) => b.type))}`);
+  return table;
+}
+
+function onlyCode(source: string): CodeBlock {
+  const blocks = parseMarkdown(source);
+  const code = blocks.find((b): b is CodeBlock => b.type === 'code_block');
+  if (!code) throw new Error(`no code block in: ${JSON.stringify(blocks.map((b) => b.type))}`);
+  return code;
+}
+
+/** Plain-text view of table cells for compact assertions. */
+const cellText = (cell: InlineToken[]): string =>
+  cell
+    .map((t) => (t.type === 'text' || t.type === 'code' ? t.text : t.type === 'cite' ? t.raw : cellText(t.children)))
+    .join('');
 
 describe('extractCitedIndices (mirrors backend)', () => {
   it('parses [n] and [n, m] groups in first-seen order, deduped and bounded', () => {
@@ -95,5 +120,225 @@ describe('parseMarkdown', () => {
   it('starts a new list when switching between ordered and bullet at depth 0', () => {
     const blocks = parseMarkdown('- a\n1. b');
     expect(blocks.map((b) => (b.type === 'list' ? (b.ordered ? 'ol' : 'ul') : b.type))).toEqual(['ul', 'ol']);
+  });
+});
+
+describe('splitTableRow', () => {
+  it('handles optional outer pipes and escaped pipes', () => {
+    expect(splitTableRow('| a | b |')).toEqual(['a', 'b']);
+    expect(splitTableRow('a | b')).toEqual(['a', 'b']);
+    expect(splitTableRow('| a | b')).toEqual(['a', 'b']);
+    expect(splitTableRow('| `a \\| b` | c\\|d |')).toEqual(['`a | b`', 'c|d']);
+    expect(splitTableRow('| a | b \\|')).toEqual(['a', 'b |']);
+    expect(splitTableRow('| | x |')).toEqual(['', 'x']);
+  });
+});
+
+describe('parseMarkdown — GFM tables', () => {
+  const basic = ['| 구분 | 삼성전자 | SK하이닉스 |', '| --- | --- | --- |', '| HBM 점유율 | 35% | 53% |', '| 영업이익 | 9.2조 | 7.0조 |'].join('\n');
+
+  it('parses a basic table into header + rows', () => {
+    const blocks = parseMarkdown(basic);
+    expect(blocks).toHaveLength(1);
+    const table = onlyTable(basic);
+    expect(table.align).toEqual([null, null, null]);
+    expect(table.header).toEqual([txt('구분'), txt('삼성전자'), txt('SK하이닉스')]);
+    expect(table.rows.map((row) => row.map(cellText))).toEqual([
+      ['HBM 점유율', '35%', '53%'],
+      ['영업이익', '9.2조', '7.0조'],
+    ]);
+  });
+
+  it('reads left / center / right / default alignments', () => {
+    const table = onlyTable('| a | b | c | d |\n| :--- | :---: | ---: | --- |\n| 1 | 2 | 3 | 4 |');
+    expect(table.align).toEqual(['left', 'center', 'right', null]);
+    expect(onlyTable('| a | b |\n|:-:|-:|').align).toEqual(['center', 'right']);
+  });
+
+  it('accepts rows without leading / trailing pipes', () => {
+    const table = onlyTable('구분 | 1Q | 2Q\n--- | :---: | ---:\nDRAM | +5% | +8%\n| NAND | -2% | +1% |');
+    expect(table.align).toEqual([null, 'center', 'right']);
+    expect(table.header.map(cellText)).toEqual(['구분', '1Q', '2Q']);
+    expect(table.rows.map((row) => row.map(cellText))).toEqual([
+      ['DRAM', '+5%', '+8%'],
+      ['NAND', '-2%', '+1%'],
+    ]);
+  });
+
+  it('keeps escaped pipes inside a single cell', () => {
+    const table = onlyTable('| 식 | 설명 |\n|---|---|\n| `a \\| b` | A 또는 B \\| 둘 다 |');
+    expect(table.rows[0]).toEqual([[{ type: 'code', text: 'a | b' }], txt('A 또는 B | 둘 다')]);
+  });
+
+  it('pads short rows and truncates long rows to the header width', () => {
+    const table = onlyTable('| a | b | c |\n|---|---|---|\n| 1 |\n| 1 | 2 | 3 | 4 | 5 |');
+    expect(table.rows.map((row) => row.map(cellText))).toEqual([
+      ['1', '', ''],
+      ['1', '2', '3'],
+    ]);
+    expect(table.rows[0]?.[1]).toEqual([]);
+  });
+
+  it('normalizes a delimiter row whose cell count differs from the header', () => {
+    expect(onlyTable('| a | b | c |\n|:---:|---:|\n| 1 | 2 | 3 |').align).toEqual(['center', 'right', null]);
+    expect(onlyTable('| a |\n|---|:-:|---:|').align).toEqual([null]);
+  });
+
+  it('parses bold, inline code, and citations inside cells', () => {
+    const table = onlyTable('| 항목 | 내용 |\n|---|---|\n| **HBM3E** | `CoWoS-L` 증설 [1, 2] |');
+    expect(table.rows[0]).toEqual([
+      [{ type: 'bold', children: txt('HBM3E') }],
+      [
+        { type: 'code', text: 'CoWoS-L' },
+        { type: 'text', text: ' 증설 ' },
+        { type: 'cite', indices: [1, 2], raw: '[1, 2]' },
+      ],
+    ]);
+  });
+
+  it('does not treat a pipe line without a delimiter row as a table', () => {
+    expect(parseMarkdown('A | B 비교\n다음 줄').map((b) => b.type)).toEqual(['paragraph']);
+    expect(parseMarkdown('| a | b |\n| c | d |').map((b) => b.type)).toEqual(['paragraph']);
+    // Headings and list items win over a following delimiter-looking line.
+    expect(parseMarkdown('# A | B\n|---|---|').map((b) => b.type)[0]).toBe('heading');
+  });
+
+  it('closes the surrounding paragraph and transitions to headings / lists / paragraphs', () => {
+    const source = [
+      '### 가격 비교',
+      '아래는 비교표입니다 [1]',
+      '| 구분 | 값 |',
+      '|---|---|',
+      '| DRAM | 10 |',
+      '',
+      '- 시사점 [2]',
+      '| x | y |',
+      '|---|---|',
+      '| 1 | 2 |',
+      '결론 문단',
+      '## 다음',
+    ].join('\n');
+    const blocks = parseMarkdown(source);
+    expect(blocks.map((b) => b.type)).toEqual(['heading', 'paragraph', 'table', 'list', 'table', 'paragraph', 'heading']);
+    const table = blocks[4] as TableBlock;
+    expect(table.rows).toHaveLength(1); // pipe-less "결론 문단" ends the table
+  });
+
+  it('ends the table on a blank line, heading, quote, or fence', () => {
+    const head = '| a | b |\n|---|---|\n| 1 | 2 |\n';
+    expect(parseMarkdown(`${head}\n| 3 | 4 |`).map((b) => b.type)).toEqual(['table', 'paragraph']);
+    expect(parseMarkdown(`${head}## 제목 | x`).map((b) => b.type)).toEqual(['table', 'heading']);
+    expect(parseMarkdown(`${head}> 인용 | x`).map((b) => b.type)).toEqual(['table', 'quote']);
+    expect(parseMarkdown(`${head}\`\`\`\ncode | x\n\`\`\``).map((b) => b.type)).toEqual(['table', 'code_block']);
+  });
+
+  describe('streaming (incremental prefixes)', () => {
+    it('renders a lone header line as a paragraph until the delimiter row starts', () => {
+      expect(parseMarkdown('| 구분 | 삼성').map((b) => b.type)).toEqual(['paragraph']);
+      expect(parseMarkdown('| 구분 | 삼성 |').map((b) => b.type)).toEqual(['paragraph']);
+      expect(parseMarkdown('| 구분 | 삼성 |\n').map((b) => b.type)).toEqual(['paragraph']);
+    });
+
+    it('switches to a header-only table while the delimiter row is still being typed', () => {
+      for (const partial of ['|', '| -', '| --- | :', '|---|:-', '| --- | :---: |']) {
+        const table = onlyTable(`앞 문단\n| 구분 | 삼성 | 하이닉스 |\n${partial}`);
+        expect(table.header.map(cellText)).toEqual(['구분', '삼성', '하이닉스']);
+        expect(table.rows).toEqual([]);
+        expect(table.align).toHaveLength(3);
+      }
+      expect(onlyTable('| a | b | c |\n| :-: | --').align).toEqual(['center', null, null]);
+      // A partial delimiter row is only accepted as the very last line.
+      expect(parseMarkdown('| a | b |\n| :\n다음').map((b) => b.type)).toEqual(['paragraph']);
+    });
+
+    it('renders an in-progress last row without losing content', () => {
+      const head = '| 구분 | Q1 | Q2 |\n|---|---|---|\n| DRAM | 1 | 2 |\n';
+      expect(onlyTable(`${head}| NAND | 3`).rows.map((row) => row.map(cellText))).toEqual([
+        ['DRAM', '1', '2'],
+        ['NAND', '3', ''],
+      ]);
+      expect(onlyTable(`${head}| NAND | 3 | **4`).rows[1]?.map(cellText)).toEqual(['NAND', '3', '**4']);
+      // A row that has only just begun (`|`) is skipped instead of flashing an empty row.
+      expect(onlyTable(`${head}|`).rows).toHaveLength(1);
+    });
+
+    it('converges to the final table for every streamed prefix', () => {
+      const full = '### 표\n| a | b |\n| :-- | --: |\n| 1 | 2 [1] |\n| 3 | 4 |\n\n끝';
+      for (let n = 0; n <= full.length; n += 1) {
+        expect(() => parseMarkdown(full.slice(0, n))).not.toThrow();
+      }
+      const blocks = parseMarkdown(full);
+      expect(blocks.map((b) => b.type)).toEqual(['heading', 'table', 'paragraph']);
+      expect((blocks[1] as TableBlock).align).toEqual(['left', 'right']);
+    });
+  });
+});
+
+describe('parseMarkdown — fenced code blocks', () => {
+  it('parses fences with and without a language', () => {
+    expect(onlyCode('```python\nprint("hi")\n```')).toEqual({ type: 'code_block', language: 'python', code: 'print("hi")', closed: true });
+    expect(onlyCode('```\nplain\n```')).toMatchObject({ language: '', code: 'plain', closed: true });
+    expect(onlyCode('~~~json\n{"a": 1}\n~~~')).toMatchObject({ language: 'json', code: '{"a": 1}', closed: true });
+    expect(onlyCode('``` ts title="x.ts"\nconst a = 1;\n```').language).toBe('ts');
+  });
+
+  it('keeps markdown syntax, blank lines, and indentation literal inside the block', () => {
+    const code = ['# not a heading', '- not a list', '| a | b |', '|---|---|', '**not bold** [1] `x`', '', '    indented();', '\tTabbed', '> quote'].join(
+      '\n',
+    );
+    const blocks = parseMarkdown(`앞 문단\n\`\`\`md\n${code}\n\`\`\`\n뒤 문단 [1]`);
+    expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'code_block', 'paragraph']);
+    expect((blocks[1] as CodeBlock).code).toBe(code);
+  });
+
+  it('requires a closing fence of the same char and at least the same length', () => {
+    expect(onlyCode('````\n```\ninner\n```\n````').code).toBe('```\ninner\n```');
+    expect(onlyCode('~~~\n```\n~~~').code).toBe('```');
+    expect(parseMarkdown('```\na\n```  \n뒤').map((b) => b.type)).toEqual(['code_block', 'paragraph']);
+  });
+
+  it('strips the opening fence indentation (fence under a list item)', () => {
+    const blocks = parseMarkdown('- 예시:\n  ```sh\n  ls -al\n    nested\n  ```\n- 다음');
+    expect(blocks.map((b) => b.type)).toEqual(['list', 'code_block', 'list']);
+    expect((blocks[1] as CodeBlock).code).toBe('ls -al\n  nested');
+  });
+
+  it('renders an unclosed fence (streaming) as an open block to the end', () => {
+    expect(onlyCode('설명\n```python\ndef f():\n    return 1')).toEqual({
+      type: 'code_block',
+      language: 'python',
+      code: 'def f():\n    return 1',
+      closed: false,
+    });
+    expect(onlyCode('```python\nx = 1\n')).toMatchObject({ code: 'x = 1', closed: false });
+    expect(onlyCode('```')).toMatchObject({ language: '', code: '', closed: false });
+    expect(onlyCode('```py\nx\n``').code).toBe('x\n``');
+    expect(parseMarkdown('```\n# a\n\n- b').map((b) => b.type)).toEqual(['code_block']);
+  });
+
+  it('supports empty code blocks', () => {
+    expect(onlyCode('```\n```')).toEqual({ type: 'code_block', language: '', code: '', closed: true });
+    expect(onlyCode('```js\n\n```')).toMatchObject({ code: '', closed: true });
+  });
+
+  it('does not open a fence when the backtick info string contains a backtick', () => {
+    expect(parseMarkdown('```js``` text').map((b) => b.type)).toEqual(['paragraph']);
+  });
+});
+
+describe('parseMarkdown — XSS safety', () => {
+  const payloads = ['<script>alert(1)</script>', '<img src=x onerror=alert(1)>', '<a href="javascript:alert(1)">x</a>'];
+
+  it('keeps HTML in table cells as plain text tokens', () => {
+    for (const payload of payloads) {
+      const table = onlyTable(`| h |\n|---|\n| ${payload} |`);
+      expect(table.rows[0]).toEqual([txt(payload)]);
+    }
+    expect(onlyTable('| <b>head</b> |\n|---|').header).toEqual([txt('<b>head</b>')]);
+  });
+
+  it('keeps HTML in code blocks as a raw string', () => {
+    const code = payloads.join('\n');
+    expect(onlyCode(`\`\`\`html\n${code}\n\`\`\``).code).toBe(code);
   });
 });
