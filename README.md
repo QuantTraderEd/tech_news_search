@@ -114,6 +114,7 @@ tech_news_search/
 │   ├── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
 │   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
 │   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
+│   ├── optimize_db.sh            # 로컬 SQLite DB page_size 전환·단편화 해소 (I2-2)
 │   └── telegram_archive.sh       # 텔레그램 채널 이관 아카이브 일자 보정 도구 (scan / build-overrides / reindex)
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
@@ -322,6 +323,21 @@ scripts/pull_prod_db.sh --output /tmp/prod.db -y  # 로컬 DB는 두고 다른 �
 - DB 파일을 열고 있는 프로세스가 있으면 교체하지 않습니다. 열려 있는 연결의 WAL이 새 DB에 섞이는 것을 막기 위해서입니다. 로컬 API를 먼저 멈추세요 (`scripts/stop_dev.sh` 또는 `docker compose stop backend`).
 - 교체 뒤 `PRAGMA quick_check`로 무결성을 확인하고, 교체 전·후 건수(전체·유형별·임베딩)를 출력합니다. 약 290MB 압축본 기준 20초 안팎이 걸립니다.
 - 반대 방향(로컬 → 운영 스냅샷 업로드)은 개발 계획서 11.2를 참고하세요. 운영 스냅샷을 로컬 DB로 덮어쓰면 운영에서만 동기화한 내용이 사라집니다.
+
+### 4.7 로컬 DB 페이지 크기 전환·단편화 해소 (`scripts/optimize_db.sh`)
+
+새로 만드는 DB는 `SQLITE_PAGE_SIZE`(기본 `16384`)로 바로 생성됩니다. 기존 `4096` DB는 아래 명령으로 한 번 재작성하면 스키마 변경 없이 `content_embeddings` 페이지 슬랙이 사라집니다 (운영 DB 사본 실측 `612.44MB → 475.30MB`, 약 50초). `python -m app.db.optimize_cli`와 같습니다.
+
+```bash
+scripts/optimize_db.sh --dry-run   # 현재 page_size·freelist·임베딩 페이지 충전율과 재작성 필요 여부만 출력
+scripts/optimize_db.sh             # VACUUM INTO 스테이징본 생성·검증 → 원본에 반영 (JSON 요약 출력)
+scripts/optimize_db.sh --force     # 이미 최적화된 DB도 다시 재작성
+```
+
+- `--page-size N`(`4096`/`8192`/`16384`/`32768`/`65536`), `--no-fts-optimize`, `--db PATH`, `-v`(진행 로그)를 지원합니다.
+- 스테이징본에서 `quick_check`·양쪽 FTS5 `integrity-check`·건수·스키마를 먼저 검증하고, 원본 반영은 롤백 저널로 보호되는 단일 트랜잭션이라 실패해도 원본은 그대로입니다. `data/news_search.db.snapshot.json`의 generation은 유지됩니다.
+- DB를 열고 있는 프로세스가 있으면 종료 코드 `3`으로 중단합니다. 로컬 API를 먼저 멈추세요. 작업 중 DB 크기만큼의 여유 디스크가 추가로 필요합니다.
+- 운영 스냅샷은 다음 업로드 때 자동으로 목표 `page_size`로 재작성됩니다 (`SnapshotManager.upload_snapshot(compact_page_size=None)`, 운영 DB 본체는 건드리지 않음).
 
 ---
 

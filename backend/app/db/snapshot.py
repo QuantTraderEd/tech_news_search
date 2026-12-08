@@ -17,7 +17,14 @@ from typing import Any
 import zstandard as zstd
 
 from app.config import Settings, get_settings
-from app.db.connection import checkpoint_truncate, db_session, init_db, optimize_fts
+from app.db.connection import (
+    checkpoint_truncate,
+    database_page_size,
+    db_session,
+    init_db,
+    optimize_fts,
+    vacuum_into,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +63,8 @@ class SnapshotStatus:
     compressed_bytes: int = 0
     generation: int | None = None  # GCS generation the DB derives from after the operation (0 = none)
     previous_generation: int | None = None  # Base generation before a refresh/reload
+    page_size: int | None = None  # SQLite page size of the uploaded snapshot file
+    compacted: bool = False  # True when the snapshot was rebuilt with VACUUM INTO (I2-2)
 
 
 def snapshot_marker_path(db_path: Path) -> Path:
@@ -401,8 +410,19 @@ class SnapshotManager:
         *,
         force: bool = False,
         run_optimize: bool = True,
+        compact_page_size: bool | None = None,
     ) -> SnapshotStatus:
         """Create a consistent SQLite backup, compress it, and atomically upload to GCS.
+
+        compact_page_size controls how the staging copy is produced (the live DB is never rewritten):
+        - None (default, "auto"): only when the live DB's page size differs from SQLITE_PAGE_SIZE, build
+          the staging copy with ``VACUUM INTO`` at the target page size (I2-2 one-time migration: the
+          next upload converts a 4 KiB snapshot, after which restored DBs already have the target size and
+          later uploads take the plain backup path again). SQLITE_PAGE_SIZE=4096 keeps the legacy path.
+        - True: always ``VACUUM INTO`` (defragmented snapshot even when the page size already matches).
+        - False: always the legacy byte-for-byte online backup.
+        ``VACUUM INTO`` only holds a read transaction (writers are not blocked) and its output is smaller
+        than the backup copy, so /tmp usage during upload does not grow.
 
         force=False uploads with ``if_generation_match`` set to the DB's base generation (0 when the
         DB started empty or its lineage is unknown, i.e. "create only"), so a snapshot replaced
@@ -448,12 +468,27 @@ class SnapshotManager:
                     src_conn.commit()
                 checkpoint_truncate(src_conn)
 
-                dst_conn = sqlite3.connect(str(staging_db))
-                try:
-                    src_conn.backup(dst_conn)
-                    dst_conn.commit()
-                finally:
-                    dst_conn.close()
+                target_page_size = int(self.settings.sqlite_page_size)
+                compact = (
+                    database_page_size(src_conn) != target_page_size
+                    if compact_page_size is None
+                    else bool(compact_page_size)
+                )
+                if compact:
+                    vacuum_into(src_conn, staging_db, page_size=target_page_size)
+                else:
+                    dst_conn = sqlite3.connect(str(staging_db))
+                    try:
+                        src_conn.backup(dst_conn)
+                        dst_conn.commit()
+                    finally:
+                        dst_conn.close()
+
+            staging_conn = sqlite3.connect(str(staging_db))
+            try:
+                snapshot_page_size = database_page_size(staging_conn)
+            finally:
+                staging_conn.close()
 
             raw_bytes, compressed_bytes = compress_file(staging_db, compressed_tmp, compression)
             expected_generation: int | None = None
@@ -461,9 +496,11 @@ class SnapshotManager:
                 expected_generation = self.local_generation() or 0
             blob = self._get_blob()
             logger.info(
-                "Uploading SQLite snapshot (%d raw -> %d compressed bytes) to %s (%s)",
+                "Uploading SQLite snapshot (%d raw -> %d compressed bytes, page_size=%d%s) to %s (%s)",
                 raw_bytes,
                 compressed_bytes,
+                snapshot_page_size,
+                ", compacted" if compact else "",
                 self.gcs_uri,
                 "forced" if expected_generation is None else f"if_generation_match={expected_generation}",
             )
@@ -503,6 +540,8 @@ class SnapshotManager:
                 compressed_bytes=compressed_bytes,
                 generation=new_generation,
                 previous_generation=expected_generation,
+                page_size=snapshot_page_size,
+                compacted=compact,
             )
         finally:
             for tmp_path in (staging_db, compressed_tmp):
