@@ -113,6 +113,7 @@ tech_news_search/
 │   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
 │   ├── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
 │   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
+│   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
 │   └── telegram_archive.sh       # 텔레그램 채널 이관 아카이브 일자 보정 도구 (scan / build-overrides / reindex)
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
@@ -290,6 +291,31 @@ scripts/sync_prod.sh 2026-11-01 2026-11-30 -s telegram -c 3 -m 3000 -y
 - 임베딩은 구간과 무관하게 **DB 전체의 미임베딩 문서를 최신순**으로 처리합니다. 마지막 호출이 `--max-embed`를 다 채웠으면 남은 건이 없을 때까지 임베딩 호출을 반복합니다. 이 호출은 `TO` 하루를 강제 적재 없이 다시 보내므로 파일은 건너뜁니다.
 - 다른 동기화가 진행 중이면(`409`) 30초 간격으로 최대 10회 재시도합니다. 시작 전·완료 후 `/api/v1/health` 색인·임베딩 건수를 함께 출력합니다.
 - 환경변수 `PROD_API_URL`, `PROD_APP_ACCESS_TOKEN`, `PROD_SYNC_API_TOKEN`, `GCP_PROJECT`로 조회 대상을 바꿀 수 있습니다 (`-h` 참고).
+
+### 4.6 운영 DB·임베딩을 로컬로 받기 (`scripts/pull_prod_db.sh`)
+
+운영 Cloud Run이 동기화 뒤 올리는 GCS 스냅샷(`gs://$GCS_BUCKET_NAME/$GCS_SNAPSHOT_BLOB`, 기본 `search_db/news_search.db.zst`)을 받아 로컬 `data/news_search.db`를 통째로 교체합니다. 스냅샷 하나에 색인·FTS5·임베딩(`content_embeddings`)·`synced_files`가 모두 들어 있어, 받은 뒤에는 로컬 검색·AI 분석이 운영과 같은 데이터로 동작합니다. `gcloud auth application-default login` 인증이 필요합니다 (`python -m app.db.pull_snapshot_cli`).
+
+```bash
+scripts/pull_prod_db.sh --dry-run                 # 운영 스냅샷·로컬 DB 건수만 비교 (다운로드 없음)
+scripts/pull_prod_db.sh                           # 확인 질문 후 백업 → 다운로드 → 교체
+scripts/pull_prod_db.sh -y                        # 확인 생략 (cron 등 비대화식 실행)
+scripts/pull_prod_db.sh --output /tmp/prod.db -y  # 로컬 DB는 두고 다른 경로에 받기
+```
+
+| 옵션 | 설명 |
+| --- | --- |
+| `-n, --dry-run` | 운영 스냅샷(크기·갱신 시각·generation)과 로컬 DB 건수만 출력 |
+| `-y, --yes` | 교체 확인 질문 생략 |
+| `--force` | 마지막으로 받은 스냅샷과 같아도 다시 받기 |
+| `--output PATH` | `DB_PATH` 대신 지정 경로에 저장 (기존 로컬 DB 유지) |
+| `--no-backup` / `--backup-dir DIR` / `--keep-backups N` | 백업 생략 / 백업 폴더(기본 `data/backups/`) / 유지 개수(기본 3, `0`은 모두 유지) |
+
+- **로컬에만 있는 변경은 사라집니다.** 교체 전 기존 DB를 SQLite 백업 API로 `data/backups/news_search_YYYYMMDD_HHMMSS.db`에 보관하므로, 되돌리려면 그 파일을 `data/news_search.db`로 복사하면 됩니다.
+- 받은 스냅샷의 generation과 DB 파일 지문을 `data/news_search.db.snapshot.json`에 기록합니다. 운영 스냅샷도 로컬 DB도 그 뒤로 바뀌지 않았으면 다운로드를 건너뜁니다.
+- DB 파일을 열고 있는 프로세스가 있으면 교체하지 않습니다. 열려 있는 연결의 WAL이 새 DB에 섞이는 것을 막기 위해서입니다. 로컬 API를 먼저 멈추세요 (`scripts/stop_dev.sh` 또는 `docker compose stop backend`).
+- 교체 뒤 `PRAGMA quick_check`로 무결성을 확인하고, 교체 전·후 건수(전체·유형별·임베딩)를 출력합니다. 약 290MB 압축본 기준 20초 안팎이 걸립니다.
+- 반대 방향(로컬 → 운영 스냅샷 업로드)은 개발 계획서 11.2를 참고하세요. 운영 스냅샷을 로컬 DB로 덮어쓰면 운영에서만 동기화한 내용이 사라집니다.
 
 ---
 
