@@ -147,6 +147,8 @@ class SyncRequest(BaseModel):
     upload_snapshot: bool = True
     embed: bool = False
     max_embed: int | None = Field(default=None, ge=1, le=20000)
+    # Preview only: list file metadata and compare with synced_files; no download/DB write/embed/upload.
+    dry_run: bool = False
 
 
 class SyncResponse(BaseModel):
@@ -168,6 +170,14 @@ class SyncResponse(BaseModel):
     snapshot_reload: str | None = None
     elapsed_ms: float
     errors: list[str] = Field(default_factory=list)
+    # File plan (scanned = skipped + pending, pending = new + changed + forced) and dry-run preview fields.
+    dry_run: bool = False
+    pending_files: int = 0
+    new_files: int = 0
+    changed_files: int = 0
+    forced_files: int = 0
+    pending_by_source_type: dict[str, int] = Field(default_factory=dict)
+    pending_embeds: int = 0
 
 
 class RagAskRequest(BaseModel):
