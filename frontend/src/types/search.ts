@@ -214,6 +214,17 @@ export interface SyncRequest {
   max_embed?: number | null;
   /** Preview only: compare file metadata with synced_files; no download/DB write/embedding/upload. */
   dry_run?: boolean;
+  /** Client-driven paging options (I4-2 2·3단계). */
+  /** 0 skips file ingestion (embed/finalize-only); 1..5000 limits files per page; null = unlimited. */
+  max_files?: number | null;
+  /** Deterministic cursor token returned by the previous file page. */
+  cursor?: string | null;
+  /** Short-TTL server cached plan ID from dry_run or the first file page. */
+  plan_id?: string | null;
+  /** Soft server time budget per page in seconds (1..540). */
+  time_budget_sec?: number | null;
+  /** False on intermediate pages (skip FTS optimize, sync_history, snapshot upload); true on final call. */
+  finalize?: boolean;
 }
 
 /** schemas.SyncResponse */
@@ -251,6 +262,16 @@ export interface SyncResponse {
   pending_by_source_type?: Record<string, number>;
   /** Dry run only: documents already in the DB without an embedding. */
   pending_embeds?: number;
+  // Client-driven paging state (I4-2 2·3단계). Optional for backward compatibility with older backends.
+  plan_id?: string | null;
+  next_cursor?: string | null;
+  has_more_files?: boolean;
+  remaining_files?: number;
+  has_more_embeds?: boolean;
+  remaining_embeds?: number;
+  has_more?: boolean;
+  retry_after_sec?: number | null;
+  finalized?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------

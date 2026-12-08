@@ -188,3 +188,301 @@ describe('SyncModal — dry-run preview', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '미리보기' })).toBeTruthy());
   });
 });
+
+describe('SyncModal — client-driven paging (I4-2 2·3단계)', () => {
+  it('runs 3-stage paged sync (plan -> file pages -> embed pages -> single finalize) and calls onSynced once', async () => {
+    fetchMock
+      // Stage 1: automatic dry_run plan (no fresh preview yet)
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            dry_run: true,
+            plan_id: 'plan-abc',
+            scanned_files: 150,
+            skipped_files: 20,
+            pending_files: 130,
+            new_files: 130,
+            pending_embeds: 60,
+            has_more_files: true,
+            remaining_files: 130,
+            finalized: false,
+          }),
+        ),
+      )
+      // Stage 2, page 1: 100 files
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-abc',
+            scanned_files: 150,
+            skipped_files: 20,
+            processed_files: 100,
+            inserted_count: 100,
+            upserted_count: 100,
+            by_source_type: { news: 60, twitter: 40, telegram: 0 },
+            next_cursor: 'cur-100',
+            has_more_files: true,
+            remaining_files: 30,
+            has_more: true,
+            finalized: false,
+          }),
+        ),
+      )
+      // Stage 2, page 2: 30 files
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-abc',
+            scanned_files: 150,
+            skipped_files: 20,
+            processed_files: 30,
+            inserted_count: 25,
+            updated_count: 5,
+            upserted_count: 30,
+            by_source_type: { news: 0, twitter: 0, telegram: 30 },
+            next_cursor: null,
+            has_more_files: false,
+            remaining_files: 0,
+            has_more: false,
+            finalized: false,
+          }),
+        ),
+      )
+      // Stage 3, embed page 1
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-abc',
+            embedded_count: 500,
+            has_more_embeds: true,
+            remaining_embeds: 120,
+            has_more: true,
+            finalized: false,
+          }),
+        ),
+      )
+      // Stage 3, embed page 2
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-abc',
+            embedded_count: 120,
+            has_more_embeds: false,
+            remaining_embeds: 0,
+            has_more: false,
+            finalized: false,
+          }),
+        ),
+      )
+      // Finalize once with snapshot upload
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-abc',
+            snapshot_action: 'uploaded',
+            snapshot_generation: 9,
+            finalized: true,
+          }),
+        ),
+      );
+
+    const { onSynced } = renderModal();
+    fireEvent.click(screen.getByRole('button', { name: /GCS 버킷/ }));
+    fireEvent.click(screen.getByRole('switch', { name: /임베딩 생성/ }));
+    fireEvent.click(screen.getByRole('button', { name: '동기화 실행' }));
+
+    await screen.findByText(/동기화 완료 · 반영 130건/);
+
+    const bodies = requestBodies();
+    expect(bodies).toHaveLength(6);
+    expect(bodies[0]).toMatchObject({ source: 'gcs', dry_run: true });
+    expect(bodies[1]).toMatchObject({
+      dry_run: false,
+      max_files: 100,
+      cursor: null,
+      plan_id: 'plan-abc',
+      time_budget_sec: 30,
+      embed: false,
+      upload_snapshot: false,
+      finalize: false,
+    });
+    expect(bodies[2]).toMatchObject({
+      dry_run: false,
+      max_files: 100,
+      cursor: 'cur-100',
+      plan_id: 'plan-abc',
+      embed: false,
+      upload_snapshot: false,
+      finalize: false,
+    });
+    expect(bodies[3]).toMatchObject({
+      dry_run: false,
+      max_files: 0,
+      plan_id: 'plan-abc',
+      embed: true,
+      max_embed: 500,
+      upload_snapshot: false,
+      finalize: false,
+    });
+    expect(bodies[4]).toMatchObject({
+      dry_run: false,
+      max_files: 0,
+      plan_id: 'plan-abc',
+      embed: true,
+      max_embed: 500,
+      upload_snapshot: false,
+      finalize: false,
+    });
+    expect(bodies[5]).toMatchObject({
+      dry_run: false,
+      max_files: 0,
+      plan_id: 'plan-abc',
+      embed: false,
+      upload_snapshot: true,
+      finalize: true,
+    });
+
+    expect(onSynced).toHaveBeenCalledTimes(1);
+    expect(onSynced).toHaveBeenCalledWith(
+      expect.objectContaining({
+        processed_files: 130,
+        inserted_count: 125,
+        updated_count: 5,
+        upserted_count: 130,
+        embedded_count: 620,
+        snapshot_action: 'uploaded',
+        snapshot_generation: 9,
+      }),
+    );
+  });
+
+  it('waits on 429 retry_after_sec and automatically resumes embedding', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            dry_run: true,
+            plan_id: 'plan-429',
+            scanned_files: 2,
+            skipped_files: 2,
+            pending_files: 0,
+            pending_embeds: 4,
+            finalized: false,
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-429',
+            embedded_count: 2,
+            has_more_embeds: true,
+            remaining_embeds: 2,
+            retry_after_sec: 0.05,
+            finalized: false,
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-429',
+            embedded_count: 2,
+            has_more_embeds: false,
+            remaining_embeds: 0,
+            retry_after_sec: null,
+            finalized: false,
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-429',
+            snapshot_action: 'uploaded',
+            finalized: true,
+          }),
+        ),
+      );
+
+    const { onSynced } = renderModal();
+    fireEvent.click(screen.getByRole('switch', { name: /임베딩 생성/ }));
+    fireEvent.click(screen.getByRole('button', { name: '동기화 실행' }));
+
+    await screen.findByText(/동기화 완료 · 반영 0건/);
+    expect(requestBodies()).toHaveLength(4);
+    expect(onSynced).toHaveBeenCalledTimes(1);
+    expect(onSynced).toHaveBeenCalledWith(expect.objectContaining({ embedded_count: 4, snapshot_action: 'uploaded' }));
+  });
+
+  it('stops cleanly when [중지 및 현재까지 저장] is clicked, runs finalize once, and registers beforeunload', async () => {
+    let resolvePage1: (r: Response) => void = () => undefined;
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            dry_run: true,
+            plan_id: 'plan-stop',
+            scanned_files: 200,
+            pending_files: 200,
+            has_more_files: true,
+            remaining_files: 200,
+            finalized: false,
+          }),
+        ),
+      )
+      .mockReturnValueOnce(new Promise<Response>((r) => (resolvePage1 = r)))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          syncResponse({
+            plan_id: 'plan-stop',
+            snapshot_action: 'uploaded',
+            finalized: true,
+          }),
+        ),
+      );
+
+    const { onSynced } = renderModal();
+    fireEvent.click(screen.getByRole('button', { name: '동기화 실행' }));
+
+    const stopButton = await screen.findByRole('button', { name: '중지 및 현재까지 저장' });
+
+    // beforeunload guard must be active while syncing.
+    const unloadEvent = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(unloadEvent);
+    expect(unloadEvent.defaultPrevented).toBe(true);
+
+    fireEvent.click(stopButton);
+    expect(screen.getByText(/중지 요청됨/)).toBeTruthy();
+
+    resolvePage1(
+      jsonResponse(
+        syncResponse({
+          plan_id: 'plan-stop',
+          scanned_files: 200,
+          processed_files: 100,
+          inserted_count: 100,
+          upserted_count: 100,
+          next_cursor: 'cur-100',
+          has_more_files: true,
+          remaining_files: 100,
+          finalized: false,
+        }),
+      ),
+    );
+
+    await screen.findByText(/중지됨 · 현재까지 반영 100건 저장 완료/);
+
+    // Only plan -> page 1 -> finalize were sent (page 2 skipped).
+    const bodies = requestBodies();
+    expect(bodies).toHaveLength(3);
+    expect(bodies[2]).toMatchObject({ max_files: 0, embed: false, finalize: true, upload_snapshot: true });
+    expect(onSynced).toHaveBeenCalledTimes(1);
+    expect(onSynced).toHaveBeenCalledWith(expect.objectContaining({ processed_files: 100, snapshot_action: 'uploaded' }));
+
+    // beforeunload guard must be removed after completion.
+    const afterEvent = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(afterEvent);
+    expect(afterEvent.defaultPrevented).toBe(false);
+  });
+});

@@ -298,12 +298,14 @@ async def trigger_sync(
     settings = _get_settings(request)
     storage_client = getattr(request.app.state, "storage_client", None)
     embedder = getattr(request.app.state, "embedder", None)
+    plan_store = getattr(request.app.state, "sync_plan_store", None)
 
     async with sync_lock:
         service = SyncService(
             settings=settings,
             storage_client=storage_client,
             embedder=embedder,
+            plan_store=plan_store,
         )
         try:
             if payload.source == "gcs":
@@ -317,6 +319,11 @@ async def trigger_sync(
                     embed=payload.embed,
                     max_embed=payload.max_embed,
                     dry_run=payload.dry_run,
+                    max_files=payload.max_files,
+                    cursor=payload.cursor,
+                    plan_id=payload.plan_id,
+                    time_budget_sec=payload.time_budget_sec,
+                    finalize=payload.finalize,
                 )
             else:
                 result = await run_in_threadpool(
@@ -329,6 +336,11 @@ async def trigger_sync(
                     embed=payload.embed,
                     max_embed=payload.max_embed,
                     dry_run=payload.dry_run,
+                    max_files=payload.max_files,
+                    cursor=payload.cursor,
+                    plan_id=payload.plan_id,
+                    time_budget_sec=payload.time_budget_sec,
+                    finalize=payload.finalize,
                 )
         except SnapshotConflictError as exc:
             raise HTTPException(
@@ -377,4 +389,13 @@ async def trigger_sync(
         forced_files=result.forced_files,
         pending_by_source_type=result.pending_by_source_type,
         pending_embeds=result.pending_embeds,
+        plan_id=result.plan_id,
+        next_cursor=result.next_cursor,
+        has_more_files=result.has_more_files,
+        remaining_files=result.remaining_files,
+        has_more_embeds=result.has_more_embeds,
+        remaining_embeds=result.remaining_embeds,
+        has_more=result.has_more,
+        retry_after_sec=result.retry_after_sec,
+        finalized=result.finalized,
     )

@@ -149,6 +149,12 @@ class SyncRequest(BaseModel):
     max_embed: int | None = Field(default=None, ge=1, le=20000)
     # Preview only: list file metadata and compare with synced_files; no download/DB write/embed/upload.
     dry_run: bool = False
+    # Client-driven paging options (I4-2 2·3단계). All optional so existing callers stay compatible.
+    max_files: int | None = Field(default=None, ge=0, le=5000)
+    cursor: str | None = None
+    plan_id: str | None = None
+    time_budget_sec: float | None = Field(default=None, ge=1.0, le=540.0)
+    finalize: bool = True
 
 
 class SyncResponse(BaseModel):
@@ -178,6 +184,16 @@ class SyncResponse(BaseModel):
     forced_files: int = 0
     pending_by_source_type: dict[str, int] = Field(default_factory=dict)
     pending_embeds: int = 0
+    # Client-driven paging progress fields (I4-2 2·3단계).
+    plan_id: str | None = None
+    next_cursor: str | None = None
+    has_more_files: bool = False
+    remaining_files: int = 0
+    has_more_embeds: bool = False
+    remaining_embeds: int = 0
+    has_more: bool = False
+    retry_after_sec: float | None = None
+    finalized: bool = False
 
 
 class RagAskRequest(BaseModel):

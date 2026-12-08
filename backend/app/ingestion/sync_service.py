@@ -8,7 +8,9 @@ import json
 import logging
 import sqlite3
 import sys
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
@@ -19,9 +21,11 @@ from app.ingestion.gcs_loader import discover_gcs_files, load_gcs_json
 from app.ingestion.local_loader import (
     SourceFileItem,
     discover_local_files,
+    encode_file_cursor,
     load_local_json,
     normalize_ymd,
     parse_scope,
+    slice_items_after_cursor,
 )
 from app.ingestion.normalizer import (
     NormalizedContent,
@@ -70,10 +74,206 @@ class SyncResult:
         default_factory=lambda: {"news": 0, "twitter": 0, "telegram": 0}
     )
     pending_embeds: int = 0  # dry run only: documents in the DB that still have no embedding
+    # Client-driven paging state (I4-2 2·3단계)
+    plan_id: str | None = None
+    next_cursor: str | None = None
+    has_more_files: bool = False
+    remaining_files: int = 0
+    has_more_embeds: bool = False
+    remaining_embeds: int = 0
+    has_more: bool = False
+    retry_after_sec: float | None = None
+    finalized: bool = False
 
     @property
     def upserted_count(self) -> int:
         return self.inserted_count + self.updated_count
+
+
+@dataclass
+class CachedSyncPlan:
+    """Short-TTL in-memory cache of discovered pending files so paged sync skips repeat GCS listings."""
+
+    plan_id: str
+    sync_source: Literal["local", "gcs"]
+    scope_key: str
+    ymd_from: str | None
+    ymd_to: str | None
+    force: bool
+    db_key: str
+    snapshot_generation: int | None
+    scanned_files: int
+    skipped_files: int
+    new_files: int
+    changed_files: int
+    forced_files: int
+    pending_by_source_type: dict[str, int]
+    pending_items: list[SourceFileItem]
+    created_at: float
+    last_used_at: float
+
+
+@dataclass
+class UnfinalizedSession:
+    """Tracks uncommitted-to-snapshot writes from intermediate (finalize=False) pages on a DB."""
+
+    scanned_files: int = 0
+    processed_files: int = 0
+    inserted_count: int = 0
+    updated_count: int = 0
+    embedded_count: int = 0
+
+    @property
+    def upserted_count(self) -> int:
+        return self.inserted_count + self.updated_count
+
+
+class SyncPlanStore:
+    """Thread-safe short-TTL cache for paged file discovery plans and unfinalized session totals."""
+
+    def __init__(self, *, ttl_seconds: float = 600.0, max_plans: int = 16) -> None:
+        self._ttl_seconds = max(ttl_seconds, 1.0)
+        self._max_plans = max(max_plans, 1)
+        self._lock = threading.Lock()
+        self._plans: dict[str, CachedSyncPlan] = {}
+        self._unfinalized: dict[str, UnfinalizedSession] = {}
+
+    def _evict_expired_locked(self, now: float) -> None:
+        expired = [
+            pid
+            for pid, plan in self._plans.items()
+            if (now - plan.last_used_at) > self._ttl_seconds
+        ]
+        for pid in expired:
+            self._plans.pop(pid, None)
+        while len(self._plans) > self._max_plans:
+            oldest_pid = min(self._plans, key=lambda pid: self._plans[pid].last_used_at)
+            self._plans.pop(oldest_pid, None)
+
+    def save_plan(
+        self,
+        *,
+        sync_source: Literal["local", "gcs"],
+        scope_key: str,
+        ymd_from: str | None,
+        ymd_to: str | None,
+        force: bool,
+        db_key: str,
+        snapshot_generation: int | None,
+        result: SyncResult,
+        pending_items: list[SourceFileItem],
+    ) -> str:
+        now = time.monotonic()
+        plan_id = uuid.uuid4().hex
+        plan = CachedSyncPlan(
+            plan_id=plan_id,
+            sync_source=sync_source,
+            scope_key=scope_key,
+            ymd_from=ymd_from,
+            ymd_to=ymd_to,
+            force=force,
+            db_key=db_key,
+            snapshot_generation=snapshot_generation,
+            scanned_files=result.scanned_files,
+            skipped_files=result.skipped_files,
+            new_files=result.new_files,
+            changed_files=result.changed_files,
+            forced_files=result.forced_files,
+            pending_by_source_type=dict(result.pending_by_source_type),
+            pending_items=list(pending_items),
+            created_at=now,
+            last_used_at=now,
+        )
+        with self._lock:
+            self._plans[plan_id] = plan
+            self._evict_expired_locked(now)
+        return plan_id
+
+    def get_plan(
+        self,
+        plan_id: str | None,
+        *,
+        sync_source: Literal["local", "gcs"],
+        scope_key: str,
+        ymd_from: str | None,
+        ymd_to: str | None,
+        force: bool,
+        db_key: str,
+        snapshot_generation: int | None,
+    ) -> CachedSyncPlan | None:
+        if not plan_id:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            self._evict_expired_locked(now)
+            plan = self._plans.get(plan_id)
+            if plan is None:
+                return None
+            if (
+                plan.sync_source != sync_source
+                or plan.scope_key != scope_key
+                or plan.ymd_from != ymd_from
+                or plan.ymd_to != ymd_to
+                or plan.force != force
+                or plan.db_key != db_key
+            ):
+                return None
+            if (
+                plan.snapshot_generation is not None
+                and snapshot_generation is not None
+                and plan.snapshot_generation != snapshot_generation
+            ):
+                self._plans.pop(plan_id, None)
+                return None
+            plan.last_used_at = now
+            return plan
+
+    def delete_plan(self, plan_id: str | None) -> None:
+        if not plan_id:
+            return
+        with self._lock:
+            self._plans.pop(plan_id, None)
+
+    def invalidate_db(self, db_key: str) -> None:
+        with self._lock:
+            stale = [pid for pid, p in self._plans.items() if p.db_key == db_key]
+            for pid in stale:
+                self._plans.pop(pid, None)
+            self._unfinalized.pop(db_key, None)
+
+    def record_unfinalized(self, db_key: str, result: SyncResult) -> None:
+        with self._lock:
+            sess = self._unfinalized.get(db_key)
+            if sess is None:
+                sess = UnfinalizedSession()
+                self._unfinalized[db_key] = sess
+            sess.scanned_files = max(sess.scanned_files, result.scanned_files)
+            sess.processed_files += result.processed_files
+            sess.inserted_count += result.inserted_count
+            sess.updated_count += result.updated_count
+            sess.embedded_count += result.embedded_count
+
+    def has_unfinalized(self, db_key: str) -> bool:
+        with self._lock:
+            sess = self._unfinalized.get(db_key)
+            return sess is not None and (sess.processed_files > 0 or sess.embedded_count > 0)
+
+    def peek_unfinalized(self, db_key: str) -> UnfinalizedSession | None:
+        with self._lock:
+            sess = self._unfinalized.get(db_key)
+            if sess is None:
+                return None
+            return UnfinalizedSession(
+                scanned_files=sess.scanned_files,
+                processed_files=sess.processed_files,
+                inserted_count=sess.inserted_count,
+                updated_count=sess.updated_count,
+                embedded_count=sess.embedded_count,
+            )
+
+    def clear_unfinalized(self, db_key: str) -> None:
+        with self._lock:
+            self._unfinalized.pop(db_key, None)
 
 
 def _utc_now_iso() -> str:
@@ -520,10 +720,12 @@ class SyncService:
         *,
         storage_client: Any | None = None,
         embedder: Any | None = None,
+        plan_store: SyncPlanStore | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._storage_client = storage_client
         self._embedder = embedder
+        self._plan_store = plan_store if plan_store is not None else SyncPlanStore()
 
     def sync_local(
         self,
@@ -537,22 +739,31 @@ class SyncService:
         max_embed: int | None = None,
         embed_batch_size: int = 50,
         dry_run: bool = False,
+        max_files: int | None = None,
+        cursor: str | None = None,
+        plan_id: str | None = None,
+        time_budget_sec: float | None = None,
+        finalize: bool = True,
     ) -> SyncResult:
         """Sync data from local tech_news_summary_mcp/data and tech_news_telegram/data.
 
         With dry_run=True only file metadata is scanned and compared against synced_files (read-only);
-        nothing is loaded, written, embedded, or uploaded.
+        nothing is loaded, written, embedded, or uploaded. Supports client-driven paging via
+        max_files, cursor, plan_id, time_budget_sec, and finalize.
         """
         started = time.perf_counter()
-        items = discover_local_files(
-            self.settings,
-            date_from=date_from,
-            date_to=date_to,
-            scope=scope,
-        )
+
+        def _discover() -> list[SourceFileItem]:
+            return discover_local_files(
+                self.settings,
+                date_from=date_from,
+                date_to=date_to,
+                scope=scope,
+            )
+
         return self._run_sync(
             sync_source="local",
-            items=items,
+            discover_fn=_discover,
             loader=load_local_json,
             date_from=date_from,
             date_to=date_to,
@@ -563,6 +774,11 @@ class SyncService:
             max_embed=max_embed,
             embed_batch_size=embed_batch_size,
             dry_run=dry_run,
+            max_files=max_files,
+            cursor=cursor,
+            plan_id=plan_id,
+            time_budget_sec=time_budget_sec,
+            finalize=finalize,
             started=started,
         )
 
@@ -578,23 +794,32 @@ class SyncService:
         max_embed: int | None = None,
         embed_batch_size: int = 50,
         dry_run: bool = False,
+        max_files: int | None = None,
+        cursor: str | None = None,
+        plan_id: str | None = None,
+        time_budget_sec: float | None = None,
+        finalize: bool = True,
     ) -> SyncResult:
         """Sync data incrementally from GCS news_data/{YYYYMMDD}/ using blob fingerprints.
 
         With dry_run=True only blob metadata is listed (no download_as_bytes) and compared against
-        synced_files (read-only); no snapshot reload/upload, DB write, or embedding happens.
+        synced_files (read-only); no snapshot reload/upload, DB write, or embedding happens. Supports
+        client-driven paging via max_files, cursor, plan_id, time_budget_sec, and finalize.
         """
         started = time.perf_counter()
-        items = discover_gcs_files(
-            self.settings,
-            date_from=date_from,
-            date_to=date_to,
-            scope=scope,
-            storage_client=self._storage_client,
-        )
+
+        def _discover() -> list[SourceFileItem]:
+            return discover_gcs_files(
+                self.settings,
+                date_from=date_from,
+                date_to=date_to,
+                scope=scope,
+                storage_client=self._storage_client,
+            )
+
         return self._run_sync(
             sync_source="gcs",
-            items=items,
+            discover_fn=_discover,
             loader=load_gcs_json,
             date_from=date_from,
             date_to=date_to,
@@ -605,6 +830,11 @@ class SyncService:
             max_embed=max_embed,
             embed_batch_size=embed_batch_size,
             dry_run=dry_run,
+            max_files=max_files,
+            cursor=cursor,
+            plan_id=plan_id,
+            time_budget_sec=time_budget_sec,
+            finalize=finalize,
             started=started,
         )
 
@@ -711,7 +941,7 @@ class SyncService:
         self,
         *,
         sync_source: Literal["local", "gcs"],
-        items: list[SourceFileItem],
+        discover_fn: Callable[[], list[SourceFileItem]],
         loader: Callable[[SourceFileItem], Any],
         date_from: str | None,
         date_to: str | None,
@@ -722,127 +952,261 @@ class SyncService:
         max_embed: int | None,
         embed_batch_size: int,
         dry_run: bool = False,
+        max_files: int | None = None,
+        cursor: str | None = None,
+        plan_id: str | None = None,
+        time_budget_sec: float | None = None,
+        finalize: bool = True,
         started: float | None = None,
     ) -> SyncResult:
         # elapsed_ms includes file discovery (GCS listing can dominate a dry run).
         started = time.perf_counter() if started is None else started
         ymd_from = normalize_ymd(date_from)
         ymd_to = normalize_ymd(date_to)
+        if ymd_from and ymd_to and ymd_from > ymd_to:
+            raise ValueError(f"date_from ({ymd_from}) must be <= date_to ({ymd_to}).")
+        allowed_scopes = parse_scope(scope)
+        scope_key = ",".join(sorted(allowed_scopes))
         date_range = f"{ymd_from or '*'}..{ymd_to or '*'}"
+        db_key = str(self.settings.db_path.resolve())
 
         result = SyncResult(
             sync_source=sync_source,
             date_range=date_range,
             content_scope=scope or "all",
-            scanned_files=len(items),
             dry_run=dry_run,
         )
 
         if dry_run:
+            items = discover_fn()
+            result.scanned_files = len(items)
             self._check_snapshot_for_dry_run(result)
             existing = self._read_state_read_only(result)
-            _plan_items(items, existing, force=force, result=result)
+            pending = _plan_items(items, existing, force=force, result=result)
+            if result.snapshot_action != "reload_pending":
+                result.plan_id = self._plan_store.save_plan(
+                    sync_source=sync_source,
+                    scope_key=scope_key,
+                    ymd_from=ymd_from,
+                    ymd_to=ymd_to,
+                    force=force,
+                    db_key=db_key,
+                    snapshot_generation=result.snapshot_generation,
+                    result=result,
+                    pending_items=pending,
+                )
+            result.remaining_files = result.pending_files
+            result.has_more_files = result.pending_files > 0
+            result.remaining_embeds = result.pending_embeds
+            result.has_more_embeds = result.pending_embeds > 0
+            result.has_more = result.has_more_files or result.has_more_embeds
+            result.finalized = False
             result.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             return result
 
-        # Must run before synced_files is read so incremental decisions use the latest snapshot.
-        self._refresh_snapshot_before_sync(result)
+        is_paged = (max_files is not None) or (time_budget_sec is not None) or (not finalize)
+
+        # Must run before synced_files is read so incremental decisions use the latest snapshot,
+        # unless we are mid-way through a paged session that already wrote unfinalized data to /tmp DB.
+        if not self._plan_store.has_unfinalized(db_key) and cursor is None:
+            self._refresh_snapshot_before_sync(result)
+            if result.snapshot_reload is not None:
+                self._plan_store.invalidate_db(db_key)
+        elif self.settings.is_cloud_run_snapshot_mode:
+            manager = SnapshotManager(self.settings, storage_client=self._storage_client)
+            result.snapshot_generation = manager.local_generation()
+
         init_db(self.settings.db_path, settings=self.settings)
 
-        with db_session(self.settings.db_path, settings=self.settings, commit=False) as conn:
-            existing_fingerprints: dict[str, str] = {
-                row["file_key"]: row["fingerprint"]
-                for row in conn.execute("SELECT file_key, fingerprint FROM synced_files").fetchall()
-            }
+        # Stage 2: File ingestion (skipped completely when max_files == 0).
+        if max_files == 0:
+            result.plan_id = plan_id
+        else:
+            cached_plan = self._plan_store.get_plan(
+                plan_id,
+                sync_source=sync_source,
+                scope_key=scope_key,
+                ymd_from=ymd_from,
+                ymd_to=ymd_to,
+                force=force,
+                db_key=db_key,
+                snapshot_generation=result.snapshot_generation,
+            )
 
-            for item in _plan_items(items, existing_fingerprints, force=force, result=result):
-                try:
-                    payload = loader(item)
-                    records, skipped = _extract_records_from_payload(item, payload)
-                except Exception as exc:
-                    msg = f"{item.file_key}: {type(exc).__name__}: {exc}"
-                    logger.warning("Failed to ingest file %s", msg)
-                    result.errors.append(msg)
-                    continue
-
-                now_iso = _utc_now_iso()
-                file_upserted = 0
-                try:
-                    with conn:
-                        for rec in records:
-                            outcome = _upsert_content(
-                                conn,
-                                rec,
-                                file_role=item.file_role,
-                                now_iso=now_iso,
-                            )
-                            if outcome == "inserted":
-                                result.inserted_count += 1
-                                result.by_source_type[rec.source_type] += 1
-                                file_upserted += 1
-                            elif outcome == "updated":
-                                result.updated_count += 1
-                                result.by_source_type[rec.source_type] += 1
-                                file_upserted += 1
-                            else:
-                                result.unchanged_count += 1
-
-                        conn.execute(
-                            """
-                            INSERT INTO synced_files (
-                                file_key, source_type, base_ymd, fingerprint, record_count, synced_at
-                            ) VALUES (?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(file_key) DO UPDATE SET
-                                source_type = excluded.source_type,
-                                base_ymd = excluded.base_ymd,
-                                fingerprint = excluded.fingerprint,
-                                record_count = excluded.record_count,
-                                synced_at = excluded.synced_at
-                            """,
-                            (
-                                item.file_key,
-                                item.source_type,
-                                item.base_ymd,
-                                item.fingerprint,
-                                len(records),
-                                now_iso,
-                            ),
+            with db_session(self.settings.db_path, settings=self.settings, commit=False) as conn:
+                if cached_plan is not None:
+                    result.scanned_files = cached_plan.scanned_files
+                    result.skipped_files = cached_plan.skipped_files
+                    result.new_files = cached_plan.new_files
+                    result.changed_files = cached_plan.changed_files
+                    result.forced_files = cached_plan.forced_files
+                    result.pending_files = len(cached_plan.pending_items)
+                    result.pending_by_source_type = dict(cached_plan.pending_by_source_type)
+                    result.plan_id = cached_plan.plan_id
+                    all_pending = cached_plan.pending_items
+                else:
+                    items = discover_fn()
+                    result.scanned_files = len(items)
+                    existing_fingerprints: dict[str, str] = {
+                        row["file_key"]: row["fingerprint"]
+                        for row in conn.execute("SELECT file_key, fingerprint FROM synced_files").fetchall()
+                    }
+                    all_pending = _plan_items(items, existing_fingerprints, force=force, result=result)
+                    if is_paged:
+                        result.plan_id = self._plan_store.save_plan(
+                            sync_source=sync_source,
+                            scope_key=scope_key,
+                            ymd_from=ymd_from,
+                            ymd_to=ymd_to,
+                            force=force,
+                            db_key=db_key,
+                            snapshot_generation=result.snapshot_generation,
+                            result=result,
+                            pending_items=all_pending,
                         )
-                    result.processed_files += 1
-                    result.skipped_records += skipped
-                    logger.debug(
-                        "Synced %s (%d records, %d upserted, %d skipped)",
-                        item.file_key,
-                        len(records),
-                        file_upserted,
-                        skipped,
-                    )
-                except Exception as exc:
-                    msg = f"{item.file_key}: DB error: {type(exc).__name__}: {exc}"
-                    logger.error("Database failure ingesting %s", msg)
-                    result.errors.append(msg)
 
+                pending_after_cursor = slice_items_after_cursor(all_pending, cursor)
+                attempted = 0
+                last_item: SourceFileItem | None = None
+
+                for item in pending_after_cursor:
+                    if max_files is not None and attempted >= max_files:
+                        break
+                    if (
+                        attempted > 0
+                        and time_budget_sec is not None
+                        and (time.perf_counter() - started) >= time_budget_sec
+                    ):
+                        break
+
+                    attempted += 1
+                    last_item = item
+                    try:
+                        payload = loader(item)
+                        records, skipped = _extract_records_from_payload(item, payload)
+                    except Exception as exc:
+                        msg = f"{item.file_key}: {type(exc).__name__}: {exc}"
+                        logger.warning("Failed to ingest file %s", msg)
+                        result.errors.append(msg)
+                        continue
+
+                    now_iso = _utc_now_iso()
+                    file_upserted = 0
+                    try:
+                        with conn:
+                            for rec in records:
+                                outcome = _upsert_content(
+                                    conn,
+                                    rec,
+                                    file_role=item.file_role,
+                                    now_iso=now_iso,
+                                )
+                                if outcome == "inserted":
+                                    result.inserted_count += 1
+                                    result.by_source_type[rec.source_type] += 1
+                                    file_upserted += 1
+                                elif outcome == "updated":
+                                    result.updated_count += 1
+                                    result.by_source_type[rec.source_type] += 1
+                                    file_upserted += 1
+                                else:
+                                    result.unchanged_count += 1
+
+                            conn.execute(
+                                """
+                                INSERT INTO synced_files (
+                                    file_key, source_type, base_ymd, fingerprint, record_count, synced_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(file_key) DO UPDATE SET
+                                    source_type = excluded.source_type,
+                                    base_ymd = excluded.base_ymd,
+                                    fingerprint = excluded.fingerprint,
+                                    record_count = excluded.record_count,
+                                    synced_at = excluded.synced_at
+                                """,
+                                (
+                                    item.file_key,
+                                    item.source_type,
+                                    item.base_ymd,
+                                    item.fingerprint,
+                                    len(records),
+                                    now_iso,
+                                ),
+                            )
+                        result.processed_files += 1
+                        result.skipped_records += skipped
+                        logger.debug(
+                            "Synced %s (%d records, %d upserted, %d skipped)",
+                            item.file_key,
+                            len(records),
+                            file_upserted,
+                            skipped,
+                        )
+                    except Exception as exc:
+                        msg = f"{item.file_key}: DB error: {type(exc).__name__}: {exc}"
+                        logger.error("Database failure ingesting %s", msg)
+                        result.errors.append(msg)
+
+                result.remaining_files = max(len(pending_after_cursor) - attempted, 0)
+                result.has_more_files = result.remaining_files > 0
+                if result.has_more_files and last_item is not None:
+                    result.next_cursor = encode_file_cursor(last_item)
+
+        # Stage 3: Incremental embedding.
+        if embed:
+            elapsed_so_far = time.perf_counter() - started
+            if result.has_more_files and time_budget_sec is not None and elapsed_so_far >= time_budget_sec:
+                result.has_more_embeds = True
+            else:
+                from app.rag.embedder import GeminiEmbedder
+
+                embedder = self._embedder or GeminiEmbedder(settings=self.settings)
+                embed_kwargs: dict[str, Any] = {
+                    "db_path": self.settings.db_path,
+                    "batch_size": embed_batch_size,
+                    "max_items": max_embed,
+                }
+                if is_paged:
+                    remaining_budget = (
+                        max(1.0, time_budget_sec - elapsed_so_far) if time_budget_sec is not None else None
+                    )
+                    embed_kwargs["time_budget_sec"] = remaining_budget
+                    embed_kwargs["fail_fast_on_rate_limit"] = time_budget_sec is not None
+                    embed_kwargs["fast_scan"] = True
+
+                embed_stats = embedder.embed_pending(**embed_kwargs)
+                result.embedded_count = embed_stats.embedded_count
+                result.has_more_embeds = bool(getattr(embed_stats, "has_more", False))
+                result.remaining_embeds = int(getattr(embed_stats, "remaining_candidates", 0))
+                result.retry_after_sec = getattr(embed_stats, "retry_after_sec", None)
+                if embed_stats.error:
+                    result.errors.append(f"embedder: {embed_stats.error}")
+
+        result.has_more = result.has_more_files or result.has_more_embeds
+
+        if not finalize:
+            self._plan_store.record_unfinalized(db_key, result)
+            result.finalized = False
+            result.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            return result
+
+        # Finalize: label refresh, single FTS optimize, consolidated sync_history row, single snapshot upload.
+        prior = self._plan_store.peek_unfinalized(db_key)
+        with db_session(self.settings.db_path, settings=self.settings, commit=False) as conn:
             with conn:
                 label_updates = refresh_source_labels(conn, scope=scope)
                 for st, cnt in label_updates.items():
                     if cnt > 0:
                         result.updated_count += cnt
                         result.by_source_type[st] += cnt
-                if result.upserted_count > 0:
+                total_upserted = result.upserted_count + (prior.upserted_count if prior else 0)
+                if total_upserted > 0:
                     optimize_fts(conn)
 
-        if embed:
-            from app.rag.embedder import GeminiEmbedder
-
-            embedder = self._embedder or GeminiEmbedder(settings=self.settings)
-            embed_stats = embedder.embed_pending(
-                db_path=self.settings.db_path,
-                batch_size=embed_batch_size,
-                max_items=max_embed,
-            )
-            result.embedded_count = embed_stats.embedded_count
-            if embed_stats.error:
-                result.errors.append(f"embedder: {embed_stats.error}")
+        total_scanned = max(result.scanned_files, prior.scanned_files if prior else 0)
+        total_processed = result.processed_files + (prior.processed_files if prior else 0)
+        total_upserted = result.upserted_count + (prior.upserted_count if prior else 0)
+        total_embedded = result.embedded_count + (prior.embedded_count if prior else 0)
 
         with db_session(self.settings.db_path, settings=self.settings, commit=True) as conn:
             conn.execute(
@@ -856,10 +1220,10 @@ class SyncService:
                     result.sync_source,
                     result.date_range,
                     result.content_scope,
-                    result.scanned_files,
-                    result.processed_files,
-                    result.upserted_count,
-                    result.embedded_count,
+                    total_scanned,
+                    total_processed,
+                    total_upserted,
+                    total_embedded,
                     _utc_now_iso(),
                 ),
             )
@@ -867,18 +1231,26 @@ class SyncService:
         should_upload_snap = (
             upload_snapshot
             and self.settings.is_cloud_run_snapshot_mode
-            and (result.processed_files > 0 or result.embedded_count > 0)
+            and (total_processed > 0 or total_embedded > 0)
         )
         if should_upload_snap:
             snap_manager = SnapshotManager(self.settings, storage_client=self._storage_client)
-            # Uploads with if_generation_match=<base generation>; raises SnapshotConflictError when the
-            # snapshot was replaced elsewhere while this sync was running.
-            snap_status = snap_manager.upload_snapshot(run_optimize=False)
+            try:
+                # Uploads with if_generation_match=<base generation>; raises SnapshotConflictError when the
+                # snapshot was replaced elsewhere while this sync was running.
+                snap_status = snap_manager.upload_snapshot(run_optimize=False)
+            except SnapshotConflictError:
+                self._plan_store.invalidate_db(db_key)
+                raise
             result.snapshot_action = (
                 f"reloaded+{snap_status.action}" if result.snapshot_reload else snap_status.action
             )
             result.snapshot_generation = snap_status.generation
 
+        self._plan_store.clear_unfinalized(db_key)
+        if result.plan_id and not result.has_more:
+            self._plan_store.delete_plan(result.plan_id)
+        result.finalized = True
         result.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return result
 
