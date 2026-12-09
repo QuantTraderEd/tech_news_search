@@ -6,6 +6,9 @@
 #     호출마다 신규 파일·임베딩이 있으면 서버가 GCS 스냅샷을 갱신하므로, 중간에 멈춰도 그때까지의 결과는 유지된다.
 #   - 임베딩은 구간과 무관하게 DB 전체의 미임베딩 문서를 최신순으로 처리한다 (호출당 --max-embed 건).
 #     마지막 호출에서 --max-embed 를 다 채웠으면 남은 건이 없을 때까지 임베딩 전용 호출을 반복한다.
+#   - 서버에 RAG_CHUNK_EMBED_ON_SYNC=true 가 설정돼 있으면 문서 임베딩이 끝난 뒤 장문 청크(content_chunks)도
+#     임베딩한다 (호출당 청크 --max-embed 개). 청크 임베딩을 기다리는 장문이 남아 있으면 0건이 될 때까지
+#     같은 임베딩 전용 호출을 반복한다 (한 호출에서 진행이 전혀 없으면 멈춘다).
 #
 # 사용법: scripts/sync_prod.sh <FROM> [TO] [옵션...]     (scripts/sync_prod.sh -h 로 전체 옵션 확인)
 #   scripts/sync_prod.sh 20261201 20261207
@@ -33,9 +36,9 @@ FROM / TO 는 YYYYMMDD 또는 YYYY-MM-DD (TO 생략 시 FROM 하루만).
 옵션:
   -s, --scope SCOPE      all 또는 news,twitter,telegram 조합 (기본: all)
   -c, --chunk-days N     API 1회 호출로 처리할 일수 (기본: 7)
-  -m, --max-embed N      호출당 임베딩 최대 건수, 1~20000 (기본: 2000)
+  -m, --max-embed N      호출당 임베딩 최대 건수, 1~20000 (기본: 2000). 장문 청크 임베딩에도 호출당 상한으로 적용
       --no-embed         동기화만 하고 임베딩은 생략
-      --no-drain         구간 처리 후 남은 임베딩을 반복 호출로 소진하지 않음
+      --no-drain         구간 처리 후 남은 임베딩(문서·장문 청크)을 반복 호출로 소진하지 않음
       --max-drain N      임베딩 소진 반복 호출 최대 횟수 (기본: 20)
       --force            지문이 같아도 다시 적재 (정제 규칙 변경 후 재처리)
   -n, --dry-run          실행 계획만 출력 (운영 API 호출·토큰 조회 없음)
@@ -316,15 +319,23 @@ call_sync() {
 }
 
 TOTAL_SCANNED=0 TOTAL_PROCESSED=0 TOTAL_INSERTED=0 TOTAL_UPDATED=0 TOTAL_EMBEDDED=0 TOTAL_ERRORS=0
+TOTAL_CHUNKS=0
 LAST_EMBEDDED=0
+LAST_CHUNKS=0             # 마지막 호출에서 임베딩한 장문 청크 수
+REMAINING_CHUNK_DOCS=0    # 마지막 호출 기준 청크 임베딩을 기다리는 장문 수 (서버 응답)
 
-# 응답 요약 출력 + 누계 (LAST_EMBEDDED 갱신)
+# 응답 요약 출력 + 누계 (LAST_EMBEDDED · LAST_CHUNKS · REMAINING_CHUNK_DOCS 갱신)
 report_response() {
-    local scanned processed inserted updated embedded n_err
-    IFS=$'\t' read -r scanned processed inserted updated embedded n_err < <(
-        jq -r '[.scanned_files, .processed_files, .inserted_count, .updated_count, .embedded_count, (.errors | length)] | @tsv' "${RESP_FILE}"
+    local scanned processed inserted updated embedded n_err chunks chunk_docs_left
+    # 청크 필드는 RAG_CHUNK_EMBED_ON_SYNC=true 인 서버만 채운다 (꺼져 있거나 구버전이면 0).
+    IFS=$'\t' read -r scanned processed inserted updated embedded n_err chunks chunk_docs_left < <(
+        jq -r '[.scanned_files, .processed_files, .inserted_count, .updated_count, .embedded_count, (.errors | length),
+                (.chunk_embedded_count // 0), (.remaining_chunk_docs // 0)] | @tsv' "${RESP_FILE}"
     )
     jq -r '"  파일 \(.scanned_files)개 (처리 \(.processed_files) · 변경없음 \(.skipped_files)) · 신규 \(.inserted_count) · 갱신 \(.updated_count) · 임베딩 \(.embedded_count) · 스냅샷 \(.snapshot_action // "-") · \(.elapsed_ms / 1000 | floor)초"' "${RESP_FILE}"
+    if [[ ${chunks} -gt 0 || ${chunk_docs_left} -gt 0 ]]; then
+        echo "  장문 청크 임베딩 ${chunks}개 · 청크 대기 장문 ${chunk_docs_left}건"
+    fi
     if [[ ${n_err} -gt 0 ]]; then
         jq -r '.errors[]' "${RESP_FILE}" | sed 's/^/  ! /' >&2
     fi
@@ -334,7 +345,15 @@ report_response() {
     TOTAL_UPDATED=$((TOTAL_UPDATED + updated))
     TOTAL_EMBEDDED=$((TOTAL_EMBEDDED + embedded))
     TOTAL_ERRORS=$((TOTAL_ERRORS + n_err))
+    TOTAL_CHUNKS=$((TOTAL_CHUNKS + chunks))
     LAST_EMBEDDED=${embedded}
+    LAST_CHUNKS=${chunks}
+    REMAINING_CHUNK_DOCS=${chunk_docs_left}
+}
+
+# 남은 임베딩이 있는가: 문서는 마지막 호출이 --max-embed 를 다 채웠는지로, 장문 청크는 서버가 알려 준 대기 건수로 판단한다.
+embeds_pending() {
+    [[ ${LAST_EMBEDDED} -ge ${MAX_EMBED} || ${REMAINING_CHUNK_DOCS} -gt 0 ]]
 }
 
 resume_hint() {
@@ -361,21 +380,29 @@ for chunk in "${CHUNKS[@]}"; do
     report_response
 done
 
-if ${EMBED} && ${DRAIN} && [[ ${LAST_EMBEDDED} -ge ${MAX_EMBED} ]]; then
-    # 이미 동기화한 마지막 날짜로 강제 적재 없이 호출 → 파일은 건너뛰고 남은 임베딩만 처리된다.
+if ${EMBED} && ${DRAIN} && embeds_pending; then
+    # 이미 동기화한 마지막 날짜로 강제 적재 없이 호출 → 파일은 건너뛰고 남은 임베딩(문서·장문 청크)만 처리된다.
     for ((i = 1; i <= MAX_DRAIN; i++)); do
-        log "[임베딩 ${i}/${MAX_DRAIN}] 남은 미임베딩 문서 처리"
+        log "[임베딩 ${i}/${MAX_DRAIN}] 남은 임베딩 처리 (문서·장문 청크)"
         if ! call_sync "${DATE_TO}" "${DATE_TO}" false; then
             warn "구간 동기화는 모두 끝났고, 남은 임베딩 처리 중 실패했습니다."
             warn "이어서 실행: ${SCRIPT_NAME} ${DATE_TO}${RESUME_OPTS[*]:+ ${RESUME_OPTS[*]}}"
             exit 3
         fi
         report_response
-        [[ ${LAST_EMBEDDED} -ge ${MAX_EMBED} ]] || break
+        embeds_pending || break
+        if [[ ${LAST_EMBEDDED} -eq 0 && ${LAST_CHUNKS} -eq 0 ]]; then
+            # 청크가 남았는데 한 건도 처리되지 않았다 (임베딩 API 오류 등) → 같은 호출을 되풀이하지 않는다.
+            warn "이번 호출에서 임베딩이 진행되지 않아 반복을 멈춥니다 (위 '!' 줄과 Cloud Run 로그를 확인하세요)."
+            break
+        fi
     done
     if [[ ${LAST_EMBEDDED} -ge ${MAX_EMBED} ]]; then
         warn "임베딩 대기 문서가 아직 남아 있을 수 있습니다. 다시 실행하거나 --max-drain 을 늘리세요."
     fi
+fi
+if ${EMBED} && [[ ${REMAINING_CHUNK_DOCS} -gt 0 ]]; then
+    warn "청크 임베딩을 기다리는 장문이 ${REMAINING_CHUNK_DOCS}건 남았습니다. 다시 실행하면 이어서 처리합니다."
 fi
 
 health_after="$(fetch_health)" || {
@@ -387,6 +414,9 @@ elapsed=$((SECONDS - STARTED_AT))
 echo
 echo "== 완료 ($((elapsed / 60))분 $((elapsed % 60))초) =="
 echo "  파일 ${TOTAL_SCANNED}개 스캔 · ${TOTAL_PROCESSED}개 처리 · 신규 ${TOTAL_INSERTED} · 갱신 ${TOTAL_UPDATED} · 임베딩 ${TOTAL_EMBEDDED}"
+if [[ ${TOTAL_CHUNKS} -gt 0 || ${REMAINING_CHUNK_DOCS} -gt 0 ]]; then
+    echo "  장문 청크 임베딩 ${TOTAL_CHUNKS}개 · 청크 대기 장문 ${REMAINING_CHUNK_DOCS}건"
+fi
 echo "  시작 전: $(health_line <<<"${health_before}")"
 [[ -n "${health_after}" ]] && echo "  완료 후: $(health_line <<<"${health_after}")"
 
