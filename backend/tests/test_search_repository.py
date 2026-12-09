@@ -212,7 +212,11 @@ def test_bilingual_synonym_search_and_short_token_precision(tmp_path: Path) -> N
     # Special characters & FTS5 reserved keywords never break query syntax
     res_cpp = repo.search(SearchFilters(q="C++26"))
     assert res_cpp["total"] == 1
-    assert repo.search(SearchFilters(q="$NVDA"))["total"] == 1
+    assert repo.search(SearchFilters(q="$NVDA", expand_synonyms=False))["total"] == 1
+    # I1-4: "$NVDA" resolves to the NVIDIA group ("NVDA" bare term) -> same 2 docs as "엔비디아".
+    res_cashtag = repo.search(SearchFilters(q="$NVDA"))
+    assert res_cashtag["query"]["expanded_terms"] == ["$NVDA", "엔비디아", "NVIDIA", "NVDA"]
+    assert res_cashtag["total"] == 2
     assert repo.search(SearchFilters(q="OR NOT (broken)"))["total"] == 0
 
 
