@@ -238,7 +238,8 @@ def test_rag_service_passes_expanded_keywords_to_prompt_in_json_and_stream_modes
     list(rag.ask_stream(question))
 
     assert len(prompts) == 2 and prompts[0] == prompts[1]
-    assert prompts[0] == _build_user_prompt(question, docs, keywords)
+    # The service also applies the excerpt head extension setting (I1 follow-up, on by default).
+    assert prompts[0] == _build_user_prompt(question, docs, keywords, head_extra=cfg.rag_excerpt_head_extra_chars)
     assert "본문(발췌): " in prompts[0] and "CPO 광트랜시버 수주 잔고가 사상 최대다." in prompts[0]
 
 

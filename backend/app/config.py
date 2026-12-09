@@ -215,6 +215,12 @@ DEFAULT_RAG_DEDUP_WINDOW_DAYS = 2
 # unless RAG_CHUNK_EMBED_ON_SYNC=true or the explicit CLI (python -m app.rag.chunks --execute) runs.
 DEFAULT_RAG_CHUNK_SCORE_MARGIN = 0.0
 
+# I1 follow-up (prompt excerpt): when a long body is excerpted (head + gap + keyword/chunk window), let the head run on
+# toward the window by up to this many chars so the lead's figures are not dropped, see
+# doc/plans/DEV_PLAN_I1_FOLLOWUP_PROMPT_EXCERPT_20261209.md. Bodies that are not excerpted are unaffected.
+DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS = 550
+MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS = 1100  # the body budget: the head then always reaches the historical prefix end
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -293,6 +299,9 @@ class Settings:
     rag_chunk_score_margin: float = DEFAULT_RAG_CHUNK_SCORE_MARGIN
     # Paid: syncs with embed=true also embed chunks of new/changed long documents.
     rag_chunk_embed_on_sync: bool = False
+    # I1 follow-up: extra head chars of excerpted prompt bodies (0 or disabled = fixed 1,100-char excerpt as before).
+    rag_excerpt_head_extra_enabled: bool = True
+    rag_excerpt_head_extra_chars: int = DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -386,6 +395,7 @@ def get_settings() -> Settings:
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
         **_rag_rerank_settings(),
         **_rag_chunk_settings(),
+        **_rag_excerpt_settings(),
     )
 
 
@@ -436,4 +446,21 @@ def _rag_chunk_settings() -> dict[str, bool | float]:
         "rag_chunk_embed_on_sync": _parse_bool(
             "RAG_CHUNK_EMBED_ON_SYNC", os.environ.get("RAG_CHUNK_EMBED_ON_SYNC"), False
         ),
+    }
+
+
+def _rag_excerpt_settings() -> dict[str, bool | int]:
+    """I1 follow-up prompt excerpt knobs (see the block above Settings)."""
+    env = os.environ.get
+    extra = _parse_int(env("RAG_EXCERPT_HEAD_EXTRA_CHARS"), DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS)
+    if not 0 <= extra <= MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS:
+        raise ValueError(
+            f"Unsupported RAG_EXCERPT_HEAD_EXTRA_CHARS '{extra}'. "
+            f"Expected an integer in [0, {MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS}]."
+        )
+    return {
+        "rag_excerpt_head_extra_enabled": _parse_bool(
+            "RAG_EXCERPT_HEAD_EXTRA_ENABLED", env("RAG_EXCERPT_HEAD_EXTRA_ENABLED"), True
+        ),
+        "rag_excerpt_head_extra_chars": extra,
     }
