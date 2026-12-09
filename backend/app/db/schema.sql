@@ -109,6 +109,31 @@ CREATE TABLE IF NOT EXISTS content_embeddings (
 CREATE INDEX IF NOT EXISTS idx_embeddings_model
     ON content_embeddings (model);
 
+-- 3B. Chunk embeddings of long documents (I1-1 phase 2): the part of clean_content after the 1,500 chars the
+-- document embedding sees, split at line boundaries. Only offsets are stored (no duplicated text); chunk_hash
+-- (chunker version + title + clean_content) detects stale rows. Rows exist only after an explicit embedding run.
+CREATE TABLE IF NOT EXISTS content_chunks (
+    content_id INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    char_start INTEGER NOT NULL,
+    char_end INTEGER NOT NULL,
+    chunk_hash TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dimensions INTEGER NOT NULL DEFAULT 768,
+    embedding BLOB NOT NULL,
+    embedded_at TEXT NOT NULL,
+    PRIMARY KEY (content_id, chunk_index)
+);
+
+-- Chunk offsets are only valid for the clean_content they were cut from: drop them as soon as the body changes
+-- (same-value upsert rewrites are skipped by the WHEN guard, so unchanged documents cost no write).
+CREATE TRIGGER IF NOT EXISTS trg_contents_chunks_au
+AFTER UPDATE OF clean_content ON contents
+WHEN OLD.clean_content IS NOT NEW.clean_content
+BEGIN
+    DELETE FROM content_chunks WHERE content_id = NEW.id;
+END;
+
 -- 4. Per-file fingerprint tracking for incremental sync (catches late manual Telegram uploads into past folders).
 CREATE TABLE IF NOT EXISTS synced_files (
     file_key TEXT PRIMARY KEY,

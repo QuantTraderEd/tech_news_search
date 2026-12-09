@@ -276,3 +276,45 @@ def query_focused_excerpt(
     if win_end < len(cleaned):
         body += f"\n{TAIL_MARKER}"
     return Excerpt(body, True)
+
+
+def span_excerpt(
+    text: str | None,
+    start: int,
+    end: int,
+    *,
+    budget: int = BODY_EXCERPT_CHARS,
+    head_chars: int = BODY_HEAD_CHARS,
+) -> Excerpt:
+    """Head + the window starting at ``text[start:end]`` (I1-1 phase 2: the chunk that matched the query vector).
+
+    ``start``/``end`` are offsets into the raw ``text`` (``content_chunks`` stores offsets into clean_content). The
+    window keeps the head/window split and markers of ``query_focused_excerpt`` and fills the rest of ``budget`` from
+    the span start (snapped back to a sentence end); a span that already lies inside the historical prefix, or a
+    text within ``budget``, returns the unchanged prefix.
+    """
+    if not 0 <= head_chars < budget:
+        raise ValueError(f"head_chars must be in [0, budget): head_chars={head_chars}, budget={budget}")
+    raw = text or ""
+    cleaned = raw.strip()
+    prefix = cleaned[:budget]
+    lead = len(raw) - len(raw.lstrip())
+    span_start = min(max(int(start) - lead, 0), len(cleaned))
+    span_end = min(max(int(end) - lead, span_start), len(cleaned))
+    if len(cleaned) <= budget or span_end <= budget or span_end <= span_start:
+        return Excerpt(prefix, False)
+
+    head_end = _snap_end(cleaned, head_chars, floor=1) if head_chars > 0 else 0
+    window_len = budget - head_end
+    win_start = max(span_start, head_end)
+    win_end = min(win_start + window_len, len(cleaned))
+    if win_end < len(cleaned):
+        win_end = _snap_end(cleaned, win_end, floor=min(span_end, win_end))
+
+    if win_start - head_end < MIN_GAP_CHARS:
+        body = cleaned[:win_end].strip()
+    else:
+        body = f"{cleaned[:head_end].strip()}\n{GAP_MARKER}\n{cleaned[win_start:win_end].strip()}"
+    if win_end < len(cleaned):
+        body += f"\n{TAIL_MARKER}"
+    return Excerpt(body, True)

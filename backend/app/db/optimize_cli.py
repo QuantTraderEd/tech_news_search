@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MIN_EMBEDDING_FILL = 0.70  # content_embeddings leaf payload / page bytes (fragmented 4 KiB DB: ~0.40)
 DEFAULT_MAX_FREELIST_RATIO = 0.02  # free pages / total pages
 
-_COUNTED_TABLES = ("contents", "content_embeddings", "synced_files", "sync_history")
+_COUNTED_TABLES = ("contents", "content_embeddings", "content_chunks", "synced_files", "sync_history")
 _FTS_TABLES = ("contents_fts", "contents_fts_word")
 
 EXIT_OK = 0

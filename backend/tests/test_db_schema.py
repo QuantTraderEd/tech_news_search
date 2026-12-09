@@ -505,7 +505,7 @@ def test_init_db_upgrades_legacy_au_trigger_and_is_mtime_idempotent(tmp_path: Pa
         assert "AFTER UPDATE OF id, title, summary, clean_content, original_text ON contents" in upgraded_sql
         assert "OLD.summary IS NOT NEW.summary" in upgraded_sql
         triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
-        assert triggers == {"trg_contents_ai", "trg_contents_ad", "trg_contents_au"}
+        assert triggers == {"trg_contents_ai", "trg_contents_ad", "trg_contents_au", "trg_contents_chunks_au"}
 
         before_fts = _fts_fingerprint(conn)
         before_changes = conn.total_changes
@@ -546,7 +546,7 @@ def test_trigger_ddl_normalization_matches_sqlite_master(tmp_path: Path) -> None
 
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
     expected = _schema_trigger_ddl(schema_sql)
-    assert set(expected) == {"trg_contents_ai", "trg_contents_ad", "trg_contents_au"}
+    assert set(expected) == {"trg_contents_ai", "trg_contents_ad", "trg_contents_au", "trg_contents_chunks_au"}
 
     db_file = tmp_path / "norm.db"
     init_db(db_file)

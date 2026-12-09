@@ -17,6 +17,7 @@ from app.rag.excerpt import (
     Excerpt,
     KeywordMatcher,
     query_focused_excerpt,
+    span_excerpt,
 )
 from app.rag.retriever import HybridRetriever, RetrievedDoc
 from app.search.repository import SearchFilters
@@ -188,7 +189,8 @@ def _build_user_prompt(question: str, docs: list[RetrievedDoc], keywords: Sequen
     """Render the numbered reference list; long bodies become query-focused excerpts of ``keywords`` (I1-1).
 
     Texts within the historical budgets (body 1,100 / English original 450 chars) are rendered exactly as before,
-    and so is every document when ``keywords`` is empty.
+    and so is every document when ``keywords`` is empty. A document that the retriever found through a stored chunk
+    (``matched_chunk``, I1-1 phase 2) shows that chunk after its head instead of the keyword window.
     """
     matcher = KeywordMatcher.from_keywords(keywords)
     doc_blocks: list[str] = []
@@ -199,7 +201,11 @@ def _build_user_prompt(question: str, docs: list[RetrievedDoc], keywords: Sequen
         ]
         if doc.summary and doc.summary.strip():
             lines.append(f"AI 요약: {doc.summary.strip()}")
-        body = query_focused_excerpt(doc.clean_content, matcher)
+        chunk = doc.matched_chunk
+        if chunk is not None:
+            body = span_excerpt(doc.clean_content, chunk.char_start, chunk.char_end)
+        else:
+            body = query_focused_excerpt(doc.clean_content, matcher)
         if body.text:
             lines.append(f"{'본문(발췌)' if body.excerpted else '본문'}: {body.text}")
         if doc.original_text and doc.original_text.strip() and doc.original_text.strip() != doc.clean_content.strip():
