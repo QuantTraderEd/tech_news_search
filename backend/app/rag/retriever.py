@@ -11,6 +11,10 @@ After fusion the candidate pool is re-ranked in two stages before the final ``to
    nearly identical (cosine >= threshold, published within a few days) to one already selected, so a
    story re-reported by several outlets does not fill most of the slots. Without near-duplicates the
    order is left untouched.
+
+Long documents (I1-1 phase 2): when ``content_chunks`` holds chunk vectors of a document's tail, its vector score is
+``max(document cosine, best chunk cosine - RAG_CHUNK_SCORE_MARGIN)``, so a report whose relevant part sits after the
+embedded head can still become a (single) vector candidate. Without stored chunks nothing changes.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -28,6 +33,7 @@ import numpy as np
 
 from app.config import Settings, get_settings
 from app.db.connection import db_session
+from app.rag.chunks import ChunkBest, ChunkMatch, best_chunk_per_doc, fuse_chunk_scores
 from app.rag.embedder import GeminiEmbedder
 from app.rag.vector_cache import VectorIndexCache
 from app.search.repository import (
@@ -198,6 +204,8 @@ class RetrievedDoc:
     recency_factor: float | None = None
     # I1-3: id of the already-selected near-duplicate when this doc only made it in as a deferred filler.
     duplicate_of: int | None = None
+    # I1-1 phase 2: the stored chunk whose cosine beat the document embedding (None = document vector or FTS only).
+    matched_chunk: ChunkMatch | None = None
 
 
 def _strip_korean_particle(token: str) -> str:
@@ -529,6 +537,7 @@ class HybridRetriever:
             enabled=cache_enabled,
             busy_timeout_ms=self.settings.sqlite_busy_timeout_ms,
             mmap_size_bytes=self.settings.sqlite_mmap_size_bytes,
+            chunks_enabled=self.settings.rag_chunks_enabled,
         )
 
     def invalidate_cache(self) -> None:
@@ -612,30 +621,94 @@ class HybridRetriever:
         limit: int,
         *,
         filters: SearchFilters | None = None,
-    ) -> list[tuple[int, float]]:
-        """Top-``limit`` ``(content_id, cosine)`` for the question embedding.
+    ) -> tuple[list[tuple[int, float]], dict[int, ChunkMatch]]:
+        """Top-``limit`` ``(content_id, cosine)`` for the question embedding + the chunks that won their document.
 
         With ``filters`` the in-memory vector index answers without SQLite I/O; ``filter_where`` /
         ``filter_params`` (the same filters rendered by ``_build_source_where``) drive the SQL fallback.
+        With stored chunk vectors (and ``rag_chunks_enabled``) a document scores ``max(doc, chunk - margin)``;
+        otherwise the hits are exactly the document-embedding top-``limit`` and the chunk map is empty.
         """
         if not self.embedder.is_configured():
-            return []
+            return [], {}
 
         try:
             query_vec = self.embedder.embed_query(question)
         except Exception as exc:
             logger.warning("Query embedding failed; falling back to FTS-only retrieval: %s", exc)
-            return []
+            return [], {}
 
         dim = int(query_vec.size)
         if dim == 0 or float(np.linalg.norm(query_vec)) <= 1e-12:
-            return []
+            return [], {}
 
+        hits: list[tuple[int, float]] | None = None
         if filters is not None:
             hits = self.vector_cache.search(query_vec, filters=filters, limit=limit)
-            if hits is not None:
-                return hits
-        return self._sql_vector_candidates(conn, query_vec, filter_where, filter_params, limit)
+        if hits is None:
+            hits = self._sql_vector_candidates(conn, query_vec, filter_where, filter_params, limit)
+        if not self.settings.rag_chunks_enabled:
+            return hits, {}
+
+        chunk_best: ChunkBest | None = None
+        if filters is not None:
+            chunk_best = self.vector_cache.search_chunks(query_vec, filters=filters)
+        if chunk_best is None:
+            chunk_best = self._sql_chunk_best(conn, query_vec, filter_where, filter_params)
+        return fuse_chunk_scores(
+            hits,
+            chunk_best,
+            lambda ids: self._doc_scores(conn, query_vec, ids),
+            limit=limit,
+            margin=self.settings.rag_chunk_score_margin,
+        )
+
+    def _sql_chunk_best(
+        self,
+        conn: Any,
+        query_vec: np.ndarray,
+        filter_where: list[str],
+        filter_params: list[Any],
+    ) -> ChunkBest:
+        """Uncached path: best stored chunk per filtered document, scanned from content_chunks."""
+        dim = int(query_vec.size)
+        where_sql = "WHERE " + " AND ".join(["ch.dimensions = ?", *filter_where])
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT ch.content_id, ch.chunk_index, ch.char_start, ch.char_end, ch.embedding
+                FROM content_chunks ch
+                JOIN contents c ON c.id = ch.content_id
+                {where_sql}
+                ORDER BY ch.content_id, ch.chunk_index
+                """,
+                [dim, *filter_params],
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):  # database created before I1-1 phase 2 and opened without init_db()
+                return ChunkBest.empty()
+            raise
+        expected_bytes = dim * 2
+        valid = [row for row in rows if row["embedding"] is not None and len(row["embedding"]) == expected_bytes]
+        if not valid:
+            return ChunkBest.empty()
+        matrix = np.frombuffer(b"".join(bytes(r["embedding"]) for r in valid), dtype=np.float16)
+        scores = matrix.reshape(len(valid), dim).astype(np.float32) @ query_vec
+        return best_chunk_per_doc(
+            np.fromiter((int(r["content_id"]) for r in valid), dtype=np.int64, count=len(valid)),
+            scores,
+            np.fromiter((int(r["chunk_index"]) for r in valid), dtype=np.int64, count=len(valid)),
+            np.fromiter((int(r["char_start"]) for r in valid), dtype=np.int64, count=len(valid)),
+            np.fromiter((int(r["char_end"]) for r in valid), dtype=np.int64, count=len(valid)),
+        )
+
+    def _doc_scores(self, conn: Any, query_vec: np.ndarray, ids: Sequence[int]) -> dict[int, float]:
+        """Document-embedding cosine of ``ids`` (chunk-only candidates) from stored vectors, no API call."""
+        if not ids:
+            return {}
+        dim = int(query_vec.size)
+        vectors = self._candidate_vectors(conn, ids)
+        return {doc_id: float(vec @ query_vec) for doc_id, vec in vectors.items() if vec.shape[0] == dim}
 
     def _sql_vector_candidates(
         self,
@@ -769,7 +842,7 @@ class HybridRetriever:
         pool = max(int(candidate_pool), int(top_k) * 2)
 
         with db_session(self.db_path, settings=self.settings) as conn:
-            vec_hits = self._vector_candidates(
+            vec_hits, chunk_matches = self._vector_candidates(
                 conn, cleaned_q, filter_where, filter_params, pool, filters=effective_filters
             )
             fts_ids = self._fts_candidates(conn, expanded_keywords, filter_where, filter_params, pool)
@@ -860,13 +933,21 @@ class HybridRetriever:
             row = rows_by_id.get(doc_id)
             if row is None:
                 continue
-            relevant_text = extract_snippet(
-                row["clean_content"],
-                original_text=row["original_text"],
-                summary=row["summary"],
-                terms=terms_tuple,
-                window=320,
-            )
+            chunk = chunk_matches.get(doc_id)
+            if chunk is not None:
+                # The passage that matched the question, not the document head.
+                snippet = extract_snippet(
+                    (row["clean_content"] or "")[chunk.char_start : chunk.char_end], terms=terms_tuple, window=320
+                )
+                relevant_text = snippet if snippet.startswith("...") else f"...{snippet}"
+            else:
+                relevant_text = extract_snippet(
+                    row["clean_content"],
+                    original_text=row["original_text"],
+                    summary=row["summary"],
+                    terms=terms_tuple,
+                    window=320,
+                )
             docs.append(
                 RetrievedDoc(
                     id=doc_id,
@@ -891,6 +972,7 @@ class HybridRetriever:
                     vector_rank=vec_rank_map.get(doc_id),
                     recency_factor=(round(factors[doc_id], 4) if doc_id in factors else None),
                     duplicate_of=duplicate_of.get(doc_id),
+                    matched_chunk=chunk,
                 )
             )
 

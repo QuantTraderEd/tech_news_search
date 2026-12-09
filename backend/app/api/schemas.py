@@ -194,6 +194,9 @@ class SyncResponse(BaseModel):
     has_more: bool = False
     retry_after_sec: float | None = None
     finalized: bool = False
+    # I1-1 phase 2 chunk embeddings (non-zero only with RAG_CHUNK_EMBED_ON_SYNC=true and embed=true).
+    chunk_embedded_count: int = 0
+    remaining_chunk_docs: int = 0
 
 
 class RagAskRequest(BaseModel):

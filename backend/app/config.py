@@ -209,6 +209,12 @@ DEFAULT_RAG_DEDUP_SIMILARITY = 0.94
 DEFAULT_RAG_DEDUP_TITLE_SIMILARITY = 0.90
 DEFAULT_RAG_DEDUP_WINDOW_DAYS = 2
 
+# I1-1 phase 2: long-document chunk embeddings (content_chunks),
+# see doc/DEV_PLAN_I1_1_PHASE2_CONTENT_CHUNKS_20261209.md.
+# Using stored chunk vectors costs nothing (same single query embedding); generating them is paid and never happens
+# unless RAG_CHUNK_EMBED_ON_SYNC=true or the explicit CLI (python -m app.rag.chunks --execute) runs.
+DEFAULT_RAG_CHUNK_SCORE_MARGIN = 0.0
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -282,6 +288,11 @@ class Settings:
     # Lower cosine bar for candidates whose normalized title equals a selected doc's (cross-channel reposts).
     rag_dedup_title_similarity: float = DEFAULT_RAG_DEDUP_TITLE_SIMILARITY
     rag_dedup_window_days: int = DEFAULT_RAG_DEDUP_WINDOW_DAYS
+    # I1-1 phase 2: score documents by max(doc cosine, best stored chunk cosine - margin) in vector retrieval.
+    rag_chunks_enabled: bool = True
+    rag_chunk_score_margin: float = DEFAULT_RAG_CHUNK_SCORE_MARGIN
+    # Paid: syncs with embed=true also embed chunks of new/changed long documents.
+    rag_chunk_embed_on_sync: bool = False
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -374,6 +385,7 @@ def get_settings() -> Settings:
         sqlite_mmap_size_bytes=_parse_int(os.environ.get("SQLITE_MMAP_SIZE_BYTES"), 268435456),
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
         **_rag_rerank_settings(),
+        **_rag_chunk_settings(),
     )
 
 
@@ -407,4 +419,21 @@ def _rag_rerank_settings() -> dict[str, bool | float | int]:
             high=1.0,
         ),
         "rag_dedup_window_days": window,
+    }
+
+
+def _rag_chunk_settings() -> dict[str, bool | float]:
+    """I1-1 phase 2 chunk retrieval / generation knobs (see the block above Settings)."""
+    return {
+        "rag_chunks_enabled": _parse_bool("RAG_CHUNKS_ENABLED", os.environ.get("RAG_CHUNKS_ENABLED"), True),
+        "rag_chunk_score_margin": _parse_float_range(
+            "RAG_CHUNK_SCORE_MARGIN",
+            os.environ.get("RAG_CHUNK_SCORE_MARGIN"),
+            DEFAULT_RAG_CHUNK_SCORE_MARGIN,
+            low=0.0,
+            high=0.2,
+        ),
+        "rag_chunk_embed_on_sync": _parse_bool(
+            "RAG_CHUNK_EMBED_ON_SYNC", os.environ.get("RAG_CHUNK_EMBED_ON_SYNC"), False
+        ),
     }
