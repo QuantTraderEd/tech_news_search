@@ -22,6 +22,17 @@ Whole-word terms (format version 2, see ``doc/plans/DEV_PLAN_I1_4_SYNONYM_FALSE_
   ``Intel의``, ``Intel18A`` match; ``intelligence`` does not). The search layer enforces it with the unicode61 index.
 * It is a property of the term, so it applies whether or not synonym expansion is on. Words outside the dictionary
   keep plain substring matching.
+
+Excluded forms (format version 3, see ``doc/plans/DEV_PLAN_I1_FOLLOWUP_SEARCH_DICT_BOUNDARY_20261209.md``):
+
+* A 2-syllable Korean term is a unicode61 prefix query, so ``애플`` also hit ``애플리케이션`` and ``인텔`` hit
+  ``인텔리전스``. A group may list longer words under ``exclude``; an occurrence of a term that is the start of one of
+  those words does not count. For a 2-syllable Korean term the entry must start with the term and is matched against
+  index tokens (``애플리`` drops ``애플리케이션``, ``애플리케이션을``; ``애플의``, ``애플워치`` still match).
+* For a trigram term (>= 3 characters, one word, not whole-word) the entry must contain the term (``DRAMA`` and
+  ``FedRAMP`` for ``DRAM``). Trigram matching has no word boundaries, so a document with an excluded form still
+  matches when it also has a unicode61 token that starts with the term and not with an excluded form.
+* Like ``whole_word`` it is a property of the term and applies whether or not synonym expansion is on.
 """
 
 from __future__ import annotations
@@ -29,15 +40,15 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SYNONYMS_PATH = Path(__file__).with_name("synonyms.json")
 
-# Version of the bundled file. Version 1 documents (no "whole_word") are still accepted.
-SUPPORTED_VERSION = 2
-SUPPORTED_VERSIONS = (1, 2)
+# Version of the bundled file. Version 1 (no "whole_word") and version 2 (no "exclude") documents are still accepted.
+SUPPORTED_VERSION = 3
+SUPPORTED_VERSIONS = (1, 2, 3)
 VALID_CATEGORIES = frozenset({"company", "product", "technology", "person"})
 MAX_TERM_LENGTH = 64
 
@@ -45,10 +56,14 @@ _TOP_LEVEL_KEYS = frozenset({"version", "description", "groups"})
 _GROUP_KEYS_BY_VERSION = {
     1: frozenset({"category", "terms", "note"}),
     2: frozenset({"category", "terms", "note", "whole_word"}),
+    3: frozenset({"category", "terms", "note", "whole_word", "exclude"}),
 }
 # Whole-word terms must be a single unicode61 token (ASCII letters/digits) of >= 3 chars, so the trigram substring
 # match stays a superset of the whole-word match and "$TICKER" terms can never be listed.
 _WHOLE_WORD_TERM_RE = re.compile(r"[A-Za-z0-9]{3,}")
+# Excluded forms and the trigram terms that may carry them: one unicode61 token (letters/digits of any script), with
+# an optional leading "$" for cashtags (dropped by unicode61, kept by trigram).
+_EXCLUDE_FORM_RE = re.compile(r"\$?[^\W_]+")
 
 # Canonical dictionary ticker form: "$" + 2-6 uppercase ASCII letters (>= 3 chars -> trigram index).
 _DICT_TICKER_RE = re.compile(r"\$[A-Z]{2,6}")
@@ -74,6 +89,8 @@ class SynonymDictionary:
     lookup: Mapping[str, tuple[str, ...]]
     # Lower-cased terms that match only as a whole word (see module docstring).
     whole_word: frozenset[str] = frozenset()
+    # Lower-cased term -> lower-cased longer words whose occurrences of the term do not count (see module docstring).
+    exclusions: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def group_for(self, token: str) -> tuple[str, ...] | None:
         """Return the synonym group for a query token, resolving ``$X`` to the group of bare ``X``."""
@@ -86,6 +103,10 @@ class SynonymDictionary:
     def is_whole_word(self, term: str) -> bool:
         """True when ``term`` is a dictionary term that must match as a whole word (case-insensitive)."""
         return term.strip().lower() in self.whole_word
+
+    def exclusions_for(self, term: str) -> tuple[str, ...]:
+        """Lower-cased excluded forms of a dictionary term (empty for other terms; case-insensitive)."""
+        return self.exclusions.get(term.strip().lower(), ())
 
     @property
     def term_count(self) -> int:
@@ -132,6 +153,45 @@ def _validate_whole_word(raw: Any, group: tuple[str, ...], where: str) -> set[st
     return keys
 
 
+def _validate_exclude(raw: Any, group: tuple[str, ...], whole_word: set[str], where: str) -> dict[str, list[str]]:
+    """Validate a group's ``exclude`` list and return {lower-cased term: [lower-cased forms]}."""
+    if not isinstance(raw, list) or not raw:
+        raise SynonymDictionaryError(f"{where}: 'exclude' must be a non-empty list of words")
+    group_keys = {term.lower() for term in group}
+    result: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    for form in raw:
+        if not isinstance(form, str) or not _EXCLUDE_FORM_RE.fullmatch(form):
+            raise SynonymDictionaryError(
+                f"{where}: exclude entry {form!r} must be one word of letters/digits (optionally starting with '$')"
+            )
+        key = form.lower()
+        if key in seen:
+            raise SynonymDictionaryError(f"{where}: duplicate exclude entry {form!r}")
+        if key in group_keys:
+            raise SynonymDictionaryError(f"{where}: exclude entry {form!r} is itself a term of the group")
+        seen.add(key)
+        owners = []
+        for term in group:
+            low = term.lower()
+            if len(key) <= len(low):
+                continue
+            if _SHORT_TERM_RE.fullmatch(term):
+                # unicode61 prefix query: only tokens that start with the term are matched at all.
+                if key.startswith(low):
+                    owners.append(low)
+            elif low not in whole_word and _EXCLUDE_FORM_RE.fullmatch(term) and low in key:
+                owners.append(low)
+        if not owners:
+            raise SynonymDictionaryError(
+                f"{where}: exclude entry {form!r} must start with a 2-syllable Korean term of the group or contain "
+                "a one-word trigram term of the group that is not whole_word"
+            )
+        for owner in owners:
+            result.setdefault(owner, []).append(key)
+    return result
+
+
 def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> SynonymDictionary:
     """Validate a decoded synonym JSON document and build the lookup table."""
     if not isinstance(data, dict):
@@ -151,6 +211,7 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
     groups: list[tuple[str, ...]] = []
     owner: dict[str, tuple[int, str]] = {}
     whole_word: set[str] = set()
+    exclusions: dict[str, tuple[str, ...]] = {}
     for index, raw_group in enumerate(raw_groups):
         where = f"{source}: groups[{index}]"
         if not isinstance(raw_group, dict):
@@ -176,8 +237,13 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
                 scope = "within the same group" if other_index == index else f"also in groups[{other_index}]"
                 raise SynonymDictionaryError(f"{where}: duplicate term {term!r} ({scope} as {other_term!r})")
             owner[key] = (index, term)
+        group_whole_word: set[str] = set()
         if "whole_word" in raw_group:
-            whole_word.update(_validate_whole_word(raw_group["whole_word"], group, where))
+            group_whole_word = _validate_whole_word(raw_group["whole_word"], group, where)
+            whole_word.update(group_whole_word)
+        if "exclude" in raw_group:
+            for term, forms in _validate_exclude(raw_group["exclude"], group, group_whole_word, where).items():
+                exclusions[term] = tuple(forms)
         groups.append(group)
 
     # "$X" and bare "X" must not coexist: bare "X" already matches "$X" as a trigram substring and a query "$X"
@@ -191,7 +257,9 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
             )
 
     lookup = {key: groups[index] for key, (index, _term) in owner.items()}
-    return SynonymDictionary(groups=tuple(groups), lookup=lookup, whole_word=frozenset(whole_word))
+    return SynonymDictionary(
+        groups=tuple(groups), lookup=lookup, whole_word=frozenset(whole_word), exclusions=exclusions
+    )
 
 
 def load_synonym_dictionary(path: Path | str = SYNONYMS_PATH) -> SynonymDictionary:
@@ -224,6 +292,12 @@ class ParsedQuery:
     expanded_terms: tuple[str, ...]
     # Lower-cased terms of token_groups that the dictionary marks whole-word (set even without expansion).
     whole_word_terms: frozenset[str] = frozenset()
+    # (lower-cased term, lower-cased excluded forms) for terms of token_groups with dictionary exclusions.
+    exclusions: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    @property
+    def exclusion_map(self) -> dict[str, tuple[str, ...]]:
+        return dict(self.exclusions)
 
     @property
     def is_empty(self) -> bool:
@@ -279,4 +353,9 @@ def parse_search_query(
         token_groups=tuple(token_groups),
         expanded_terms=tuple(_dedup_case_preserving(all_expanded)),
         whole_word_terms=frozenset(term.lower() for term in all_expanded if synonyms.is_whole_word(term)),
+        exclusions=tuple(
+            (key, forms)
+            for key in dict.fromkeys(term.lower() for term in all_expanded)
+            if (forms := synonyms.exclusions_for(key))
+        ),
     )

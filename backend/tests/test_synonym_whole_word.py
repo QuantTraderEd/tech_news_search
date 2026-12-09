@@ -55,7 +55,7 @@ def _group(*terms: Any, **extra: Any) -> dict[str, Any]:
 
 def test_shipped_dictionary_declares_measured_whole_word_terms() -> None:
     raw = json.loads(SYNONYMS_PATH.read_text(encoding="utf-8"))
-    assert raw["version"] == 2
+    assert raw["version"] in (2, 3)  # v3 adds "exclude" (I1 follow-up: search dictionary boundaries)
     declared = [term for group in raw["groups"] for term in group.get("whole_word", [])]
     assert set(declared) == EXPECTED_WHOLE_WORD and len(declared) == len(EXPECTED_WHOLE_WORD)
     for group in raw["groups"]:
@@ -94,7 +94,7 @@ def test_valid_v2_document_builds_whole_word_set_and_v1_still_loads() -> None:
         (_doc(_group("젠슨 황", "Jensen Huang", whole_word=["Jensen Huang"])), "ASCII letters/digits only"),
         (_doc(_group("광패키징", "Co-packaged", whole_word=["Co-packaged"])), "ASCII letters/digits only"),
         (_doc(_group("인텔", "Intel", whole_word=["Intel", "Intel"])), "duplicate whole_word entry"),
-        (_doc(_group("인텔", "Intel"), version=3), "unsupported version"),
+        (_doc(_group("인텔", "Intel"), version=4), "unsupported version"),
         ({"version": True, "groups": [_group("인텔", "Intel")]}, "unsupported version"),
     ],
 )

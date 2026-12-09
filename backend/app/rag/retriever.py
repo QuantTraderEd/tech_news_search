@@ -562,13 +562,14 @@ class HybridRetriever:
         word_ids: list[int] = []
         extra_where = (" AND " + " AND ".join(filter_where)) if filter_where else ""
 
-        if tri_terms:
-            # I1-4 follow-up: whole-word dictionary terms ("Intel") must not match inside other words
-            # ("intelligence"). Local import keeps this track's edit inside this function.
-            from app.search.repository import whole_word_guard
+        # I1-4 follow-up: whole-word dictionary terms ("Intel") must not match inside other words ("intelligence");
+        # I1 follow-up: excluded forms of dictionary terms ("애플리케이션" for "애플", "dramatically" for "DRAM")
+        # do not count either. Local import keeps this track's edit inside this function.
+        from app.search.repository import dictionary_term_guard, word_prefix_guard
 
+        if tri_terms:
             expr = " OR ".join(_escape_fts_literal(t) for t in tri_terms)
-            guard = whole_word_guard(conn, tri_terms)
+            guard = dictionary_term_guard(conn, tri_terms)
             guard_where, guard_params = (f" AND {guard[0]}", guard[1]) if guard else ("", [])
             rows = conn.execute(
                 f"""
@@ -585,16 +586,18 @@ class HybridRetriever:
 
         if word_terms:
             expr = " OR ".join(f"{_escape_fts_literal(t)}*" for t in word_terms)
+            word_guard = word_prefix_guard(conn, word_terms)
+            word_where, word_params = (f" AND {word_guard[0]}", word_guard[1]) if word_guard else ("", [])
             rows = conn.execute(
                 f"""
                 SELECT c.id
                 FROM contents_fts_word
                 JOIN contents c ON c.id = contents_fts_word.rowid
-                WHERE contents_fts_word MATCH ? {extra_where}
+                WHERE contents_fts_word MATCH ?{word_where} {extra_where}
                 ORDER BY bm25(contents_fts_word, 10.0, 4.0, 1.5, 1.0) ASC, c.published_date DESC
                 LIMIT ?
                 """,
-                [expr, *filter_params, limit],
+                [expr, *word_params, *filter_params, limit],
             ).fetchall()
             word_ids = [int(r["id"]) for r in rows]
 
