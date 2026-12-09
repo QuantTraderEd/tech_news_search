@@ -111,7 +111,7 @@ tech_news_search/
 │   ├── run_web.sh                # 프론트엔드 단독 실행 (:5173)
 │   ├── run_dev.sh                # 백엔드 + 프론트엔드 동시 실행
 │   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
-│   ├── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
+│   ├── sync_local_db.sh          # 로컬 DB 증분 동기화 & 임베딩 CLI (원천: 로컬 폴더 또는 GCS)
 │   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
 │   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
 │   ├── optimize_db.sh            # 로컬 SQLite DB page_size 전환·단편화 해소 (I2-2)
@@ -165,8 +165,8 @@ cp .env.example .env
 ### 3.4 초기 데이터 동기화
 
 ```bash
-scripts/sync_data.sh                    # 로컬 summary_mcp + telegram 전체 색인
-scripts/sync_data.sh --embed            # 색인 + 하이브리드 RAG용 임베딩 생성 (Gemini API 호출)
+scripts/sync_local_db.sh                # 로컬 summary_mcp + telegram 전체 색인
+scripts/sync_local_db.sh --embed        # 색인 + 하이브리드 RAG용 임베딩 생성 (Gemini API 호출)
 ```
 
 ### 3.5 개발 서버 실행
@@ -188,12 +188,14 @@ scripts/run_web.sh      # http://localhost:5173  (/api → 127.0.0.1:8080 프록
 
 ## 4. 데이터 동기화 및 수동 텔레그램 업로드 연동
 
-### 4.1 CLI (`scripts/sync_data.sh` = `python -m app.ingestion`)
+### 4.1 로컬 DB 동기화 CLI (`scripts/sync_local_db.sh` = `python -m app.ingestion`)
+
+이 컴퓨터에서 동기화 코드를 직접 실행해 **로컬 DB**(`DB_PATH`, 기본 `data/news_search.db`)에 적재합니다. 운영 DB를 바꾸려면 4.5의 `scripts/sync_prod.sh`를, 운영 DB를 그대로 받아 오려면 `scripts/pull_prod_db.sh`를 씁니다. 옵션·주의 사항의 자세한 설명은 스크립트 머리 주석에 있습니다.
 
 ```bash
-scripts/sync_data.sh [--source local|gcs] [--scope all|news,twitter,telegram]
-                     [--date-from YYYYMMDD] [--date-to YYYYMMDD] [--force] [-n|--dry-run]
-                     [--embed] [--max-embed N] [--embed-batch-size 50] [--no-snapshot]
+scripts/sync_local_db.sh [--source local|gcs] [--scope all|news,twitter,telegram]
+                         [--date-from YYYYMMDD] [--date-to YYYYMMDD] [--force] [-n|--dry-run]
+                         [--embed] [--max-embed N] [--embed-batch-size 50] [--no-snapshot]
 ```
 
 | 옵션 | 설명 |
@@ -211,10 +213,10 @@ scripts/sync_data.sh [--source local|gcs] [--scope all|news,twitter,telegram]
 
 ```bash
 # 예) 최근 일주일 GCS 텔레그램만 증분 동기화 후 최대 2,000건 임베딩
-scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --embed --max-embed 2000
+scripts/sync_local_db.sh --source gcs --scope telegram --date-from 20261128 --embed --max-embed 2000
 
 # 예) 같은 조건으로 처리 예정 규모만 먼저 확인 (1~3초, DB 변경 없음)
-scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --dry-run
+scripts/sync_local_db.sh --source gcs --scope telegram --date-from 20261128 --dry-run
 ```
 
 드라이런 요약에는 `dry_run: true`와 함께 `pending_files`(처리 예정 = `new_files` 신규 + `changed_files` 지문 변경 + `forced_files` `--force` 재적재), `skipped_files`, `pending_by_source_type`(출처별 예정 파일), `pending_embeds`(현재 DB의 미임베딩 문서 수)가 포함됩니다. 웹 UI `[데이터 동기화]` 모달의 `[미리보기]` 버튼과 `POST /api/v1/sync` `{"dry_run": true}`도 같은 동작입니다.

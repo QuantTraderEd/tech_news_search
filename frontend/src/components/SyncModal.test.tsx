@@ -99,7 +99,7 @@ describe('SyncModal — dry-run preview', () => {
     const warning = within(card).getByRole('alert');
     expect(warning.textContent).toContain('처리 예정 파일이 많습니다(13,748개)');
     expect(warning.textContent).toContain('scripts/sync_prod.sh');
-    expect(warning.textContent).toContain('scripts/sync_data.sh');
+    expect(warning.textContent).toContain('scripts/sync_local_db.sh');
 
     expect(onSynced).not.toHaveBeenCalled();
     expect(screen.queryByText(/동기화 완료/)).toBeNull();
