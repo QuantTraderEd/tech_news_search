@@ -6,10 +6,18 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 from app.config import Settings, get_settings
 from app.rag.embedder import GeminiEmbedder
+from app.rag.excerpt import (
+    EXCERPT_NOTE,
+    ORIGINAL_EXCERPT_CHARS,
+    ORIGINAL_HEAD_CHARS,
+    Excerpt,
+    KeywordMatcher,
+    query_focused_excerpt,
+)
 from app.rag.retriever import HybridRetriever, RetrievedDoc
 from app.search.repository import SearchFilters
 
@@ -176,20 +184,41 @@ def extract_cited_indices(answer_text: str, max_index: int) -> list[int]:
     return cited
 
 
-def _build_user_prompt(question: str, docs: list[RetrievedDoc]) -> str:
-    blocks: list[str] = [f"질문: {question}", "", "=== 참고 문서 목록 ==="]
+def _build_user_prompt(question: str, docs: list[RetrievedDoc], keywords: Sequence[str] = ()) -> str:
+    """Render the numbered reference list; long bodies become query-focused excerpts of ``keywords`` (I1-1).
+
+    Texts within the historical budgets (body 1,100 / English original 450 chars) are rendered exactly as before,
+    and so is every document when ``keywords`` is empty.
+    """
+    matcher = KeywordMatcher.from_keywords(keywords)
+    doc_blocks: list[str] = []
+    any_excerpted = False
     for idx, doc in enumerate(docs, start=1):
         lines = [
             f"[{idx}] 출처: {doc.source_label} ({doc.source_type}) | 발행일: {doc.published_date} | 제목: {doc.title}",
         ]
         if doc.summary and doc.summary.strip():
             lines.append(f"AI 요약: {doc.summary.strip()}")
-        body_excerpt = (doc.clean_content or "").strip()[:1100]
-        if body_excerpt:
-            lines.append(f"본문: {body_excerpt}")
+        body = query_focused_excerpt(doc.clean_content, matcher)
+        if body.text:
+            lines.append(f"{'본문(발췌)' if body.excerpted else '본문'}: {body.text}")
         if doc.original_text and doc.original_text.strip() and doc.original_text.strip() != doc.clean_content.strip():
-            lines.append(f"원문(영문): {doc.original_text.strip()[:450]}")
-        blocks.append("\n".join(lines))
+            # The English original follows the body: re-focused only when the (translated) body was excerpted.
+            if body.excerpted:
+                original = query_focused_excerpt(
+                    doc.original_text, matcher, budget=ORIGINAL_EXCERPT_CHARS, head_chars=ORIGINAL_HEAD_CHARS
+                )
+            else:
+                original = Excerpt(doc.original_text.strip()[:ORIGINAL_EXCERPT_CHARS], False)
+            lines.append(f"{'원문(영문, 발췌)' if original.excerpted else '원문(영문)'}: {original.text}")
+            any_excerpted = any_excerpted or original.excerpted
+        any_excerpted = any_excerpted or body.excerpted
+        doc_blocks.append("\n".join(lines))
+
+    blocks: list[str] = [f"질문: {question}", "", "=== 참고 문서 목록 ==="]
+    if any_excerpted:
+        blocks.append(EXCERPT_NOTE)
+    blocks.extend(doc_blocks)
     blocks.append("\n위 참고 문서만을 근거로 [번호]를 인용하여 질문에 답변해 주세요.")
     return "\n\n".join(blocks)
 
@@ -383,7 +412,7 @@ class RagService:
                     elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
                 )
 
-            user_prompt = _build_user_prompt(cleaned_q, docs)
+            user_prompt = _build_user_prompt(cleaned_q, docs, expanded_keywords)
             answer_text = self._generate_answer(_SYSTEM_INSTRUCTION, user_prompt, log.outcome)
             cited_list = extract_cited_indices(answer_text, len(docs))
             references = _docs_to_references(docs, set(cited_list))
@@ -475,7 +504,7 @@ class RagService:
                 },
             )
 
-            user_prompt = _build_user_prompt(cleaned_q, docs)
+            user_prompt = _build_user_prompt(cleaned_q, docs, expanded_keywords)
             for chunk_text in self._stream_answer_chunks(_SYSTEM_INSTRUCTION, user_prompt, log.outcome):
                 if log.first_delta_ms is None:
                     log.first_delta_ms = log.ms_since_start()
