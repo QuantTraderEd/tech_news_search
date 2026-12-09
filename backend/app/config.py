@@ -208,6 +208,10 @@ DEFAULT_RAG_RECENCY_WEIGHT = 0.4
 DEFAULT_RAG_DEDUP_SIMILARITY = 0.94
 DEFAULT_RAG_DEDUP_TITLE_SIMILARITY = 0.90
 DEFAULT_RAG_DEDUP_WINDOW_DAYS = 2
+# I1 follow-up (retrieval re-rank): FTS-only candidates whose stored-embedding cosine to the question is more than
+# this margin below the weakest vector candidate are demoted to last-resort fillers,
+# see doc/plans/DEV_PLAN_I1_FOLLOWUP_RETRIEVAL_RERANK_20261209.md.
+DEFAULT_RAG_RELEVANCE_FLOOR_MARGIN = 0.10
 
 # I1-1 phase 2: long-document chunk embeddings (content_chunks),
 # see doc/plans/DEV_PLAN_I1_1_PHASE2_CONTENT_CHUNKS_20261209.md.
@@ -288,6 +292,10 @@ class Settings:
     # Lower cosine bar for candidates whose normalized title equals a selected doc's (cross-channel reposts).
     rag_dedup_title_similarity: float = DEFAULT_RAG_DEDUP_TITLE_SIMILARITY
     rag_dedup_window_days: int = DEFAULT_RAG_DEDUP_WINDOW_DAYS
+    # I1 follow-up: demote FTS-only candidates whose question cosine (stored embedding) is more than the margin below
+    # the weakest vector candidate behind every other candidate (they only fill slots the pool cannot fill otherwise).
+    rag_relevance_floor_enabled: bool = True
+    rag_relevance_floor_margin: float = DEFAULT_RAG_RELEVANCE_FLOOR_MARGIN
     # I1-1 phase 2: score documents by max(doc cosine, best stored chunk cosine - margin) in vector retrieval.
     rag_chunks_enabled: bool = True
     rag_chunk_score_margin: float = DEFAULT_RAG_CHUNK_SCORE_MARGIN
@@ -419,6 +427,16 @@ def _rag_rerank_settings() -> dict[str, bool | float | int]:
             high=1.0,
         ),
         "rag_dedup_window_days": window,
+        "rag_relevance_floor_enabled": _parse_bool(
+            "RAG_RELEVANCE_FLOOR_ENABLED", env("RAG_RELEVANCE_FLOOR_ENABLED"), True
+        ),
+        "rag_relevance_floor_margin": _parse_float_range(
+            "RAG_RELEVANCE_FLOOR_MARGIN",
+            env("RAG_RELEVANCE_FLOOR_MARGIN"),
+            DEFAULT_RAG_RELEVANCE_FLOOR_MARGIN,
+            low=0.0,
+            high=1.0,
+        ),
     }
 
 
