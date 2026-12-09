@@ -197,6 +197,47 @@ def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_S
     return value
 
 
+# -----------------------------------------------------------------------------
+# I1-2 / I1-3: RAG retrieval re-ranking (recency decay + near-duplicate suppression)
+# Defaults were tuned on a copy of the 56,256-row production DB, see
+# doc/DEV_PLAN_I1_2_I1_3_RECENCY_MMR_20261209.md. Every knob is an env var so operators can disable or
+# retune either stage without a code change.
+# -----------------------------------------------------------------------------
+DEFAULT_RAG_RECENCY_HALF_LIFE_DAYS = 14.0
+DEFAULT_RAG_RECENCY_WEIGHT = 0.4
+DEFAULT_RAG_DEDUP_SIMILARITY = 0.94
+DEFAULT_RAG_DEDUP_TITLE_SIMILARITY = 0.90
+DEFAULT_RAG_DEDUP_WINDOW_DAYS = 2
+
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_bool(name: str, raw_value: str | None, default: bool) -> bool:
+    """Unset/empty -> default; 1/true/yes/on or 0/false/no/off (case-insensitive), anything else raises."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    value = raw_value.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"Unsupported {name} '{raw_value}'. Expected one of true/false/1/0/yes/no/on/off.")
+
+
+def _parse_float_range(name: str, raw_value: str | None, default: float, *, low: float, high: float) -> float:
+    """Unset/empty -> default, otherwise a float within [low, high] (anything else raises ValueError)."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        value = float(raw_value.strip())
+    except ValueError:
+        value = float("nan")
+    if not low <= value <= high:  # also rejects NaN
+        raise ValueError(f"Unsupported {name} '{raw_value}'. Expected a number in [{low}, {high}].")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded from environment variables."""
@@ -229,6 +270,18 @@ class Settings:
     # Page size applied when a new database file is created (existing files keep theirs until
     # compact_database() rebuilds them). Defaulted so Settings(...) call sites stay compatible.
     sqlite_page_size: int = DEFAULT_SQLITE_PAGE_SIZE
+    # I1-2: recency bonus applied to the RRF score when the question has time intent ("최근", "latest", ...).
+    rag_recency_enabled: bool = True
+    # Age (days before the newest candidate) at which the recency decay term halves: 1 / (1 + age / half_life).
+    rag_recency_half_life_days: float = DEFAULT_RAG_RECENCY_HALF_LIFE_DAYS
+    # Maximum fractional penalty for old documents: score *= (1 - weight) + weight * decay.
+    rag_recency_weight: float = DEFAULT_RAG_RECENCY_WEIGHT
+    # I1-3: defer near-duplicates (stored-embedding cosine >= similarity, published within window days).
+    rag_dedup_enabled: bool = True
+    rag_dedup_similarity: float = DEFAULT_RAG_DEDUP_SIMILARITY
+    # Lower cosine bar for candidates whose normalized title equals a selected doc's (cross-channel reposts).
+    rag_dedup_title_similarity: float = DEFAULT_RAG_DEDUP_TITLE_SIMILARITY
+    rag_dedup_window_days: int = DEFAULT_RAG_DEDUP_WINDOW_DAYS
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -320,4 +373,38 @@ def get_settings() -> Settings:
         sqlite_cache_size_kb=_parse_int(os.environ.get("SQLITE_CACHE_SIZE_KB"), 64000),
         sqlite_mmap_size_bytes=_parse_int(os.environ.get("SQLITE_MMAP_SIZE_BYTES"), 268435456),
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
+        **_rag_rerank_settings(),
     )
+
+
+def _rag_rerank_settings() -> dict[str, bool | float | int]:
+    """I1-2 / I1-3 retrieval re-ranking knobs (see the block above Settings)."""
+    env = os.environ.get
+    window = _parse_int(env("RAG_DEDUP_WINDOW_DAYS"), DEFAULT_RAG_DEDUP_WINDOW_DAYS)
+    if window < 0:
+        raise ValueError(f"Unsupported RAG_DEDUP_WINDOW_DAYS '{window}'. Expected an integer >= 0.")
+    return {
+        "rag_recency_enabled": _parse_bool("RAG_RECENCY_ENABLED", env("RAG_RECENCY_ENABLED"), True),
+        "rag_recency_half_life_days": _parse_float_range(
+            "RAG_RECENCY_HALF_LIFE_DAYS",
+            env("RAG_RECENCY_HALF_LIFE_DAYS"),
+            DEFAULT_RAG_RECENCY_HALF_LIFE_DAYS,
+            low=0.5,
+            high=3650.0,
+        ),
+        "rag_recency_weight": _parse_float_range(
+            "RAG_RECENCY_WEIGHT", env("RAG_RECENCY_WEIGHT"), DEFAULT_RAG_RECENCY_WEIGHT, low=0.0, high=1.0
+        ),
+        "rag_dedup_enabled": _parse_bool("RAG_DEDUP_ENABLED", env("RAG_DEDUP_ENABLED"), True),
+        "rag_dedup_similarity": _parse_float_range(
+            "RAG_DEDUP_SIMILARITY", env("RAG_DEDUP_SIMILARITY"), DEFAULT_RAG_DEDUP_SIMILARITY, low=0.5, high=1.0
+        ),
+        "rag_dedup_title_similarity": _parse_float_range(
+            "RAG_DEDUP_TITLE_SIMILARITY",
+            env("RAG_DEDUP_TITLE_SIMILARITY"),
+            DEFAULT_RAG_DEDUP_TITLE_SIMILARITY,
+            low=0.5,
+            high=1.0,
+        ),
+        "rag_dedup_window_days": window,
+    }
