@@ -13,6 +13,15 @@ Ticker handling (see ``doc/DEV_PLAN_I1_4_SYNONYM_TICKER_DICT_20261209.md``):
   resolves to the group that lists the bare ``NVDA``, so a dictionary never lists both ``X`` and ``$X``.
 * Expansion is symmetric inside a group, and bare ambiguous tickers (``MU``, ``ARM``) are simply not in any group:
   ``마이크론`` expands to ``$MU`` but never to ``MU``, and a query ``MU`` is left unexpanded.
+
+Whole-word terms (format version 2, see ``doc/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md``):
+
+* The trigram index matches every ASCII term as a substring, so ``Intel`` also hit ``intelligence`` and ``AWS`` hit
+  ``laws``. A group may list some of its plain ASCII alphanumeric terms under ``whole_word``; those match only where
+  a unicode61 token starts with the term and the next character is not an ASCII letter (``Intel``, ``Intel's``,
+  ``Intel의``, ``Intel18A`` match; ``intelligence`` does not). The search layer enforces it with the unicode61 index.
+* It is a property of the term, so it applies whether or not synonym expansion is on. Words outside the dictionary
+  keep plain substring matching.
 """
 
 from __future__ import annotations
@@ -26,12 +35,20 @@ from typing import Any
 
 SYNONYMS_PATH = Path(__file__).with_name("synonyms.json")
 
-SUPPORTED_VERSION = 1
+# Version of the bundled file. Version 1 documents (no "whole_word") are still accepted.
+SUPPORTED_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)
 VALID_CATEGORIES = frozenset({"company", "product", "technology", "person"})
 MAX_TERM_LENGTH = 64
 
 _TOP_LEVEL_KEYS = frozenset({"version", "description", "groups"})
-_GROUP_KEYS = frozenset({"category", "terms", "note"})
+_GROUP_KEYS_BY_VERSION = {
+    1: frozenset({"category", "terms", "note"}),
+    2: frozenset({"category", "terms", "note", "whole_word"}),
+}
+# Whole-word terms must be a single unicode61 token (ASCII letters/digits) of >= 3 chars, so the trigram substring
+# match stays a superset of the whole-word match and "$TICKER" terms can never be listed.
+_WHOLE_WORD_TERM_RE = re.compile(r"[A-Za-z0-9]{3,}")
 
 # Canonical dictionary ticker form: "$" + 2-6 uppercase ASCII letters (>= 3 chars -> trigram index).
 _DICT_TICKER_RE = re.compile(r"\$[A-Z]{2,6}")
@@ -55,6 +72,8 @@ class SynonymDictionary:
 
     groups: tuple[tuple[str, ...], ...]
     lookup: Mapping[str, tuple[str, ...]]
+    # Lower-cased terms that match only as a whole word (see module docstring).
+    whole_word: frozenset[str] = frozenset()
 
     def group_for(self, token: str) -> tuple[str, ...] | None:
         """Return the synonym group for a query token, resolving ``$X`` to the group of bare ``X``."""
@@ -63,6 +82,10 @@ class SynonymDictionary:
         if group is None and _QUERY_TICKER_RE.fullmatch(key):
             group = self.lookup.get(key[1:])
         return group
+
+    def is_whole_word(self, term: str) -> bool:
+        """True when ``term`` is a dictionary term that must match as a whole word (case-insensitive)."""
+        return term.strip().lower() in self.whole_word
 
     @property
     def term_count(self) -> int:
@@ -91,6 +114,24 @@ def _validate_term(term: Any, where: str) -> str:
     return term
 
 
+def _validate_whole_word(raw: Any, group: tuple[str, ...], where: str) -> set[str]:
+    """Validate a group's ``whole_word`` list and return its lower-cased terms."""
+    if not isinstance(raw, list) or not raw:
+        raise SynonymDictionaryError(f"{where}: 'whole_word' must be a non-empty list of terms")
+    keys: set[str] = set()
+    for term in raw:
+        if not isinstance(term, str) or term not in group:
+            raise SynonymDictionaryError(f"{where}: whole_word entry {term!r} must be one of the group's terms")
+        if not _WHOLE_WORD_TERM_RE.fullmatch(term):
+            raise SynonymDictionaryError(
+                f"{where}: whole_word entry {term!r} must be ASCII letters/digits only (one unicode61 token)"
+            )
+        if term.lower() in keys:
+            raise SynonymDictionaryError(f"{where}: duplicate whole_word entry {term!r}")
+        keys.add(term.lower())
+    return keys
+
+
 def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> SynonymDictionary:
     """Validate a decoded synonym JSON document and build the lookup table."""
     if not isinstance(data, dict):
@@ -98,21 +139,25 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
     unknown = set(data) - _TOP_LEVEL_KEYS
     if unknown:
         raise SynonymDictionaryError(f"{source}: unknown top-level keys {sorted(unknown)}")
-    if data.get("version") != SUPPORTED_VERSION:
-        raise SynonymDictionaryError(f"{source}: unsupported version {data.get('version')!r}")
+    version = data.get("version")
+    # bool is an int subclass: reject true/false explicitly so "version": true is not read as version 1.
+    if isinstance(version, bool) or version not in SUPPORTED_VERSIONS:
+        raise SynonymDictionaryError(f"{source}: unsupported version {version!r}")
+    group_keys = _GROUP_KEYS_BY_VERSION[version]
     raw_groups = data.get("groups")
     if not isinstance(raw_groups, list) or not raw_groups:
         raise SynonymDictionaryError(f"{source}: 'groups' must be a non-empty list")
 
     groups: list[tuple[str, ...]] = []
     owner: dict[str, tuple[int, str]] = {}
+    whole_word: set[str] = set()
     for index, raw_group in enumerate(raw_groups):
         where = f"{source}: groups[{index}]"
         if not isinstance(raw_group, dict):
             raise SynonymDictionaryError(f"{where}: group must be an object")
-        unknown = set(raw_group) - _GROUP_KEYS
+        unknown = set(raw_group) - group_keys
         if unknown:
-            raise SynonymDictionaryError(f"{where}: unknown keys {sorted(unknown)}")
+            raise SynonymDictionaryError(f"{where}: unknown keys {sorted(unknown)} (format version {version})")
         if raw_group.get("category") not in VALID_CATEGORIES:
             raise SynonymDictionaryError(
                 f"{where}: category must be one of {sorted(VALID_CATEGORIES)}, got {raw_group.get('category')!r}"
@@ -131,6 +176,8 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
                 scope = "within the same group" if other_index == index else f"also in groups[{other_index}]"
                 raise SynonymDictionaryError(f"{where}: duplicate term {term!r} ({scope} as {other_term!r})")
             owner[key] = (index, term)
+        if "whole_word" in raw_group:
+            whole_word.update(_validate_whole_word(raw_group["whole_word"], group, where))
         groups.append(group)
 
     # "$X" and bare "X" must not coexist: bare "X" already matches "$X" as a trigram substring and a query "$X"
@@ -144,7 +191,7 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
             )
 
     lookup = {key: groups[index] for key, (index, _term) in owner.items()}
-    return SynonymDictionary(groups=tuple(groups), lookup=lookup)
+    return SynonymDictionary(groups=tuple(groups), lookup=lookup, whole_word=frozenset(whole_word))
 
 
 def load_synonym_dictionary(path: Path | str = SYNONYMS_PATH) -> SynonymDictionary:
@@ -175,6 +222,8 @@ class ParsedQuery:
     tokens: tuple[str, ...]
     token_groups: tuple[tuple[str, ...], ...]
     expanded_terms: tuple[str, ...]
+    # Lower-cased terms of token_groups that the dictionary marks whole-word (set even without expansion).
+    whole_word_terms: frozenset[str] = frozenset()
 
     @property
     def is_empty(self) -> bool:
@@ -229,4 +278,5 @@ def parse_search_query(
         tokens=tuple(unique_tokens),
         token_groups=tuple(token_groups),
         expanded_terms=tuple(_dedup_case_preserving(all_expanded)),
+        whole_word_terms=frozenset(term.lower() for term in all_expanded if synonyms.is_whole_word(term)),
     )
