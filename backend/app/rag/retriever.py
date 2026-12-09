@@ -12,6 +12,10 @@ After fusion the candidate pool is re-ranked in two stages before the final ``to
    story re-reported by several outlets does not fill most of the slots. Without near-duplicates the
    order is left untouched.
 
+Before stage 2 a relevance floor (I1 follow-up) moves keyword-only candidates whose stored embedding is far less
+similar to the question than the weakest vector candidate behind everything else, so a slot freed by a deferred
+duplicate is not taken by a hit that only shares a generic word ("수주", "시장") with the question.
+
 Long documents (I1-1 phase 2): when ``content_chunks`` holds chunk vectors of a document's tail, its vector score is
 ``max(document cosine, best chunk cosine - RAG_CHUNK_SCORE_MARGIN)``, so a report whose relevant part sits after the
 embedded head can still become a (single) vector candidate. Without stored chunks nothing changes.
@@ -513,6 +517,44 @@ def select_diverse(
     return selected, duplicate_of
 
 
+# ----------------------------------------------------------------------------------------------
+# I1 follow-up: relevance floor for FTS-only candidates
+# ----------------------------------------------------------------------------------------------
+
+
+def below_relevance_floor(
+    ranked_ids: Sequence[int],
+    vectors: dict[int, np.ndarray],
+    query_vec: np.ndarray,
+    vector_scores: dict[int, float],
+    *,
+    margin: float,
+) -> set[int]:
+    """FTS-only candidates whose stored embedding is far less similar to the question than any vector candidate.
+
+    The reference is the weakest vector candidate's score (the vector top-``pool`` cut). A candidate without a
+    vector score (it matched keywords only, often a single generic one such as "수주" or "시장") falls below the
+    floor when its stored-embedding cosine to the question is under ``reference - margin``. Vector candidates are
+    never affected, and neither are docs without a comparable stored vector (no evidence either way). Uses the
+    vectors already loaded for the re-rank, so it costs one small matrix-vector product and no SQL.
+    """
+    if not vector_scores or query_vec.size == 0:
+        return set()
+    floor = min(vector_scores.values()) - margin
+    dim = int(query_vec.shape[0])
+    ids = [
+        doc_id
+        for doc_id in ranked_ids
+        if doc_id not in vector_scores and (vec := vectors.get(doc_id)) is not None and vec.shape[0] == dim
+    ]
+    if not ids:
+        return set()
+    # einsum keeps this tiny product off multi-threaded BLAS (see select_diverse).
+    matrix = np.stack([vectors[doc_id] for doc_id in ids]).astype(np.float32, copy=False)
+    cosines = np.einsum("ij,j->i", matrix, query_vec.astype(np.float32, copy=False))
+    return {doc_id for doc_id, cos in zip(ids, cosines.tolist()) if cos < floor}
+
+
 class HybridRetriever:
     """Combines float16 embedding cosine similarity with dual-FTS5 BM25 using RRF."""
 
@@ -629,19 +671,39 @@ class HybridRetriever:
         With stored chunk vectors (and ``rag_chunks_enabled``) a document scores ``max(doc, chunk - margin)``;
         otherwise the hits are exactly the document-embedding top-``limit`` and the chunk map is empty.
         """
-        if not self.embedder.is_configured():
+        query_vec = self._embed_question(question)
+        if query_vec is None:
             return [], {}
+        return self._vector_candidates_for(
+            conn, query_vec, filter_where, filter_params, limit, filters=filters
+        )
+
+    def _embed_question(self, question: str) -> np.ndarray | None:
+        """The question embedding, or None (embedder not configured, API error, empty / zero vector)."""
+        if not self.embedder.is_configured():
+            return None
 
         try:
             query_vec = self.embedder.embed_query(question)
         except Exception as exc:
             logger.warning("Query embedding failed; falling back to FTS-only retrieval: %s", exc)
-            return [], {}
+            return None
 
-        dim = int(query_vec.size)
-        if dim == 0 or float(np.linalg.norm(query_vec)) <= 1e-12:
-            return [], {}
+        if int(query_vec.size) == 0 or float(np.linalg.norm(query_vec)) <= 1e-12:
+            return None
+        return query_vec
 
+    def _vector_candidates_for(
+        self,
+        conn: Any,
+        query_vec: np.ndarray,
+        filter_where: list[str],
+        filter_params: list[Any],
+        limit: int,
+        *,
+        filters: SearchFilters | None = None,
+    ) -> tuple[list[tuple[int, float]], dict[int, ChunkMatch]]:
+        """``_vector_candidates`` for an already embedded question."""
         hits: list[tuple[int, float]] | None = None
         if filters is not None:
             hits = self.vector_cache.search(query_vec, filters=filters, limit=limit)
@@ -809,12 +871,15 @@ class HybridRetriever:
         fts_weight: float = 1.0,
         recency: bool | None = None,
         dedup: bool | None = None,
+        relevance_floor: bool | None = None,
     ) -> tuple[list[RetrievedDoc], list[str]]:
         """Retrieve Top-K relevant documents via hybrid Vector + FTS5 RRF fusion.
 
-        ``recency`` / ``dedup`` override the ``RAG_RECENCY_ENABLED`` / ``RAG_DEDUP_ENABLED`` settings for
-        this call (None = use settings). Recency additionally requires time intent in the question and
-        no explicit ``date_from`` / ``date_to`` filter: an explicit range is the user's own time scope.
+        ``recency`` / ``dedup`` / ``relevance_floor`` override the ``RAG_RECENCY_ENABLED`` / ``RAG_DEDUP_ENABLED`` /
+        ``RAG_RELEVANCE_FLOOR_ENABLED`` settings for this call (None = use settings). Recency additionally requires
+        time intent in the question and no explicit ``date_from`` / ``date_to`` filter: an explicit range is the
+        user's own time scope. The relevance floor needs a question embedding and at least one vector candidate; it
+        never shrinks the result below ``top_k`` while the pool has enough candidates.
 
         Returns (retrieved_docs, expanded_keywords).
         """
@@ -826,6 +891,7 @@ class HybridRetriever:
         settings = self.settings
         recency_on = settings.rag_recency_enabled if recency is None else recency
         dedup_on = settings.rag_dedup_enabled if dedup is None else dedup
+        floor_enabled = settings.rag_relevance_floor_enabled if relevance_floor is None else relevance_floor
         today = self.today_fn()
         # Detect time intent on the raw question: extract_rag_keywords() drops these cues as stopwords.
         recency_cue = (
@@ -842,8 +908,13 @@ class HybridRetriever:
         pool = max(int(candidate_pool), int(top_k) * 2)
 
         with db_session(self.db_path, settings=self.settings) as conn:
-            vec_hits, chunk_matches = self._vector_candidates(
-                conn, cleaned_q, filter_where, filter_params, pool, filters=effective_filters
+            query_vec = self._embed_question(cleaned_q)
+            vec_hits, chunk_matches = (
+                self._vector_candidates_for(
+                    conn, query_vec, filter_where, filter_params, pool, filters=effective_filters
+                )
+                if query_vec is not None
+                else ([], {})
             )
             fts_ids = self._fts_candidates(conn, expanded_keywords, filter_where, filter_params, pool)
 
@@ -890,11 +961,33 @@ class HybridRetriever:
                 )
             ]
 
-            duplicate_of: dict[int, int] = {}
-            if dedup_on and len(ranked_ids) > 1:
-                sorted_ids, duplicate_of = select_diverse(
+            # Stored vectors of the pool, shared by the relevance floor and near-duplicate suppression.
+            floor_on = (
+                floor_enabled and query_vec is not None and bool(vec_score_map) and len(ranked_ids) > limit
+            )
+            pool_vectors: dict[int, np.ndarray] | None = (
+                self._candidate_vectors(conn, ranked_ids)
+                if floor_on or (dedup_on and len(ranked_ids) > 1)
+                else None
+            )
+
+            # I1 follow-up: keyword-only hits far below the vector candidates' relevance only fill leftover slots.
+            low_relevance: set[int] = set()
+            if floor_on and pool_vectors is not None and query_vec is not None:
+                low_relevance = below_relevance_floor(
                     ranked_ids,
-                    self._candidate_vectors(conn, ranked_ids),
+                    pool_vectors,
+                    query_vec,
+                    vec_score_map,
+                    margin=settings.rag_relevance_floor_margin,
+                )
+            primary_ids = [doc_id for doc_id in ranked_ids if doc_id not in low_relevance]
+
+            duplicate_of: dict[int, int] = {}
+            if dedup_on and len(ranked_ids) > 1 and pool_vectors is not None:
+                sorted_ids, duplicate_of = select_diverse(
+                    primary_ids,
+                    pool_vectors,
                     published,
                     top_k=limit,
                     similarity=settings.rag_dedup_similarity,
@@ -903,12 +996,15 @@ class HybridRetriever:
                     title_similarity=settings.rag_dedup_title_similarity,
                 )
             else:
-                sorted_ids = ranked_ids[:limit]
-            if recency_cue is not None or duplicate_of:
+                sorted_ids = primary_ids[:limit]
+            if low_relevance and len(sorted_ids) < limit:
+                sorted_ids += [doc_id for doc_id in ranked_ids if doc_id in low_relevance][: limit - len(sorted_ids)]
+            if recency_cue is not None or duplicate_of or low_relevance:
                 logger.debug(
-                    "RAG re-rank: recency_cue=%r deferred_duplicates=%d pool=%d",
+                    "RAG re-rank: recency_cue=%r deferred_duplicates=%d below_relevance_floor=%d pool=%d",
                     recency_cue,
                     len(duplicate_of),
+                    len(low_relevance),
                     len(ranked_ids),
                 )
 
