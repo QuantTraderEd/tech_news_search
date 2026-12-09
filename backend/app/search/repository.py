@@ -3,25 +3,40 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
+import logging
 import math
 import os
 import re
 import sqlite3
 import threading
 import time
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from app.config import Settings, get_settings
 from app.db.connection import db_session
-from app.search.synonyms import ParsedQuery, parse_search_query
+from app.search.synonyms import DEFAULT_DICTIONARY, ParsedQuery, SynonymDictionary, parse_search_query
+
+logger = logging.getLogger(__name__)
 
 SortOption = Literal["relevance", "latest", "oldest"]
 
 _VALID_SOURCE_TYPES = ("news", "twitter", "telegram")
 _WORD_CHAR_RE = re.compile(r"[\w가-힣]+", re.UNICODE)
+
+# Per-connection temp view of the unicode61 index vocabulary (whole-word token lookup). Lives in the connection's
+# temp schema, so it never writes to the database file and works on read-only connections.
+_WORD_VOCAB_TABLE = "temp.contents_fts_word_vocab"
+_ASCII_LOWER_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
+# Highest code point: key + this sorts after every token that starts with key (UTF-8 order = code point order).
+_MAX_CHAR = "\U0010ffff"
+
+# term (lower-cased) -> unicode61 MATCH expression of its whole-word tokens, or None when the corpus has none.
+WholeWordExprs = Mapping[str, str | None]
 
 
 @dataclass(frozen=True)
@@ -80,15 +95,112 @@ def _build_like_clause(term: str) -> tuple[str, list[Any]]:
     return sql, [pattern, pattern, pattern, pattern]
 
 
+# ----------------------------------------------------------------------------------------------
+# Whole-word dictionary terms (I1-4 follow-up)
+# ----------------------------------------------------------------------------------------------
+#
+# Trigram matching is substring matching, so "Intel" also hit "intelligence". Dictionary terms flagged
+# "whole_word" keep the trigram MATCH (a superset that still drives BM25 ranking) and add a guard that keeps
+# only documents with a matching unicode61 token: one that starts with the term and continues, if at all, with a
+# non-ASCII-letter ("intel", "intel의", "intel18a"; not "intelligence"). The allowed tokens come from the index
+# vocabulary at query time (one range scan per term, well under 1ms), so counts, facets and pages stay consistent.
+
+
+def whole_word_tokens(conn: sqlite3.Connection, term: str) -> list[str]:
+    """unicode61 vocabulary tokens that count as a whole-word occurrence of ``term``."""
+    key = term.strip().lower()
+    conn.execute(
+        f"CREATE VIRTUAL TABLE IF NOT EXISTS {_WORD_VOCAB_TABLE} USING fts5vocab(main, contents_fts_word, row)"
+    )
+    rows = conn.execute(
+        f"SELECT term FROM {_WORD_VOCAB_TABLE} WHERE term >= ? AND term < ?", (key, key + _MAX_CHAR)
+    ).fetchall()
+    tokens = (str(row[0]) for row in rows)
+    return [tok for tok in tokens if len(tok) == len(key) or tok[len(key)] not in _ASCII_LOWER_LETTERS]
+
+
+def resolve_whole_word_exprs(conn: sqlite3.Connection, terms: Iterable[str]) -> dict[str, str | None]:
+    """Map each whole-word term (lower-cased) to the unicode61 MATCH expression of its allowed tokens.
+
+    Returns an empty mapping when the vocabulary cannot be read, which makes the plan fall back to the
+    historical substring matching instead of failing the search.
+    """
+    exprs: dict[str, str | None] = {}
+    try:
+        for term in terms:
+            key = term.strip().lower()
+            if key and key not in exprs:
+                tokens = whole_word_tokens(conn, key)
+                exprs[key] = " OR ".join(_escape_fts_literal(tok) for tok in tokens) or None
+    except sqlite3.Error as exc:
+        logger.warning("Whole-word vocabulary lookup failed; using substring matching: %s", exc)
+        return {}
+    return exprs
+
+
+def _whole_word_branch(terms: Iterable[str], exprs: WholeWordExprs) -> tuple[str, str] | None:
+    """(SQL, MATCH param) selecting docs that contain any of ``terms`` as a whole word; None if none can match."""
+    parts = [expr for term in terms if (expr := exprs.get(term.lower()))]
+    if not parts:
+        return None
+    return "c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)", " OR ".join(parts)
+
+
+def _whole_word_guard(terms: Sequence[str], exprs: WholeWordExprs) -> tuple[str, list[Any]] | None:
+    """Guard for an OR-set of trigram terms: None when none is whole-word, else a clause that keeps only docs
+    matching a plain term as a substring or a whole-word term as a whole word."""
+    whole = [term for term in terms if term.lower() in exprs]
+    if not whole:
+        return None
+    substring = [term for term in terms if term.lower() not in exprs]
+    branches: list[str] = []
+    params: list[Any] = []
+    if substring:
+        branches.append("c.id IN (SELECT rowid FROM contents_fts WHERE contents_fts MATCH ?)")
+        params.append(" OR ".join(_escape_fts_literal(term) for term in substring))
+    word_branch = _whole_word_branch(whole, exprs)
+    if word_branch is not None:
+        branches.append(word_branch[0])
+        params.append(word_branch[1])
+    if not branches:
+        return "0", []
+    return "(" + " OR ".join(branches) + ")", params
+
+
+def whole_word_guard(
+    conn: sqlite3.Connection,
+    trigram_terms: Sequence[str],
+    *,
+    dictionary: SynonymDictionary | None = None,
+) -> tuple[str, list[Any]] | None:
+    """WHERE clause (and params) restricting ``contents_fts MATCH <trigram_terms OR-ed>`` hits to whole-word
+    occurrences of the dictionary's whole-word terms; None when no term needs it (query left unchanged).
+
+    Used by the RAG FTS candidate query, which ORs every expanded keyword into one trigram MATCH.
+    """
+    synonyms = dictionary if dictionary is not None else DEFAULT_DICTIONARY
+    whole = [term for term in trigram_terms if synonyms.is_whole_word(term)]
+    if not whole:
+        return None
+    exprs = resolve_whole_word_exprs(conn, whole)
+    return _whole_word_guard(trigram_terms, exprs) if exprs else None
+
+
 def _classify_query_plan(
     parsed: ParsedQuery,
+    whole_word_exprs: WholeWordExprs | None = None,
 ) -> tuple[Literal["none", "trigram", "unicode61", "mixed"], str | None, list[str], list[Any]]:
     """Build SQL query plan across dual FTS5 indexes with safe fallback for symbol-only short tokens.
 
-    Returns (mode, primary_fts_match_expr, extra_where_clauses, extra_params).
+    ``whole_word_exprs`` (from ``resolve_whole_word_exprs``) restricts those terms to whole-word matches; without
+    it every term matches as before (whole-word terms then degrade to substring matching).
+
+    Returns (mode, primary_fts_match_expr, extra_where_clauses, extra_params). In "trigram" mode the extra clauses
+    are whole-word guards to AND with the primary MATCH; in "mixed" mode they are the whole filter.
     """
     if parsed.is_empty:
         return "none", None, [], []
+    exprs: WholeWordExprs = whole_word_exprs or {}
 
     # Check if every expanded term in every group is eligible for pure trigram (>= 3 chars)
     all_trigram = all(all(len(term) >= 3 for term in group) for group in parsed.token_groups)
@@ -97,7 +209,14 @@ def _classify_query_plan(
             "(" + " OR ".join(_escape_fts_literal(term) for term in group) + ")"
             for group in parsed.token_groups
         ]
-        return "trigram", " AND ".join(group_exprs), [], []
+        guards: list[str] = []
+        guard_params: list[Any] = []
+        for group in parsed.token_groups:
+            guard = _whole_word_guard(group, exprs)
+            if guard is not None:
+                guards.append(guard[0])
+                guard_params.extend(guard[1])
+        return "trigram", " AND ".join(group_exprs), guards, guard_params
 
     # Check if every expanded term is a clean 1-2 char unicode61 word token
     all_word = all(
@@ -115,7 +234,8 @@ def _classify_query_plan(
     clauses: list[str] = []
     params: list[Any] = []
     for group in parsed.token_groups:
-        tri_terms = [term for term in group if len(term) >= 3]
+        tri_terms = [term for term in group if len(term) >= 3 and term.lower() not in exprs]
+        whole_terms = [term for term in group if len(term) >= 3 and term.lower() in exprs]
         word_terms = [term for term in group if 0 < len(term) < 3 and _can_use_word_fts(term)]
         like_terms = [term for term in group if 0 < len(term) < 3 and not _can_use_word_fts(term)]
 
@@ -124,6 +244,10 @@ def _classify_query_plan(
             expr = " OR ".join(_escape_fts_literal(term) for term in tri_terms)
             or_branches.append("c.id IN (SELECT rowid FROM contents_fts WHERE contents_fts MATCH ?)")
             params.append(expr)
+        word_branch = _whole_word_branch(whole_terms, exprs)
+        if word_branch is not None:
+            or_branches.append(word_branch[0])
+            params.append(word_branch[1])
         if word_terms:
             expr = " OR ".join(f"{_escape_fts_literal(term)}*" for term in word_terms)
             or_branches.append("c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)")
@@ -133,8 +257,9 @@ def _classify_query_plan(
             or_branches.append(like_sql)
             params.extend(like_params)
 
-        if or_branches:
-            clauses.append("(" + " OR ".join(or_branches) + ")")
+        # A group left without branches (only whole-word terms absent from the corpus) matches nothing; dropping
+        # the clause instead would match everything.
+        clauses.append("(" + " OR ".join(or_branches) + ")" if or_branches else "0")
 
     return "mixed", None, clauses, params
 
@@ -240,6 +365,13 @@ def _build_source_where(
     return where_clauses, params
 
 
+@functools.lru_cache(maxsize=256)
+def _whole_word_pattern(lower_term: str) -> re.Pattern[str]:
+    """Regex twin of the whole-word token rule on lower-cased text: not preceded by a letter/digit of any script
+    (a unicode61 token character), not followed by an ASCII letter."""
+    return re.compile(r"(?<![^\W_])" + re.escape(lower_term) + r"(?![a-z])")
+
+
 def extract_snippet(
     clean_content: str,
     *,
@@ -247,12 +379,22 @@ def extract_snippet(
     summary: str | None = None,
     terms: tuple[str, ...] = (),
     window: int = 180,
+    whole_word_terms: Collection[str] | None = None,
 ) -> str:
-    """Extract a contextual text excerpt centered around the first matching search term."""
+    """Extract a contextual text excerpt centered around the first matching search term.
+
+    Terms in ``whole_word_terms`` (default: the dictionary's whole-word terms) are located only as whole words,
+    so an "Intel" snippet centres on "Intel" rather than on an earlier "intelligence".
+    """
     candidates = [clean_content or "", original_text or "", summary or ""]
 
     if terms:
         lower_terms = [t.lower() for t in terms if t]
+        if whole_word_terms is None:
+            whole = {lt for lt in lower_terms if DEFAULT_DICTIONARY.is_whole_word(lt)}
+        else:
+            whole = {t.lower() for t in whole_word_terms}
+        patterns = {lt: _whole_word_pattern(lt) for lt in lower_terms if lt in whole}
         for text in candidates:
             if not text:
                 continue
@@ -261,7 +403,12 @@ def extract_snippet(
             best_pos = -1
             best_len = 0
             for lt in lower_terms:
-                pos = low.find(lt)
+                pattern = patterns.get(lt)
+                if pattern is None:
+                    pos = low.find(lt)
+                else:
+                    found = pattern.search(low)
+                    pos = found.start() if found else -1
                 if pos != -1 and (best_pos == -1 or pos < best_pos):
                     best_pos = pos
                     best_len = len(lt)
@@ -453,70 +600,77 @@ class SearchRepository:
         """Execute dual-FTS5 unified search with source filtering, facets, and pagination."""
         started = time.perf_counter()
         parsed = parse_search_query(filters.q, expand_synonyms=filters.expand_synonyms)
-        mode, fts_expr, query_clauses, query_params = _classify_query_plan(parsed)
-
-        effective_sort: SortOption = filters.sort or ("latest" if parsed.is_empty else "relevance")
-        if parsed.is_empty and effective_sort == "relevance":
-            effective_sort = "latest"
-
-        page = max(int(filters.page), 1)
-        size = min(max(int(filters.size), 1), 100)
-        offset = (page - 1) * size
-
-        if mode == "trigram":
-            from_sql = "FROM contents_fts JOIN contents c ON c.id = contents_fts.rowid"
-            base_query_where = ["contents_fts MATCH ?"]
-            base_query_params: list[Any] = [fts_expr]
-            score_expr = "bm25(contents_fts, 10.0, 4.0, 1.5, 1.0)"
-        elif mode == "unicode61":
-            from_sql = "FROM contents_fts_word JOIN contents c ON c.id = contents_fts_word.rowid"
-            base_query_where = ["contents_fts_word MATCH ?"]
-            base_query_params = [fts_expr]
-            score_expr = "bm25(contents_fts_word, 10.0, 4.0, 1.5, 1.0)"
-        else:
-            from_sql = "FROM contents c"
-            base_query_where = list(query_clauses)
-            base_query_params = list(query_params)
-            score_expr = None
-
-        filter_where, filter_params = _build_source_where(filters, apply_source_type_filter=True)
-        facet_where, facet_params = _build_source_where(filters, apply_source_type_filter=False)
-
-        full_where = base_query_where + filter_where
-        full_params = base_query_params + filter_params
-        where_sql = ("WHERE " + " AND ".join(full_where)) if full_where else ""
-
-        facet_full_where = base_query_where + facet_where
-        facet_full_params = base_query_params + facet_params
-        facet_where_sql = ("WHERE " + " AND ".join(facet_full_where)) if facet_full_where else ""
-
-        # Build ORDER BY clause
-        order_params: list[Any] = []
-        if effective_sort == "oldest":
-            order_sql = "ORDER BY c.published_date ASC, c.published_at ASC, c.id ASC"
-        elif effective_sort == "latest" or parsed.is_empty:
-            order_sql = "ORDER BY c.published_date DESC, c.published_at DESC, c.id DESC"
-        elif score_expr is not None:
-            order_sql = f"ORDER BY {score_expr} ASC, c.published_date DESC, c.published_at DESC"
-        else:
-            # Mixed-mode relevance ranking: prioritize title match -> summary match -> newest date.
-            title_hits: list[str] = []
-            summary_hits: list[str] = []
-            for term in parsed.expanded_terms[:6]:
-                escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                pat = f"%{escaped}%"
-                title_hits.append("c.title LIKE ? ESCAPE '\\'")
-                order_params.append(pat)
-            for term in parsed.expanded_terms[:6]:
-                escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                pat = f"%{escaped}%"
-                summary_hits.append("COALESCE(c.summary, '') LIKE ? ESCAPE '\\'")
-                order_params.append(pat)
-            title_case = f"CASE WHEN ({' OR '.join(title_hits)}) THEN 0 ELSE 1 END"
-            summary_case = f"CASE WHEN ({' OR '.join(summary_hits)}) THEN 0 ELSE 1 END"
-            order_sql = f"ORDER BY {title_case} ASC, {summary_case} ASC, c.published_date DESC, c.published_at DESC"
-
         with db_session(self.db_path, settings=self.settings) as conn:
+            # Whole-word dictionary terms need the unicode61 vocabulary, so the plan is built on the connection.
+            whole_word_exprs = (
+                resolve_whole_word_exprs(conn, sorted(parsed.whole_word_terms)) if parsed.whole_word_terms else None
+            )
+            mode, fts_expr, query_clauses, query_params = _classify_query_plan(parsed, whole_word_exprs)
+
+            effective_sort: SortOption = filters.sort or ("latest" if parsed.is_empty else "relevance")
+            if parsed.is_empty and effective_sort == "relevance":
+                effective_sort = "latest"
+
+            page = max(int(filters.page), 1)
+            size = min(max(int(filters.size), 1), 100)
+            offset = (page - 1) * size
+
+            if mode == "trigram":
+                from_sql = "FROM contents_fts JOIN contents c ON c.id = contents_fts.rowid"
+                # query_clauses: whole-word guards narrowing the substring MATCH (empty for most queries).
+                base_query_where = ["contents_fts MATCH ?", *query_clauses]
+                base_query_params: list[Any] = [fts_expr, *query_params]
+                score_expr = "bm25(contents_fts, 10.0, 4.0, 1.5, 1.0)"
+            elif mode == "unicode61":
+                from_sql = "FROM contents_fts_word JOIN contents c ON c.id = contents_fts_word.rowid"
+                base_query_where = ["contents_fts_word MATCH ?"]
+                base_query_params = [fts_expr]
+                score_expr = "bm25(contents_fts_word, 10.0, 4.0, 1.5, 1.0)"
+            else:
+                from_sql = "FROM contents c"
+                base_query_where = list(query_clauses)
+                base_query_params = list(query_params)
+                score_expr = None
+
+            filter_where, filter_params = _build_source_where(filters, apply_source_type_filter=True)
+            facet_where, facet_params = _build_source_where(filters, apply_source_type_filter=False)
+
+            full_where = base_query_where + filter_where
+            full_params = base_query_params + filter_params
+            where_sql = ("WHERE " + " AND ".join(full_where)) if full_where else ""
+
+            facet_full_where = base_query_where + facet_where
+            facet_full_params = base_query_params + facet_params
+            facet_where_sql = ("WHERE " + " AND ".join(facet_full_where)) if facet_full_where else ""
+
+            # Build ORDER BY clause
+            order_params: list[Any] = []
+            if effective_sort == "oldest":
+                order_sql = "ORDER BY c.published_date ASC, c.published_at ASC, c.id ASC"
+            elif effective_sort == "latest" or parsed.is_empty:
+                order_sql = "ORDER BY c.published_date DESC, c.published_at DESC, c.id DESC"
+            elif score_expr is not None:
+                order_sql = f"ORDER BY {score_expr} ASC, c.published_date DESC, c.published_at DESC"
+            else:
+                # Mixed-mode relevance ranking: prioritize title match -> summary match -> newest date.
+                title_hits: list[str] = []
+                summary_hits: list[str] = []
+                for term in parsed.expanded_terms[:6]:
+                    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    pat = f"%{escaped}%"
+                    title_hits.append("c.title LIKE ? ESCAPE '\\'")
+                    order_params.append(pat)
+                for term in parsed.expanded_terms[:6]:
+                    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    pat = f"%{escaped}%"
+                    summary_hits.append("COALESCE(c.summary, '') LIKE ? ESCAPE '\\'")
+                    order_params.append(pat)
+                title_case = f"CASE WHEN ({' OR '.join(title_hits)}) THEN 0 ELSE 1 END"
+                summary_case = f"CASE WHEN ({' OR '.join(summary_hits)}) THEN 0 ELSE 1 END"
+                order_sql = (
+                    f"ORDER BY {title_case} ASC, {summary_case} ASC, c.published_date DESC, c.published_at DESC"
+                )
+
             total = int(
                 conn.execute(f"SELECT COUNT(*) {from_sql} {where_sql}", full_params).fetchone()[0]
             )
@@ -571,6 +725,7 @@ class SearchRepository:
                         original_text=row["original_text"],
                         summary=summary,
                         terms=parsed.expanded_terms,
+                        whole_word_terms=parsed.whole_word_terms,
                     ),
                     "has_summary": bool(summary and summary.strip()),
                     "summary": summary,

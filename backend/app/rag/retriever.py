@@ -554,17 +554,23 @@ class HybridRetriever:
         extra_where = (" AND " + " AND ".join(filter_where)) if filter_where else ""
 
         if tri_terms:
+            # I1-4 follow-up: whole-word dictionary terms ("Intel") must not match inside other words
+            # ("intelligence"). Local import keeps this track's edit inside this function.
+            from app.search.repository import whole_word_guard
+
             expr = " OR ".join(_escape_fts_literal(t) for t in tri_terms)
+            guard = whole_word_guard(conn, tri_terms)
+            guard_where, guard_params = (f" AND {guard[0]}", guard[1]) if guard else ("", [])
             rows = conn.execute(
                 f"""
                 SELECT c.id
                 FROM contents_fts
                 JOIN contents c ON c.id = contents_fts.rowid
-                WHERE contents_fts MATCH ? {extra_where}
+                WHERE contents_fts MATCH ?{guard_where} {extra_where}
                 ORDER BY bm25(contents_fts, 10.0, 4.0, 1.5, 1.0) ASC, c.published_date DESC
                 LIMIT ?
                 """,
-                [expr, *filter_params, limit],
+                [expr, *guard_params, *filter_params, limit],
             ).fetchall()
             tri_ids = [int(r["id"]) for r in rows]
 
