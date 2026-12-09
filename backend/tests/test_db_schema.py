@@ -304,7 +304,7 @@ def test_source_type_constraint_and_synced_files(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# I2-4: trg_contents_au fires only for FTS-indexed columns (doc/DEV_PLAN_I2_4_FTS_TRIGGER_EMBEDDING_HASH_20261208.md)
+# I2-4: trg_contents_au fires only for FTS-indexed columns (doc/plans/DEV_PLAN_I2_4_FTS_TRIGGER_EMBEDDING_HASH_20261208.md)
 # ---------------------------------------------------------------------------------------------
 
 _LEGACY_AU_TRIGGER = """

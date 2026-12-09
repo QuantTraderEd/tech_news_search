@@ -9,11 +9,11 @@
 3. 작업할 항목의 계획서 (`INDEX.md`에서 찾는다)
 4. 필요할 때: 미완료 항목과 우선순위는 `doc/ROADMAP.md`, 지난 배치 기록은 `doc/HISTORY.md`
 
-`doc/`는 git에서 제외된 로컬 전용 폴더다.
+`doc/`는 git에서 제외된 로컬 전용 폴더다. 최상위 4개(`INDEX.md`·`STATUS.md`·`ROADMAP.md`·`HISTORY.md`)는 늘 현재 상태이고, 하위 폴더(`plans/`·`analysis/`·`tests/`)의 문서는 작성 시점의 기록이다.
 
 - 워크트리에는 `doc/`가 없다. `git worktree list` 첫 줄(원래 저장소)의 `doc/`를 읽고, 세션을 띄울 때 `--add-dir`로 붙인다.
 - 검색 도구가 `.gitignore` 대상을 건너뛸 수 있다. 문서 검색은 `grep -r` 또는 `rg --no-ignore`로 한다.
-- 문서가 현재 사실인지는 `INDEX.md`의 상태로 판단한다. `done` 계획서는 맨 위 "결과" 절이 실제 구현이고, 본문은 계획 시점의 글이라 코드와 다를 수 있다.
+- 문서가 현재 사실인지는 `INDEX.md` 또는 문서 맨 위 머리말의 `status`로 판단한다. `done` 계획서는 맨 위 "결과" 절이 실제 구현이고, 본문은 계획 시점의 글이라 코드와 다를 수 있다.
 
 ## 브랜치·커밋
 
@@ -44,9 +44,9 @@ ruff는 CI와 같은 옵션으로 돌린다. 옵션 없이 돌리면 `E501`이 �
 
 ## 문서 규칙
 
-- 파일명: `doc/<종류>_<항목>_<주제>_<YYYYMMDD>.md` (종류: `DEV_PLAN`, `ANALYSIS`, `TEST`)
-- 머리말: 제목 아래 `작성일:`, `상태:`, `대상 브랜치:`, `관련 코드:` 줄을 둔다.
-- 다른 문서는 절 번호(`§5.5`) 대신 항목 ID(`I1-1`)와 파일명으로 가리킨다.
+- 위치·파일명: `doc/plans/DEV_PLAN_<항목>_<주제>_<YYYYMMDD>.md`, `doc/analysis/ANALYSIS_…`, `doc/tests/TEST_…` (테스트 출력 원문은 `doc/tests/raw/`)
+- 머리말: 맨 위 YAML에 `item`(목록), `type`(`plan`·`analysis`·`test`), `status`(`planned`·`in-progress`·`done`·`superseded`·`historical`), `date`, `branch`, `commits`를 둔다. 제목 아래에는 `대상 브랜치:`, `관련 코드:` 줄을 둔다.
+- 다른 문서는 `doc/<폴더>/<파일명>` 경로와 항목 ID(`I1-1`)로 가리키고, 바뀌는 절 번호(`§5.5`)에 기대지 않는다.
 - 새 문서는 `doc/INDEX.md`에 한 줄 등록한다. `.gitignore`는 고치지 않는다 (`doc/` 전체가 제외되어 있다).
-- 항목을 머지하면 계획서의 `상태:` 줄과 맨 위 "결과" 절(구현, 계획과 달라진 점, 검증 수치, 남은 일)을 채우고, `doc/ROADMAP.md`에서 그 항목을 완료 표 한 줄로 옮기고, `doc/HISTORY.md` 끝에 배치 기록을 더하고, `doc/INDEX.md`를 갱신하고, `doc/STATUS.md`를 덮어쓴다.
+- 항목을 머지하면 계획서 머리말의 `status`·`commits`와 맨 위 "결과" 절(구현, 계획과 달라진 점, 검증 수치, 남은 일)을 채우고, `doc/ROADMAP.md`에서 그 항목을 완료 표 한 줄로 옮기고, `doc/HISTORY.md` 끝에 배치 기록을 더하고, `doc/INDEX.md`를 갱신하고, `doc/STATUS.md`를 덮어쓴다.
 - 이 파일과 `CLAUDE.md`는 git으로 추적한다. 홈 경로, 버킷 이름, 키 같은 환경 정보는 쓰지 않는다.

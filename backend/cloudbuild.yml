@@ -2,7 +2,7 @@
 #
 # 실행 경로 (모두 지원 — Build/Test 스텝이 빌드 컨텍스트를 자동 판별):
 #   0) 트리거(자동):   trigger-tech-news-search-api — GitHub main 브랜치에 backend/** 변경이 push 되면 실행
-#                      (리전 asia-northeast3, 빌드 SA sa-pvt-pjt-cloudbuild, doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md 11.3 참고)
+#                      (리전 asia-northeast3, 빌드 SA sa-pvt-pjt-cloudbuild, doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md 11.3 참고)
 #   1) 프로젝트 루트:  gcloud builds submit --config=backend/cloudbuild.yml .
 #   2) backend 폴더:   cd backend && gcloud builds submit --config=cloudbuild.yml .
 #      (저장소 루트 파일이 없으므로 tests/test_deployment_configs.py 만 제외하고 나머지 테스트를 실행한다)

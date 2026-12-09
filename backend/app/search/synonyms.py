@@ -4,7 +4,7 @@ The synonym groups live in ``synonyms.json`` next to this module (shipped inside
 ``COPY app ./app``). The file is loaded and validated once at import time; a missing or invalid file raises
 :class:`SynonymDictionaryError` so the process fails fast at startup instead of silently serving degraded search.
 
-Ticker handling (see ``doc/DEV_PLAN_I1_4_SYNONYM_TICKER_DICT_20261209.md``):
+Ticker handling (see ``doc/plans/DEV_PLAN_I1_4_SYNONYM_TICKER_DICT_20261209.md``):
 
 * ``$TICKER`` terms (``$MU``, ``$ARM``) are always >= 3 characters, so they route to the trigram index, which keeps
   ``$`` and therefore matches only cashtag mentions. The unicode61 index drops ``$``, so a 2-character bare ticker
@@ -14,7 +14,7 @@ Ticker handling (see ``doc/DEV_PLAN_I1_4_SYNONYM_TICKER_DICT_20261209.md``):
 * Expansion is symmetric inside a group, and bare ambiguous tickers (``MU``, ``ARM``) are simply not in any group:
   ``마이크론`` expands to ``$MU`` but never to ``MU``, and a query ``MU`` is left unexpanded.
 
-Whole-word terms (format version 2, see ``doc/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md``):
+Whole-word terms (format version 2, see ``doc/plans/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md``):
 
 * The trigram index matches every ASCII term as a substring, so ``Intel`` also hit ``intelligence`` and ``AWS`` hit
   ``laws``. A group may list some of its plain ASCII alphanumeric terms under ``whole_word``; those match only where

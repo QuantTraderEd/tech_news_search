@@ -178,7 +178,7 @@ def _parse_thinking_level(raw_value: str | None, default: str | None) -> str | N
 # push every 1,536B float16 vector into overflow pages.
 SQLITE_PAGE_SIZES: tuple[int, ...] = (4096, 8192, 16384, 32768, 65536)
 # Default page size for newly created databases and compact_database() (chosen from the I2-2 benchmark
-# on a copy of the 55,913-row production DB, see doc/DEV_PLAN_I2_2_SQLITE_PAGE_SIZE_20261208.md).
+# on a copy of the 55,913-row production DB, see doc/plans/DEV_PLAN_I2_2_SQLITE_PAGE_SIZE_20261208.md).
 DEFAULT_SQLITE_PAGE_SIZE = 16384
 
 
@@ -200,7 +200,7 @@ def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_S
 # -----------------------------------------------------------------------------
 # I1-2 / I1-3: RAG retrieval re-ranking (recency decay + near-duplicate suppression)
 # Defaults were tuned on a copy of the 56,256-row production DB, see
-# doc/DEV_PLAN_I1_2_I1_3_RECENCY_MMR_20261209.md. Every knob is an env var so operators can disable or
+# doc/plans/DEV_PLAN_I1_2_I1_3_RECENCY_MMR_20261209.md. Every knob is an env var so operators can disable or
 # retune either stage without a code change.
 # -----------------------------------------------------------------------------
 DEFAULT_RAG_RECENCY_HALF_LIFE_DAYS = 14.0
@@ -210,7 +210,7 @@ DEFAULT_RAG_DEDUP_TITLE_SIMILARITY = 0.90
 DEFAULT_RAG_DEDUP_WINDOW_DAYS = 2
 
 # I1-1 phase 2: long-document chunk embeddings (content_chunks),
-# see doc/DEV_PLAN_I1_1_PHASE2_CONTENT_CHUNKS_20261209.md.
+# see doc/plans/DEV_PLAN_I1_1_PHASE2_CONTENT_CHUNKS_20261209.md.
 # Using stored chunk vectors costs nothing (same single query embedding); generating them is paid and never happens
 # unless RAG_CHUNK_EMBED_ON_SYNC=true or the explicit CLI (python -m app.rag.chunks --execute) runs.
 DEFAULT_RAG_CHUNK_SCORE_MARGIN = 0.0

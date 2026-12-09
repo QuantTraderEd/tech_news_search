@@ -6,7 +6,7 @@
 - 프론트엔드: `frontend/` — React 18 · TypeScript · Vite · Tailwind CSS SPA (`:5173`)
 - 배포: Firebase Hosting(정적 SPA) + Cloud Run 서울 리전(`min=0, max=1`) + GCS 압축 DB 스냅샷 — GitHub `main` push 시 Cloud Build 트리거가 백엔드·프론트엔드를 각각 자동 배포
 
-> 상세 설계는 [`doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md`](doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)를 참고하세요.
+> 상세 설계는 [`doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md`](doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)를 참고하세요.
 
 ---
 
@@ -19,7 +19,7 @@
 5. [REST API 요약](#5-rest-api-요약)
 6. [Docker Compose 실행](#6-docker-compose-실행)
 
-> GCP 배포(Cloud Build 트리거 · Cloud Run · Firebase Hosting)와 테스트·빌드 검증 절차는 개발 계획서 [11장 · 12장](doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)에 있습니다.
+> GCP 배포(Cloud Build 트리거 · Cloud Run · Firebase Hosting)와 테스트·빌드 검증 절차는 개발 계획서 [11장 · 12장](doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)에 있습니다.
 
 ---
 
@@ -245,7 +245,7 @@ scripts/sync_local_db.sh --source gcs --scope telegram --date-from 20261128 --dr
 
 ### 4.4 텔레그램 채널 이관 아카이브 일자 보정 (`scripts/telegram_archive.sh`)
 
-채널이 막혀 새 채널로 옮기면서 과거 글을 한꺼번에 다시 올리면, 수집기는 그 글들을 모두 **재게시한 날짜**로 저장합니다. 예를 들어 `aethersemiconductor`는 2026-01-13 ~ 11-05 글 7,600여 건이 `20261106` 파일 하나에 들어 있었습니다. 재게시된 메시지 첫 줄에는 원래 날짜(KST)가 있으므로, `config.py`의 `TELEGRAM_ARCHIVE_MIGRATIONS`에 등록한 채널만 동기화할 때 아래처럼 보정합니다. 분석 근거는 [`doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md`](doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md)에 있습니다.
+채널이 막혀 새 채널로 옮기면서 과거 글을 한꺼번에 다시 올리면, 수집기는 그 글들을 모두 **재게시한 날짜**로 저장합니다. 예를 들어 `aethersemiconductor`는 2026-01-13 ~ 11-05 글 7,600여 건이 `20261106` 파일 하나에 들어 있었습니다. 재게시된 메시지 첫 줄에는 원래 날짜(KST)가 있으므로, `config.py`의 `TELEGRAM_ARCHIVE_MIGRATIONS`에 등록한 채널만 동기화할 때 아래처럼 보정합니다. 분석 근거는 [`doc/analysis/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md`](doc/analysis/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md)에 있습니다.
 
 | 항목 | 처리 |
 | --- | --- |

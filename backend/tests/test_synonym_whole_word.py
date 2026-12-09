@@ -36,7 +36,7 @@ from app.search.synonyms import (
     parse_search_query,
 )
 
-# Terms chosen from the real-DB measurement in doc/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md §2.3.
+# Terms chosen from the real-DB measurement in doc/plans/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md §2.3.
 EXPECTED_WHOLE_WORD = {"Intel", "GOOGL", "Meta", "AWS", "Micron", "AMD", "EUV", "HPE", "Apple"}
 
 
