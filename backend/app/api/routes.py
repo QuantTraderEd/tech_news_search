@@ -399,4 +399,6 @@ async def trigger_sync(
         has_more=result.has_more,
         retry_after_sec=result.retry_after_sec,
         finalized=result.finalized,
+        chunk_embedded_count=result.chunk_embedded_count,
+        remaining_chunk_docs=result.remaining_chunk_docs,
     )

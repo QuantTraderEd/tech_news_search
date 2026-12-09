@@ -84,6 +84,10 @@ class SyncResult:
     has_more: bool = False
     retry_after_sec: float | None = None
     finalized: bool = False
+    # I1-1 phase 2 (only with RAG_CHUNK_EMBED_ON_SYNC=true): chunk vectors embedded in this call and long documents
+    # still waiting for chunk embeddings (pending chunks also set has_more_embeds).
+    chunk_embedded_count: int = 0
+    remaining_chunk_docs: int = 0
 
     @property
     def upserted_count(self) -> int:
@@ -122,6 +126,7 @@ class UnfinalizedSession:
     inserted_count: int = 0
     updated_count: int = 0
     embedded_count: int = 0
+    chunk_embedded_count: int = 0
 
     @property
     def upserted_count(self) -> int:
@@ -252,11 +257,14 @@ class SyncPlanStore:
             sess.inserted_count += result.inserted_count
             sess.updated_count += result.updated_count
             sess.embedded_count += result.embedded_count
+            sess.chunk_embedded_count += result.chunk_embedded_count
 
     def has_unfinalized(self, db_key: str) -> bool:
         with self._lock:
             sess = self._unfinalized.get(db_key)
-            return sess is not None and (sess.processed_files > 0 or sess.embedded_count > 0)
+            return sess is not None and (
+                sess.processed_files > 0 or sess.embedded_count > 0 or sess.chunk_embedded_count > 0
+            )
 
     def peek_unfinalized(self, db_key: str) -> UnfinalizedSession | None:
         with self._lock:
@@ -269,6 +277,7 @@ class SyncPlanStore:
                 inserted_count=sess.inserted_count,
                 updated_count=sess.updated_count,
                 embedded_count=sess.embedded_count,
+                chunk_embedded_count=sess.chunk_embedded_count,
             )
 
     def clear_unfinalized(self, db_key: str) -> None:
@@ -937,6 +946,46 @@ class SyncService:
             result.errors.append(msg)
             return {}
 
+    def _embed_chunks(
+        self,
+        embedder: Any,
+        result: SyncResult,
+        *,
+        started: float,
+        time_budget_sec: float | None,
+        max_chunks: int | None,
+        batch_size: int,
+    ) -> None:
+        """I1-1 phase 2 (RAG_CHUNK_EMBED_ON_SYNC=true only): embed chunks of long documents after the doc embeddings.
+
+        Uses the remaining page time budget (skipped when none is left) and ``max_embed`` as the chunk cap. Pending
+        chunks keep ``has_more_embeds`` on so paging clients come back for them.
+        """
+        from app.rag.chunks import embed_pending_chunks
+
+        remaining_budget: float | None = None
+        if time_budget_sec is not None:
+            remaining_budget = time_budget_sec - (time.perf_counter() - started)
+            if remaining_budget < 1.0:
+                return
+        stats = embed_pending_chunks(
+            embedder,
+            self.settings,
+            self.settings.db_path,
+            batch_size=batch_size,
+            max_chunks=max_chunks,
+            time_budget_sec=remaining_budget,
+            fail_fast_on_rate_limit=time_budget_sec is not None,
+        )
+        result.chunk_embedded_count = stats.embedded_chunks
+        result.remaining_chunk_docs = stats.remaining_docs
+        if stats.has_more:
+            result.has_more_embeds = True
+        if stats.retry_after_sec is not None:
+            result.retry_after_sec = stats.retry_after_sec
+        if stats.error:
+            result.errors.append(f"chunk embedder: {stats.error}")
+
     def _run_sync(
         self,
         *,
@@ -1181,6 +1230,15 @@ class SyncService:
                 result.retry_after_sec = getattr(embed_stats, "retry_after_sec", None)
                 if embed_stats.error:
                     result.errors.append(f"embedder: {embed_stats.error}")
+                elif self.settings.rag_chunk_embed_on_sync and not result.has_more_embeds:
+                    self._embed_chunks(
+                        embedder,
+                        result,
+                        started=started,
+                        time_budget_sec=time_budget_sec if is_paged else None,
+                        max_chunks=max_embed,
+                        batch_size=embed_batch_size,
+                    )
 
         result.has_more = result.has_more_files or result.has_more_embeds
 
@@ -1207,6 +1265,7 @@ class SyncService:
         total_processed = result.processed_files + (prior.processed_files if prior else 0)
         total_upserted = result.upserted_count + (prior.upserted_count if prior else 0)
         total_embedded = result.embedded_count + (prior.embedded_count if prior else 0)
+        total_chunk_embedded = result.chunk_embedded_count + (prior.chunk_embedded_count if prior else 0)
 
         with db_session(self.settings.db_path, settings=self.settings, commit=True) as conn:
             conn.execute(
@@ -1231,7 +1290,7 @@ class SyncService:
         should_upload_snap = (
             upload_snapshot
             and self.settings.is_cloud_run_snapshot_mode
-            and (total_processed > 0 or total_embedded > 0)
+            and (total_processed > 0 or total_embedded > 0 or total_chunk_embedded > 0)
         )
         if should_upload_snap:
             snap_manager = SnapshotManager(self.settings, storage_client=self._storage_client)
