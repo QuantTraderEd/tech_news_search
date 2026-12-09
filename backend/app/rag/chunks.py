@@ -290,10 +290,15 @@ def fuse_chunk_scores(
 
     ``doc_hits`` must be the exact document top-``limit`` (descending) among the filtered documents and
     ``chunk_best`` the best chunk of every filtered chunked document. Any document of the fused top-``limit`` then
-    sits in ``doc_hits`` or in the chunk top-``limit``, so the result is exact; ``doc_scores`` supplies the document
-    cosine of chunk-only candidates (missing -> chunk score only). The sort is stable, so without chunk wins the
-    order of ``doc_hits`` is kept. Returns ``(hits, winners)`` where ``winners`` maps each returned document whose
-    chunk beat its document score to that chunk.
+    sits in ``doc_hits`` or in the chunk top-``limit``, so the head of the result is exact; ``doc_scores`` supplies
+    the document cosine of chunk-only candidates (missing -> chunk score only). The sort is stable, so without chunk
+    wins the order of ``doc_hits`` is kept.
+
+    The result is the fused top-``limit`` followed by the ``doc_hits`` that fell below that cut (still in fused
+    order), so every chunk-only entrant widens the candidate pool by one instead of pushing a document hit out of
+    it: a pushed-out document would lose its whole vector rank in the RRF fusion although nothing about it changed.
+    The result therefore holds between ``limit`` and ``2 * limit`` documents. Returns ``(hits, winners)`` where
+    ``winners`` maps each returned document whose chunk beat its document score to that chunk.
     """
     if len(chunk_best) == 0:
         return list(doc_hits), {}
@@ -319,6 +324,7 @@ def fuse_chunk_scores(
             fused.append((doc_id, doc_score, -1))
     fused.sort(key=lambda item: -item[1])
     top = [item for item in fused[:k] if item[1] > -math.inf]
+    top += [item for item in fused[k:] if item[0] in doc_map]  # document hits below the cut stay in the pool
     winners = {doc_id: chunk_best.match_at(row) for doc_id, _, row in top if row >= 0}
     return [(doc_id, score) for doc_id, score, _ in top], winners
 

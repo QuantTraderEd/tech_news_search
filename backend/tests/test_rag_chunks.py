@@ -243,8 +243,14 @@ def test_fuse_chunk_scores_matches_brute_force_top_k() -> None:
             d: max(s, matches[d].score - margin) if d in matches else s for d, s in doc_scores.items()
         }
         expected = sorted(combined.items(), key=lambda kv: -kv[1])[:limit]
-        assert [round(s, 9) for _, s in hits] == [round(s, 9) for _, s in expected], trial
-        assert {d for d, _ in hits} == {d for d, _ in expected}
+        head, tail = hits[:limit], hits[limit:]
+        assert [round(s, 9) for _, s in head] == [round(s, 9) for _, s in expected], trial
+        assert {d for d, _ in head} == {d for d, _ in expected}
+        # Document hits pushed below the cut by chunk-only entrants follow the fused top-k, in fused order.
+        assert {d for d, _ in tail} == {d for d, _ in doc_top} - {d for d, _ in expected}
+        assert [s for _, s in tail] == sorted((s for _, s in tail), reverse=True)
+        assert all(round(s, 9) == round(combined[d], 9) for d, s in tail)
+        assert len({d for d, _ in hits}) == len(hits)
         for d, s in hits:
             assert (d in winners) == (d in matches and matches[d].score - margin > doc_scores[d])
             assert d not in winners or winners[d] == matches[d]
@@ -257,8 +263,29 @@ def test_fuse_chunk_scores_keeps_input_without_chunk_wins() -> None:
     assert fuse_chunk_scores(doc_hits, losing, lambda ids: {}, limit=4) == (doc_hits, {})
     # A chunk-only document whose document embedding is missing competes with its chunk score.
     only = ChunkBest.from_matches([ChunkMatch(42, 2, 5, 9, 0.8)])
-    hits, winners = fuse_chunk_scores(doc_hits, only, lambda ids: {}, limit=3)
-    assert hits == [(5, 0.9), (42, 0.8), (3, 0.7)] and set(winners) == {42}
+    hits, winners = fuse_chunk_scores(doc_hits[:3], only, lambda ids: {}, limit=3)
+    assert hits[:3] == [(5, 0.9), (42, 0.8), (3, 0.7)] and set(winners) == {42}
+    # ...and the document hit it pushed below the cut stays in the pool instead of being dropped.
+    assert hits[3:] == [(8, 0.7)]
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_chunk_only_entrant_widens_the_vector_pool_without_evicting_document_hits(tmp_path: Path, cache: bool) -> None:
+    cfg, ids = _seed(tmp_path)
+    retriever = _retriever(cfg, cache=cache)
+
+    def pool() -> tuple[list[int], dict[int, ChunkMatch]]:
+        with db_session(cfg.db_path, settings=cfg) as conn:
+            hits, winners = retriever._vector_candidates(conn, QUESTION, [], [], 4, filters=SearchFilters())
+        return [doc_id for doc_id, _ in hits], winners
+
+    before, no_winners = pool()
+    assert len(before) == 4 and ids["long"] not in before and not no_winners
+
+    embed_pending_chunks(_embedder(cfg), cfg)
+    after, winners = pool()
+    # The long document enters through its chunk; the four document hits all keep a vector rank (one place lower).
+    assert after == [ids["long"], *before] and set(winners) == {ids["long"]}
 
 
 # ----------------------------------------------------------------------------------------------
