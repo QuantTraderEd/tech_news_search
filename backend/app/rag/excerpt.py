@@ -14,6 +14,12 @@ The excerpt is used only when it covers strictly more keyword groups/hits than t
 historical ``text[:budget]`` is returned unchanged, so texts within the budget, docs without keyword hits past the
 prefix and calls without keywords produce exactly the same prompt as before.
 
+When an excerpt fires, the fixed budget drops the part between the head and the window (often the lead's
+figures). ``head_extra`` (I1 follow-up, ``RAG_EXCERPT_HEAD_EXTRA_*``) lets the head of an excerpted text run on for
+up to that many more chars, never past the historical prefix end, closing the gap entirely when it comes within
+``MIN_GAP_CHARS`` of the window. The firing decision and the window are unchanged, so texts that are not excerpted
+render exactly as before and ``head_extra=0`` reproduces the fixed-budget layout.
+
 Cost: one ``str.find`` sweep per keyword over a lower-cased copy of each long text plus an O(matches) two-pointer
 scan: ~0.15ms per long document on average and 3~5ms for the largest (132,547-char) X article in the DB.
 """
@@ -226,16 +232,61 @@ def _snap_start(text: str, target: int, floor: int, ceil: int) -> int:
     return m.end() if m else target
 
 
+def _extend_head(text: str, head_end: int, win_start: int, extra: int, limit: int) -> int:
+    """Head end moved forward by up to ``extra`` chars toward the window, never past ``limit``.
+
+    Returns ``win_start`` (no gap left) when the extended head would end within ``MIN_GAP_CHARS`` of the window,
+    otherwise a sentence (else whitespace) boundary at or before the target. ``extra <= 0`` keeps ``head_end``.
+    """
+    if extra <= 0 or win_start - head_end < MIN_GAP_CHARS:
+        return head_end
+    target = min(head_end + extra, limit, win_start)
+    if win_start - target < MIN_GAP_CHARS:
+        return win_start
+    if target <= head_end:
+        return head_end
+    end = _snap_end(text, target, floor=head_end + 1)
+    # ". " after a list number ("**2. ...") also reads as a sentence break: don't end on a bare "**2." line.
+    line_start = text.rfind("\n", head_end, end)
+    if line_start != -1:
+        last_line = text[line_start:end].strip()
+        if last_line and len(last_line) <= 6 and not any(ch.isalpha() for ch in last_line):
+            return line_start
+    return end
+
+
+def _render(text: str, head_end: int, win_start: int, win_end: int) -> str:
+    """``head + gap marker + window (+ tail marker)``, or one span when the gap is shorter than ``MIN_GAP_CHARS``."""
+    if win_start - head_end < MIN_GAP_CHARS:
+        body = text[:win_end].strip()
+    else:
+        body = f"{text[:head_end].strip()}\n{GAP_MARKER}\n{text[win_start:win_end].strip()}"
+    if win_end < len(text):
+        body += f"\n{TAIL_MARKER}"
+    return body
+
+
+def _check_layout(budget: int, head_chars: int, head_extra: int) -> None:
+    if not 0 <= head_chars < budget:
+        raise ValueError(f"head_chars must be in [0, budget): head_chars={head_chars}, budget={budget}")
+    if head_extra < 0:
+        raise ValueError(f"head_extra must be >= 0: head_extra={head_extra}")
+
+
 def query_focused_excerpt(
     text: str | None,
     matcher: KeywordMatcher | None,
     *,
     budget: int = BODY_EXCERPT_CHARS,
     head_chars: int = BODY_HEAD_CHARS,
+    head_extra: int = 0,
 ) -> Excerpt:
-    """Return the prompt excerpt of ``text``: the historical prefix, or head + keyword-densest window."""
-    if not 0 <= head_chars < budget:
-        raise ValueError(f"head_chars must be in [0, budget): head_chars={head_chars}, budget={budget}")
+    """Return the prompt excerpt of ``text``: the historical prefix, or head + keyword-densest window.
+
+    ``head_extra`` > 0 lengthens the head of a fired excerpt toward the window (see ``_extend_head``); it never changes
+    whether the excerpt fires nor which window is chosen.
+    """
+    _check_layout(budget, head_chars, head_extra)
     cleaned = (text or "").strip()
     prefix = cleaned[:budget]
     if len(cleaned) <= budget or matcher is None:
@@ -269,13 +320,8 @@ def query_focused_excerpt(
     if _score(kept) <= _score(m for m in matches if m.end <= budget):
         return Excerpt(prefix, False)
 
-    if contiguous:
-        body = cleaned[:win_end].strip()
-    else:
-        body = f"{cleaned[:head_end].strip()}\n{GAP_MARKER}\n{cleaned[win_start:win_end].strip()}"
-    if win_end < len(cleaned):
-        body += f"\n{TAIL_MARKER}"
-    return Excerpt(body, True)
+    head_end = _extend_head(cleaned, head_end, win_start, head_extra, budget)
+    return Excerpt(_render(cleaned, head_end, win_start, win_end), True)
 
 
 def span_excerpt(
@@ -285,16 +331,16 @@ def span_excerpt(
     *,
     budget: int = BODY_EXCERPT_CHARS,
     head_chars: int = BODY_HEAD_CHARS,
+    head_extra: int = 0,
 ) -> Excerpt:
     """Head + the window starting at ``text[start:end]`` (I1-1 phase 2: the chunk that matched the query vector).
 
     ``start``/``end`` are offsets into the raw ``text`` (``content_chunks`` stores offsets into clean_content). The
     window keeps the head/window split and markers of ``query_focused_excerpt`` and fills the rest of ``budget`` from
     the span start (snapped back to a sentence end); a span that already lies inside the historical prefix, or a
-    text within ``budget``, returns the unchanged prefix.
+    text within ``budget``, returns the unchanged prefix. ``head_extra`` works as in ``query_focused_excerpt``.
     """
-    if not 0 <= head_chars < budget:
-        raise ValueError(f"head_chars must be in [0, budget): head_chars={head_chars}, budget={budget}")
+    _check_layout(budget, head_chars, head_extra)
     raw = text or ""
     cleaned = raw.strip()
     prefix = cleaned[:budget]
@@ -311,10 +357,5 @@ def span_excerpt(
     if win_end < len(cleaned):
         win_end = _snap_end(cleaned, win_end, floor=min(span_end, win_end))
 
-    if win_start - head_end < MIN_GAP_CHARS:
-        body = cleaned[:win_end].strip()
-    else:
-        body = f"{cleaned[:head_end].strip()}\n{GAP_MARKER}\n{cleaned[win_start:win_end].strip()}"
-    if win_end < len(cleaned):
-        body += f"\n{TAIL_MARKER}"
-    return Excerpt(body, True)
+    head_end = _extend_head(cleaned, head_end, win_start, head_extra, budget)
+    return Excerpt(_render(cleaned, head_end, win_start, win_end), True)
