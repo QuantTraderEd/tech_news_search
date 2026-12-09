@@ -185,12 +185,16 @@ def extract_cited_indices(answer_text: str, max_index: int) -> list[int]:
     return cited
 
 
-def _build_user_prompt(question: str, docs: list[RetrievedDoc], keywords: Sequence[str] = ()) -> str:
+def _build_user_prompt(
+    question: str, docs: list[RetrievedDoc], keywords: Sequence[str] = (), *, head_extra: int = 0
+) -> str:
     """Render the numbered reference list; long bodies become query-focused excerpts of ``keywords`` (I1-1).
 
     Texts within the historical budgets (body 1,100 / English original 450 chars) are rendered exactly as before,
     and so is every document when ``keywords`` is empty. A document that the retriever found through a stored chunk
     (``matched_chunk``, I1-1 phase 2) shows that chunk after its head instead of the keyword window.
+    ``head_extra`` lets the head of an excerpted body run on toward its window by up to that many chars (I1 follow-up);
+    bodies that are not excerpted, and every body when it is 0, render as before.
     """
     matcher = KeywordMatcher.from_keywords(keywords)
     doc_blocks: list[str] = []
@@ -203,9 +207,9 @@ def _build_user_prompt(question: str, docs: list[RetrievedDoc], keywords: Sequen
             lines.append(f"AI 요약: {doc.summary.strip()}")
         chunk = doc.matched_chunk
         if chunk is not None:
-            body = span_excerpt(doc.clean_content, chunk.char_start, chunk.char_end)
+            body = span_excerpt(doc.clean_content, chunk.char_start, chunk.char_end, head_extra=head_extra)
         else:
-            body = query_focused_excerpt(doc.clean_content, matcher)
+            body = query_focused_excerpt(doc.clean_content, matcher, head_extra=head_extra)
         if body.text:
             lines.append(f"{'본문(발췌)' if body.excerpted else '본문'}: {body.text}")
         if doc.original_text and doc.original_text.strip() and doc.original_text.strip() != doc.clean_content.strip():
@@ -277,6 +281,12 @@ class RagService:
     def invalidate_cache(self) -> None:
         """Drop the retriever's in-memory vector index (e.g. right after a sync wrote to the DB)."""
         self.retriever.invalidate_cache()
+
+    def _user_prompt(self, question: str, docs: list[RetrievedDoc], keywords: Sequence[str]) -> str:
+        """Prompt shared by the JSON and streaming paths (excerpt head extension per ``RAG_EXCERPT_HEAD_EXTRA_*``)."""
+        settings = self.settings
+        head_extra = settings.rag_excerpt_head_extra_chars if settings.rag_excerpt_head_extra_enabled else 0
+        return _build_user_prompt(question, docs, keywords, head_extra=head_extra)
 
     def _get_client(self) -> Any:
         if self._genai_client is None:
@@ -418,7 +428,7 @@ class RagService:
                     elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
                 )
 
-            user_prompt = _build_user_prompt(cleaned_q, docs, expanded_keywords)
+            user_prompt = self._user_prompt(cleaned_q, docs, expanded_keywords)
             answer_text = self._generate_answer(_SYSTEM_INSTRUCTION, user_prompt, log.outcome)
             cited_list = extract_cited_indices(answer_text, len(docs))
             references = _docs_to_references(docs, set(cited_list))
@@ -510,7 +520,7 @@ class RagService:
                 },
             )
 
-            user_prompt = _build_user_prompt(cleaned_q, docs, expanded_keywords)
+            user_prompt = self._user_prompt(cleaned_q, docs, expanded_keywords)
             for chunk_text in self._stream_answer_chunks(_SYSTEM_INSTRUCTION, user_prompt, log.outcome):
                 if log.first_delta_ms is None:
                     log.first_delta_ms = log.ms_since_start()

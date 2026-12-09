@@ -8,7 +8,7 @@ Filter semantics mirror ``app.search.repository._build_source_where`` exactly. T
 whose SQL semantics are easy to get subtly wrong in Python (``TRIM(summary)`` and
 ``json_each(categories)``) are evaluated by SQLite itself during the load.
 
-Change detection (see ``doc/DEV_PLAN_I2_1_VECTOR_MATRIX_CACHE_20261208.md`` §3.5):
+Change detection (see ``doc/plans/DEV_PLAN_I2_1_VECTOR_MATRIX_CACHE_20261208.md`` §3.5):
 
 1. Fast path: the DB / ``-wal`` filesystem fingerprint equals the cached one and every file was last
    modified outside the racy window -> serve without any SQL (same rule as ``SearchRepository``).

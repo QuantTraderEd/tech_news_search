@@ -6,7 +6,7 @@
 - 프론트엔드: `frontend/` — React 18 · TypeScript · Vite · Tailwind CSS SPA (`:5173`)
 - 배포: Firebase Hosting(정적 SPA) + Cloud Run 서울 리전(`min=0, max=1`) + GCS 압축 DB 스냅샷 — GitHub `main` push 시 Cloud Build 트리거가 백엔드·프론트엔드를 각각 자동 배포
 
-> 상세 설계는 [`doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md`](doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)를 참고하세요.
+> 상세 설계는 [`doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md`](doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)를 참고하세요.
 
 ---
 
@@ -19,7 +19,7 @@
 5. [REST API 요약](#5-rest-api-요약)
 6. [Docker Compose 실행](#6-docker-compose-실행)
 
-> GCP 배포(Cloud Build 트리거 · Cloud Run · Firebase Hosting)와 테스트·빌드 검증 절차는 개발 계획서 [11장 · 12장](doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)에 있습니다.
+> GCP 배포(Cloud Build 트리거 · Cloud Run · Firebase Hosting)와 테스트·빌드 검증 절차는 개발 계획서 [11장 · 12장](doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md)에 있습니다.
 
 ---
 
@@ -111,7 +111,7 @@ tech_news_search/
 │   ├── run_web.sh                # 프론트엔드 단독 실행 (:5173)
 │   ├── run_dev.sh                # 백엔드 + 프론트엔드 동시 실행
 │   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
-│   ├── sync_data.sh              # 로컬/GCS 증분 동기화 & 임베딩 CLI
+│   ├── sync_local_db.sh          # 로컬 DB 증분 동기화 & 임베딩 CLI (원천: 로컬 폴더 또는 GCS)
 │   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
 │   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
 │   ├── optimize_db.sh            # 로컬 SQLite DB page_size 전환·단편화 해소 (I2-2)
@@ -165,8 +165,8 @@ cp .env.example .env
 ### 3.4 초기 데이터 동기화
 
 ```bash
-scripts/sync_data.sh                    # 로컬 summary_mcp + telegram 전체 색인
-scripts/sync_data.sh --embed            # 색인 + 하이브리드 RAG용 임베딩 생성 (Gemini API 호출)
+scripts/sync_local_db.sh                # 로컬 summary_mcp + telegram 전체 색인
+scripts/sync_local_db.sh --embed        # 색인 + 하이브리드 RAG용 임베딩 생성 (Gemini API 호출)
 ```
 
 ### 3.5 개발 서버 실행
@@ -188,12 +188,14 @@ scripts/run_web.sh      # http://localhost:5173  (/api → 127.0.0.1:8080 프록
 
 ## 4. 데이터 동기화 및 수동 텔레그램 업로드 연동
 
-### 4.1 CLI (`scripts/sync_data.sh` = `python -m app.ingestion`)
+### 4.1 로컬 DB 동기화 CLI (`scripts/sync_local_db.sh` = `python -m app.ingestion`)
+
+이 컴퓨터에서 동기화 코드를 직접 실행해 **로컬 DB**(`DB_PATH`, 기본 `data/news_search.db`)에 적재합니다. 운영 DB를 바꾸려면 4.5의 `scripts/sync_prod.sh`를, 운영 DB를 그대로 받아 오려면 `scripts/pull_prod_db.sh`를 씁니다. 옵션·주의 사항의 자세한 설명은 스크립트 머리 주석에 있습니다.
 
 ```bash
-scripts/sync_data.sh [--source local|gcs] [--scope all|news,twitter,telegram]
-                     [--date-from YYYYMMDD] [--date-to YYYYMMDD] [--force] [-n|--dry-run]
-                     [--embed] [--max-embed N] [--embed-batch-size 50] [--no-snapshot]
+scripts/sync_local_db.sh [--source local|gcs] [--scope all|news,twitter,telegram]
+                         [--date-from YYYYMMDD] [--date-to YYYYMMDD] [--force] [-n|--dry-run]
+                         [--embed] [--max-embed N] [--embed-batch-size 50] [--no-snapshot]
 ```
 
 | 옵션 | 설명 |
@@ -211,10 +213,10 @@ scripts/sync_data.sh [--source local|gcs] [--scope all|news,twitter,telegram]
 
 ```bash
 # 예) 최근 일주일 GCS 텔레그램만 증분 동기화 후 최대 2,000건 임베딩
-scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --embed --max-embed 2000
+scripts/sync_local_db.sh --source gcs --scope telegram --date-from 20261128 --embed --max-embed 2000
 
 # 예) 같은 조건으로 처리 예정 규모만 먼저 확인 (1~3초, DB 변경 없음)
-scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --dry-run
+scripts/sync_local_db.sh --source gcs --scope telegram --date-from 20261128 --dry-run
 ```
 
 드라이런 요약에는 `dry_run: true`와 함께 `pending_files`(처리 예정 = `new_files` 신규 + `changed_files` 지문 변경 + `forced_files` `--force` 재적재), `skipped_files`, `pending_by_source_type`(출처별 예정 파일), `pending_embeds`(현재 DB의 미임베딩 문서 수)가 포함됩니다. 웹 UI `[데이터 동기화]` 모달의 `[미리보기]` 버튼과 `POST /api/v1/sync` `{"dry_run": true}`도 같은 동작입니다.
@@ -243,7 +245,7 @@ scripts/sync_data.sh --source gcs --scope telegram --date-from 20261128 --dry-ru
 
 ### 4.4 텔레그램 채널 이관 아카이브 일자 보정 (`scripts/telegram_archive.sh`)
 
-채널이 막혀 새 채널로 옮기면서 과거 글을 한꺼번에 다시 올리면, 수집기는 그 글들을 모두 **재게시한 날짜**로 저장합니다. 예를 들어 `aethersemiconductor`는 2026-01-13 ~ 11-05 글 7,600여 건이 `20261106` 파일 하나에 들어 있었습니다. 재게시된 메시지 첫 줄에는 원래 날짜(KST)가 있으므로, `config.py`의 `TELEGRAM_ARCHIVE_MIGRATIONS`에 등록한 채널만 동기화할 때 아래처럼 보정합니다. 분석 근거는 [`doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md`](doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md)에 있습니다.
+채널이 막혀 새 채널로 옮기면서 과거 글을 한꺼번에 다시 올리면, 수집기는 그 글들을 모두 **재게시한 날짜**로 저장합니다. 예를 들어 `aethersemiconductor`는 2026-01-13 ~ 11-05 글 7,600여 건이 `20261106` 파일 하나에 들어 있었습니다. 재게시된 메시지 첫 줄에는 원래 날짜(KST)가 있으므로, `config.py`의 `TELEGRAM_ARCHIVE_MIGRATIONS`에 등록한 채널만 동기화할 때 아래처럼 보정합니다. 분석 근거는 [`doc/analysis/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md`](doc/analysis/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md)에 있습니다.
 
 | 항목 | 처리 |
 | --- | --- |
@@ -288,14 +290,15 @@ scripts/sync_prod.sh 2026-11-01 2026-11-30 -s telegram -c 3 -m 3000 -y
 | `<FROM> [TO]` | `YYYYMMDD` 또는 `YYYY-MM-DD`. `TO`를 생략하면 하루만 처리 |
 | `-s, --scope` | `all`(기본) 또는 `news,twitter,telegram` 조합 |
 | `-c, --chunk-days N` | API 1회 호출로 처리할 일수 (기본 7). Cloud Run 요청 제한(600초)을 넘지 않도록 구간을 나눠 순서대로 호출 |
-| `-m, --max-embed N` | 호출당 임베딩 최대 건수 (기본 2000, 1~20000) |
-| `--no-embed` / `--no-drain` | 임베딩 생략 / 구간 처리 뒤 남은 임베딩을 반복 호출로 소진하지 않음 |
+| `-m, --max-embed N` | 호출당 임베딩 최대 건수 (기본 2000, 1~20000). 장문 청크 임베딩에도 호출당 상한으로 적용 |
+| `--no-embed` / `--no-drain` | 임베딩 생략 / 구간 처리 뒤 남은 임베딩(문서·장문 청크)을 반복 호출로 소진하지 않음 |
 | `--max-drain N` | 남은 임베딩 소진 호출 최대 횟수 (기본 20) |
 | `--force` | 지문이 같아도 다시 적재 |
 | `-n, --dry-run` / `-y, --yes` | 계획만 출력 / 확인 질문 생략 (cron 등 비대화식 실행 시 필요) |
 
 - 호출마다 신규 파일·임베딩이 있으면 서버가 GCS 스냅샷을 갱신하므로, 중간에 실패해도 그 전 구간 결과는 유지됩니다. 실패하면 이어서 실행할 명령을 출력하고 종료 코드 `3`을 반환합니다 (응답 `errors`가 있으면 `1`).
 - 임베딩은 구간과 무관하게 **DB 전체의 미임베딩 문서를 최신순**으로 처리합니다. 마지막 호출이 `--max-embed`를 다 채웠으면 남은 건이 없을 때까지 임베딩 호출을 반복합니다. 이 호출은 `TO` 하루를 강제 적재 없이 다시 보내므로 파일은 건너뜁니다.
+- 서버에 `RAG_CHUNK_EMBED_ON_SYNC=true`가 설정돼 있으면 문서 임베딩이 끝난 뒤 **장문 청크**(`content_chunks`)도 임베딩합니다(호출당 청크 `--max-embed`개). 호출마다 청크 임베딩 수와 청크 임베딩을 기다리는 장문 수를 출력하고, 기다리는 장문이 남아 있으면 0건이 될 때까지 임베딩 호출을 반복합니다. 한 호출에서 진행이 전혀 없으면(임베딩 API 오류 등) 반복을 멈추고 남은 건수를 경고로 알립니다.
 - 다른 동기화가 진행 중이면(`409`) 30초 간격으로 최대 10회 재시도합니다. 시작 전·완료 후 `/api/v1/health` 색인·임베딩 건수를 함께 출력합니다.
 - 환경변수 `PROD_API_URL`, `PROD_APP_ACCESS_TOKEN`, `PROD_SYNC_API_TOKEN`, `GCP_PROJECT`로 조회 대상을 바꿀 수 있습니다 (`-h` 참고).
 

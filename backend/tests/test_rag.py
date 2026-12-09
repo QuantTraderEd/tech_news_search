@@ -623,7 +623,7 @@ def test_embedder_omits_auto_truncate_for_developer_api_mode(tmp_path: Path) -> 
 
 
 # ---------------------------------------------------------------------------------------------
-# Generation config & truncation detection (doc/ANALYSIS_RAG_ANSWER_TRUNCATION_20261207.md)
+# Generation config & truncation detection (doc/analysis/ANALYSIS_RAG_ANSWER_TRUNCATION_20261207.md)
 # ---------------------------------------------------------------------------------------------
 
 

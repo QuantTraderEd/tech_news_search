@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import copy
 import functools
 import json
@@ -37,6 +38,25 @@ _MAX_CHAR = "\U0010ffff"
 
 # term (lower-cased) -> unicode61 MATCH expression of its whole-word tokens, or None when the corpus has none.
 WholeWordExprs = Mapping[str, str | None]
+
+
+@dataclass(frozen=True)
+class TermExclusion:
+    """Query-time form of a dictionary term's excluded forms (built by ``resolve_exclusion_exprs``).
+
+    2-syllable Korean (unicode61 prefix) term: ``word_expr`` covers exactly its allowed vocabulary tokens (None: the
+    corpus has none) and ``forms_expr`` ORs its excluded forms as unicode61 prefixes. Trigram term:
+    ``trigram_expr`` ORs its excluded forms and ``word_expr`` covers the unicode61 tokens that prove a non-excluded
+    occurrence (None: no such token).
+    """
+
+    word_expr: str | None
+    trigram_expr: str | None = None
+    forms_expr: str | None = None
+
+
+# term (lower-cased) -> how its excluded forms are enforced.
+ExclusionExprs = Mapping[str, TermExclusion]
 
 
 @dataclass(frozen=True)
@@ -106,16 +126,21 @@ def _build_like_clause(term: str) -> tuple[str, list[Any]]:
 # vocabulary at query time (one range scan per term, well under 1ms), so counts, facets and pages stay consistent.
 
 
-def whole_word_tokens(conn: sqlite3.Connection, term: str) -> list[str]:
-    """unicode61 vocabulary tokens that count as a whole-word occurrence of ``term``."""
-    key = term.strip().lower()
+def _vocab_tokens(conn: sqlite3.Connection, key: str) -> list[str]:
+    """unicode61 vocabulary tokens starting with ``key`` (lower-cased), in index order."""
     conn.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS {_WORD_VOCAB_TABLE} USING fts5vocab(main, contents_fts_word, row)"
     )
     rows = conn.execute(
         f"SELECT term FROM {_WORD_VOCAB_TABLE} WHERE term >= ? AND term < ?", (key, key + _MAX_CHAR)
     ).fetchall()
-    tokens = (str(row[0]) for row in rows)
+    return [str(row[0]) for row in rows]
+
+
+def whole_word_tokens(conn: sqlite3.Connection, term: str) -> list[str]:
+    """unicode61 vocabulary tokens that count as a whole-word occurrence of ``term``."""
+    key = term.strip().lower()
+    tokens = _vocab_tokens(conn, key)
     return [tok for tok in tokens if len(tok) == len(key) or tok[len(key)] not in _ASCII_LOWER_LETTERS]
 
 
@@ -138,6 +163,143 @@ def resolve_whole_word_exprs(conn: sqlite3.Connection, terms: Iterable[str]) -> 
     return exprs
 
 
+# ----------------------------------------------------------------------------------------------
+# Excluded forms of dictionary terms (I1 follow-up: search dictionary boundaries)
+# ----------------------------------------------------------------------------------------------
+#
+# A 2-syllable Korean term is the unicode61 prefix query "애플"*, which also hit "애플리케이션". Its allowed tokens
+# (vocabulary tokens starting with the term but not with an excluded form) are covered by a few prefix/exact
+# queries ("애플" OR "애플의" OR "애플워"* ...), so particles and compounds keep matching and new tokens of an
+# allowed branch match without a vocabulary refresh. A trigram term ("DRAM") keeps documents without any excluded
+# form ("dramatically") plus documents that also have a unicode61 token starting with the term ("DRAM",
+# "DRAMeXchange"), which trigram matching alone cannot tell apart.
+
+
+def _cover_tokens_expr(key: str, tokens: Sequence[str], forms: Sequence[str]) -> str | None:
+    """unicode61 MATCH expression matching exactly the ``tokens`` (all starting with ``key``) that start with no
+    excluded form, using the shortest prefixes whose subtree holds no excluded form; None if none remain."""
+    ordered = sorted(tok for tok in tokens if tok.startswith(key))
+    parts: list[str] = []
+
+    def walk(prefix: str) -> None:
+        if any(prefix.startswith(form) for form in forms):
+            return
+        if not any(form.startswith(prefix) for form in forms):
+            parts.append(f"{_escape_fts_literal(prefix)}*")
+            return
+        # Only nodes on the path of an excluded form are expanded; each child is found by one bisect jump.
+        index = bisect.bisect_left(ordered, prefix)
+        end = bisect.bisect_left(ordered, prefix + _MAX_CHAR, index)
+        if index < end and ordered[index] == prefix:
+            parts.append(_escape_fts_literal(prefix))
+            index += 1
+        while index < end:
+            child = ordered[index][: len(prefix) + 1]
+            walk(child)
+            index = bisect.bisect_left(ordered, child + _MAX_CHAR, index, end)
+
+    walk(key)
+    return " OR ".join(parts) or None
+
+
+def exclusion_for_term(conn: sqlite3.Connection, term: str, forms: Sequence[str]) -> TermExclusion:
+    """Resolve one term's excluded forms against the unicode61 vocabulary (raises sqlite3.Error)."""
+    key = term.strip().lower()
+    lowered = [form.lower() for form in forms]
+    if len(key) < 3:
+        return TermExclusion(
+            word_expr=_cover_tokens_expr(key, _vocab_tokens(conn, key), lowered),
+            forms_expr=" OR ".join(f"{_escape_fts_literal(form)}*" for form in lowered),
+        )
+    word_key = key.lstrip("$")
+    word_forms = [form.lstrip("$") for form in lowered if form.startswith(key)]
+    rescue = _cover_tokens_expr(word_key, _vocab_tokens(conn, word_key), word_forms) if word_forms else (
+        f"{_escape_fts_literal(word_key)}*"
+    )
+    excluded = " OR ".join(_escape_fts_literal(form) for form in lowered)
+    return TermExclusion(word_expr=rescue, trigram_expr=excluded)
+
+
+def resolve_exclusion_exprs(
+    conn: sqlite3.Connection, exclusions: Mapping[str, Sequence[str]]
+) -> dict[str, TermExclusion]:
+    """Map each term with excluded forms (lower-cased) to its query-time form.
+
+    Returns an empty mapping when the vocabulary cannot be read, so the plan falls back to the historical
+    matching (prefix / substring) instead of failing the search.
+    """
+    result: dict[str, TermExclusion] = {}
+    try:
+        for term, forms in exclusions.items():
+            key = term.strip().lower()
+            if key and forms and key not in result:
+                result[key] = exclusion_for_term(conn, key, forms)
+    except sqlite3.Error as exc:
+        logger.warning("Excluded-form vocabulary lookup failed; using prefix/substring matching: %s", exc)
+        return {}
+    return result
+
+
+def _word_prefix_parts(terms: Iterable[str], exclusions: ExclusionExprs) -> list[str]:
+    """unicode61 MATCH parts for 1-2 character terms: ``"term"*``, or the allowed-token cover of excluded terms."""
+    parts: list[str] = []
+    for term in terms:
+        excl = exclusions.get(term.lower())
+        if excl is None:
+            parts.append(f"{_escape_fts_literal(term)}*")
+        elif excl.word_expr:
+            parts.append(excl.word_expr)
+    return parts
+
+
+def _excluded_trigram_branch(term: str, excl: TermExclusion) -> tuple[str, list[Any]]:
+    """(SQL, params) selecting docs where trigram ``term`` occurs outside every excluded form (see section note):
+    docs with the term and either no excluded form or a rescue token. Measured ~2x cheaper on the real DB than
+    ``"T" NOT (forms)`` OR-ed with a rescue intersection (one fewer IN probe per row)."""
+    rescue = ""
+    if excl.word_expr:
+        rescue = " OR c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)"
+    sql = (
+        "(c.id IN (SELECT rowid FROM contents_fts WHERE contents_fts MATCH ?) "
+        f"AND (c.id NOT IN (SELECT rowid FROM contents_fts WHERE contents_fts MATCH ?){rescue}))"
+    )
+    params: list[Any] = [_escape_fts_literal(term), excl.trigram_expr]
+    if excl.word_expr:
+        params.append(excl.word_expr)
+    return sql, params
+
+
+def _word_prefix_guard(terms: Sequence[str], exclusions: ExclusionExprs) -> tuple[str, list[Any]] | None:
+    """Filter for an OR-set of 1-2 character prefix terms: None when none has excluded forms, else a clause dropping
+    the docs whose only matching tokens are excluded forms. The BM25 MATCH itself stays the plain prefix query, so
+    ranking is unchanged apart from the removed docs (scoring the token cover instead re-weights every token by its
+    own IDF and reordered the real-DB RAG candidates). ``NOT IN (forms NOT allowed)`` keeps the materialized set
+    small: ~10ms cheaper than ``IN (allowed)`` when a broad prefix such as "AI"* is in the same OR-set."""
+    forms = [excl.forms_expr for term in terms if (excl := exclusions.get(term.lower())) and excl.forms_expr]
+    if not forms:
+        return None
+    parts = _word_prefix_parts(terms, exclusions)
+    if not parts:
+        return "0", []
+    bad = f"({' OR '.join(forms)}) NOT ({' OR '.join(parts)})"
+    return "c.id NOT IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)", [bad]
+
+
+def word_prefix_guard(
+    conn: sqlite3.Connection,
+    word_terms: Sequence[str],
+    *,
+    dictionary: SynonymDictionary | None = None,
+) -> tuple[str, list[Any]] | None:
+    """WHERE clause (and params) restricting ``contents_fts_word MATCH <word_terms as prefixes, OR-ed>`` hits to
+    docs where some term occurs outside its excluded forms (``"애플"*`` without ``애플리케이션``); None when no term
+    has excluded forms (query left unchanged). Used by the RAG FTS candidate query."""
+    synonyms = dictionary if dictionary is not None else DEFAULT_DICTIONARY
+    wanted = {term.lower(): forms for term in word_terms if (forms := synonyms.exclusions_for(term))}
+    exclusions = resolve_exclusion_exprs(conn, wanted) if wanted else {}
+    return _word_prefix_guard(word_terms, exclusions)
+
+
 def _whole_word_branch(terms: Iterable[str], exprs: WholeWordExprs) -> tuple[str, str] | None:
     """(SQL, MATCH param) selecting docs that contain any of ``terms`` as a whole word; None if none can match."""
     parts = [expr for term in terms if (expr := exprs.get(term.lower()))]
@@ -146,13 +308,20 @@ def _whole_word_branch(terms: Iterable[str], exprs: WholeWordExprs) -> tuple[str
     return "c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)", " OR ".join(parts)
 
 
-def _whole_word_guard(terms: Sequence[str], exprs: WholeWordExprs) -> tuple[str, list[Any]] | None:
-    """Guard for an OR-set of trigram terms: None when none is whole-word, else a clause that keeps only docs
-    matching a plain term as a substring or a whole-word term as a whole word."""
+def _whole_word_guard(
+    terms: Sequence[str],
+    exprs: WholeWordExprs,
+    exclusions: ExclusionExprs | None = None,
+) -> tuple[str, list[Any]] | None:
+    """Guard for an OR-set of trigram terms: None when none is whole-word or has excluded forms, else a clause that
+    keeps only docs matching a plain term as a substring, a whole-word term as a whole word, or a term with excluded
+    forms outside them."""
+    excl_map: ExclusionExprs = exclusions or {}
     whole = [term for term in terms if term.lower() in exprs]
-    if not whole:
+    excluded = [term for term in terms if term.lower() not in exprs and term.lower() in excl_map]
+    if not whole and not excluded:
         return None
-    substring = [term for term in terms if term.lower() not in exprs]
+    substring = [term for term in terms if term.lower() not in exprs and term.lower() not in excl_map]
     branches: list[str] = []
     params: list[Any] = []
     if substring:
@@ -162,6 +331,10 @@ def _whole_word_guard(terms: Sequence[str], exprs: WholeWordExprs) -> tuple[str,
     if word_branch is not None:
         branches.append(word_branch[0])
         params.append(word_branch[1])
+    for term in excluded:
+        excl_sql, excl_params = _excluded_trigram_branch(term, excl_map[term.lower()])
+        branches.append(excl_sql)
+        params.extend(excl_params)
     if not branches:
         return "0", []
     return "(" + " OR ".join(branches) + ")", params
@@ -186,21 +359,46 @@ def whole_word_guard(
     return _whole_word_guard(trigram_terms, exprs) if exprs else None
 
 
+def dictionary_term_guard(
+    conn: sqlite3.Connection,
+    trigram_terms: Sequence[str],
+    *,
+    dictionary: SynonymDictionary | None = None,
+) -> tuple[str, list[Any]] | None:
+    """Like ``whole_word_guard`` but also enforces excluded forms of trigram terms ("DRAM" not in "dramatically");
+    None when no term needs either (query left unchanged). Used by the RAG FTS candidate query."""
+    synonyms = dictionary if dictionary is not None else DEFAULT_DICTIONARY
+    whole = [term for term in trigram_terms if synonyms.is_whole_word(term)]
+    wanted = {term.lower(): forms for term in trigram_terms if (forms := synonyms.exclusions_for(term))}
+    if not whole and not wanted:
+        return None
+    exprs = resolve_whole_word_exprs(conn, whole) if whole else {}
+    exclusions = resolve_exclusion_exprs(conn, wanted) if wanted else {}
+    if not exprs and not exclusions:
+        return None
+    return _whole_word_guard(trigram_terms, exprs, exclusions)
+
+
 def _classify_query_plan(
     parsed: ParsedQuery,
     whole_word_exprs: WholeWordExprs | None = None,
+    exclusion_exprs: ExclusionExprs | None = None,
 ) -> tuple[Literal["none", "trigram", "unicode61", "mixed"], str | None, list[str], list[Any]]:
     """Build SQL query plan across dual FTS5 indexes with safe fallback for symbol-only short tokens.
 
     ``whole_word_exprs`` (from ``resolve_whole_word_exprs``) restricts those terms to whole-word matches; without
-    it every term matches as before (whole-word terms then degrade to substring matching).
+    it every term matches as before (whole-word terms then degrade to substring matching). ``exclusion_exprs``
+    (from ``resolve_exclusion_exprs``) likewise drops the excluded forms of those terms; without it they match as
+    plain prefixes / substrings.
 
-    Returns (mode, primary_fts_match_expr, extra_where_clauses, extra_params). In "trigram" mode the extra clauses
-    are whole-word guards to AND with the primary MATCH; in "mixed" mode they are the whole filter.
+    Returns (mode, primary_fts_match_expr, extra_where_clauses, extra_params). In "trigram" and "unicode61" mode the
+    extra clauses are whole-word / excluded-form guards to AND with the primary MATCH; in "mixed" mode they are the
+    whole filter.
     """
     if parsed.is_empty:
         return "none", None, [], []
     exprs: WholeWordExprs = whole_word_exprs or {}
+    excl: ExclusionExprs = exclusion_exprs or {}
 
     # Check if every expanded term in every group is eligible for pure trigram (>= 3 chars)
     all_trigram = all(all(len(term) >= 3 for term in group) for group in parsed.token_groups)
@@ -212,7 +410,7 @@ def _classify_query_plan(
         guards: list[str] = []
         guard_params: list[Any] = []
         for group in parsed.token_groups:
-            guard = _whole_word_guard(group, exprs)
+            guard = _whole_word_guard(group, exprs, excl)
             if guard is not None:
                 guards.append(guard[0])
                 guard_params.extend(guard[1])
@@ -228,14 +426,24 @@ def _classify_query_plan(
             "(" + " OR ".join(f"{_escape_fts_literal(term)}*" for term in group) + ")"
             for group in parsed.token_groups
         ]
-        return "unicode61", " AND ".join(group_exprs), [], []
+        # Excluded forms filter the BM25-ranked prefix MATCH instead of replacing it (see _word_prefix_guard).
+        word_guards: list[str] = []
+        word_guard_params: list[Any] = []
+        for group in parsed.token_groups:
+            word_guard = _word_prefix_guard(group, excl)
+            if word_guard is not None:
+                word_guards.append(word_guard[0])
+                word_guard_params.extend(word_guard[1])
+        return "unicode61", " AND ".join(group_exprs), word_guards, word_guard_params
 
     # Mixed mode: combine trigram FTS5, unicode61 prefix FTS5, and LIKE fallback cleanly per OR group.
     clauses: list[str] = []
     params: list[Any] = []
     for group in parsed.token_groups:
-        tri_terms = [term for term in group if len(term) >= 3 and term.lower() not in exprs]
-        whole_terms = [term for term in group if len(term) >= 3 and term.lower() in exprs]
+        long_terms = [term for term in group if len(term) >= 3]
+        tri_terms = [term for term in long_terms if term.lower() not in exprs and term.lower() not in excl]
+        whole_terms = [term for term in long_terms if term.lower() in exprs]
+        excl_terms = [term for term in long_terms if term.lower() not in exprs and term.lower() in excl]
         word_terms = [term for term in group if 0 < len(term) < 3 and _can_use_word_fts(term)]
         like_terms = [term for term in group if 0 < len(term) < 3 and not _can_use_word_fts(term)]
 
@@ -248,17 +456,21 @@ def _classify_query_plan(
         if word_branch is not None:
             or_branches.append(word_branch[0])
             params.append(word_branch[1])
-        if word_terms:
-            expr = " OR ".join(f"{_escape_fts_literal(term)}*" for term in word_terms)
+        for term in excl_terms:
+            excl_sql, excl_params = _excluded_trigram_branch(term, excl[term.lower()])
+            or_branches.append(excl_sql)
+            params.extend(excl_params)
+        word_parts = _word_prefix_parts(word_terms, excl)
+        if word_parts:
             or_branches.append("c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)")
-            params.append(expr)
+            params.append(" OR ".join(word_parts))
         for lterm in like_terms:
             like_sql, like_params = _build_like_clause(lterm)
             or_branches.append(like_sql)
             params.extend(like_params)
 
-        # A group left without branches (only whole-word terms absent from the corpus) matches nothing; dropping
-        # the clause instead would match everything.
+        # A group left without branches (only whole-word / excluded terms absent from the corpus) matches nothing;
+        # dropping the clause instead would match everything.
         clauses.append("(" + " OR ".join(or_branches) + ")" if or_branches else "0")
 
     return "mixed", None, clauses, params
@@ -372,6 +584,22 @@ def _whole_word_pattern(lower_term: str) -> re.Pattern[str]:
     return re.compile(r"(?<![^\W_])" + re.escape(lower_term) + r"(?![a-z])")
 
 
+def _find_outside_excluded(low: str, term: str, forms: Sequence[str]) -> int:
+    """First position of ``term`` in lower-cased ``low`` that is not inside one of the excluded ``forms``; a
+    1-2 character (unicode61 prefix) term must also start a token. -1 when there is none."""
+    token_start = len(term) < 3
+    offsets = [(form, k) for form in forms for k in range(len(form)) if form.startswith(term, k)]
+    pos = low.find(term)
+    while pos != -1:
+        # unicode61 token characters are letters/digits of any script ("_" separates tokens, as in "실적_애플").
+        if not (token_start and pos > 0 and low[pos - 1].isalnum()) and not any(
+            pos >= k and low.startswith(form, pos - k) for form, k in offsets
+        ):
+            return pos
+        pos = low.find(term, pos + 1)
+    return -1
+
+
 def extract_snippet(
     clean_content: str,
     *,
@@ -380,11 +608,13 @@ def extract_snippet(
     terms: tuple[str, ...] = (),
     window: int = 180,
     whole_word_terms: Collection[str] | None = None,
+    exclusions: Mapping[str, Sequence[str]] | None = None,
 ) -> str:
     """Extract a contextual text excerpt centered around the first matching search term.
 
     Terms in ``whole_word_terms`` (default: the dictionary's whole-word terms) are located only as whole words,
-    so an "Intel" snippet centres on "Intel" rather than on an earlier "intelligence".
+    so an "Intel" snippet centres on "Intel" rather than on an earlier "intelligence". Terms in ``exclusions``
+    (default: the dictionary's excluded forms) skip occurrences inside those forms ("애플" in "애플리케이션").
     """
     candidates = [clean_content or "", original_text or "", summary or ""]
 
@@ -395,6 +625,10 @@ def extract_snippet(
         else:
             whole = {t.lower() for t in whole_word_terms}
         patterns = {lt: _whole_word_pattern(lt) for lt in lower_terms if lt in whole}
+        if exclusions is None:
+            excluded = {lt: forms for lt in lower_terms if (forms := DEFAULT_DICTIONARY.exclusions_for(lt))}
+        else:
+            excluded = {t.lower(): tuple(f.lower() for f in forms) for t, forms in exclusions.items() if forms}
         for text in candidates:
             if not text:
                 continue
@@ -404,7 +638,9 @@ def extract_snippet(
             best_len = 0
             for lt in lower_terms:
                 pattern = patterns.get(lt)
-                if pattern is None:
+                if lt in excluded and pattern is None:
+                    pos = _find_outside_excluded(low, lt, excluded[lt])
+                elif pattern is None:
                     pos = low.find(lt)
                 else:
                     found = pattern.search(low)
@@ -605,7 +841,10 @@ class SearchRepository:
             whole_word_exprs = (
                 resolve_whole_word_exprs(conn, sorted(parsed.whole_word_terms)) if parsed.whole_word_terms else None
             )
-            mode, fts_expr, query_clauses, query_params = _classify_query_plan(parsed, whole_word_exprs)
+            exclusion_exprs = resolve_exclusion_exprs(conn, parsed.exclusion_map) if parsed.exclusions else None
+            mode, fts_expr, query_clauses, query_params = _classify_query_plan(
+                parsed, whole_word_exprs, exclusion_exprs
+            )
 
             effective_sort: SortOption = filters.sort or ("latest" if parsed.is_empty else "relevance")
             if parsed.is_empty and effective_sort == "relevance":
@@ -623,8 +862,9 @@ class SearchRepository:
                 score_expr = "bm25(contents_fts, 10.0, 4.0, 1.5, 1.0)"
             elif mode == "unicode61":
                 from_sql = "FROM contents_fts_word JOIN contents c ON c.id = contents_fts_word.rowid"
-                base_query_where = ["contents_fts_word MATCH ?"]
-                base_query_params = [fts_expr]
+                # query_clauses: excluded-form guards narrowing the prefix MATCH (empty for most queries).
+                base_query_where = ["contents_fts_word MATCH ?", *query_clauses]
+                base_query_params = [fts_expr, *query_params]
                 score_expr = "bm25(contents_fts_word, 10.0, 4.0, 1.5, 1.0)"
             else:
                 from_sql = "FROM contents c"
@@ -726,6 +966,7 @@ class SearchRepository:
                         summary=summary,
                         terms=parsed.expanded_terms,
                         whole_word_terms=parsed.whole_word_terms,
+                        exclusions=parsed.exclusion_map,
                     ),
                     "has_summary": bool(summary and summary.strip()),
                     "summary": summary,

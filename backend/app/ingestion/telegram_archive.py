@@ -8,7 +8,7 @@ with the original date (KST) in its first line:
     ↪️ 딘스티커 Dean's Ticker 에서 전달 · 2026.11.03   (a forwarded post)
 
 Rules applied to channels listed in ``TELEGRAM_ARCHIVE_MIGRATIONS``
-(analysis: doc/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md):
+(analysis: doc/analysis/ANALYSIS_TELEGRAM_AETHER_ARCHIVE_DATE_20261205.md):
 
 1. Messages are processed in id order; the migration kept the original chronological order.
 2. A message whose first line is an archive header starts a new archive post dated by that header.

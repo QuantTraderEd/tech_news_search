@@ -178,7 +178,7 @@ def _parse_thinking_level(raw_value: str | None, default: str | None) -> str | N
 # push every 1,536B float16 vector into overflow pages.
 SQLITE_PAGE_SIZES: tuple[int, ...] = (4096, 8192, 16384, 32768, 65536)
 # Default page size for newly created databases and compact_database() (chosen from the I2-2 benchmark
-# on a copy of the 55,913-row production DB, see doc/DEV_PLAN_I2_2_SQLITE_PAGE_SIZE_20261208.md).
+# on a copy of the 55,913-row production DB, see doc/plans/DEV_PLAN_I2_2_SQLITE_PAGE_SIZE_20261208.md).
 DEFAULT_SQLITE_PAGE_SIZE = 16384
 
 
@@ -200,7 +200,7 @@ def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_S
 # -----------------------------------------------------------------------------
 # I1-2 / I1-3: RAG retrieval re-ranking (recency decay + near-duplicate suppression)
 # Defaults were tuned on a copy of the 56,256-row production DB, see
-# doc/DEV_PLAN_I1_2_I1_3_RECENCY_MMR_20261209.md. Every knob is an env var so operators can disable or
+# doc/plans/DEV_PLAN_I1_2_I1_3_RECENCY_MMR_20261209.md. Every knob is an env var so operators can disable or
 # retune either stage without a code change.
 # -----------------------------------------------------------------------------
 DEFAULT_RAG_RECENCY_HALF_LIFE_DAYS = 14.0
@@ -208,12 +208,22 @@ DEFAULT_RAG_RECENCY_WEIGHT = 0.4
 DEFAULT_RAG_DEDUP_SIMILARITY = 0.94
 DEFAULT_RAG_DEDUP_TITLE_SIMILARITY = 0.90
 DEFAULT_RAG_DEDUP_WINDOW_DAYS = 2
+# I1 follow-up (retrieval re-rank): FTS-only candidates whose stored-embedding cosine to the question is more than
+# this margin below the weakest vector candidate are demoted to last-resort fillers,
+# see doc/plans/DEV_PLAN_I1_FOLLOWUP_RETRIEVAL_RERANK_20261209.md.
+DEFAULT_RAG_RELEVANCE_FLOOR_MARGIN = 0.10
 
 # I1-1 phase 2: long-document chunk embeddings (content_chunks),
-# see doc/DEV_PLAN_I1_1_PHASE2_CONTENT_CHUNKS_20261209.md.
+# see doc/plans/DEV_PLAN_I1_1_PHASE2_CONTENT_CHUNKS_20261209.md.
 # Using stored chunk vectors costs nothing (same single query embedding); generating them is paid and never happens
 # unless RAG_CHUNK_EMBED_ON_SYNC=true or the explicit CLI (python -m app.rag.chunks --execute) runs.
 DEFAULT_RAG_CHUNK_SCORE_MARGIN = 0.0
+
+# I1 follow-up (prompt excerpt): when a long body is excerpted (head + gap + keyword/chunk window), let the head run on
+# toward the window by up to this many chars so the lead's figures are not dropped, see
+# doc/plans/DEV_PLAN_I1_FOLLOWUP_PROMPT_EXCERPT_20261209.md. Bodies that are not excerpted are unaffected.
+DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS = 550
+MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS = 1100  # the body budget: the head then always reaches the historical prefix end
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -288,11 +298,18 @@ class Settings:
     # Lower cosine bar for candidates whose normalized title equals a selected doc's (cross-channel reposts).
     rag_dedup_title_similarity: float = DEFAULT_RAG_DEDUP_TITLE_SIMILARITY
     rag_dedup_window_days: int = DEFAULT_RAG_DEDUP_WINDOW_DAYS
+    # I1 follow-up: demote FTS-only candidates whose question cosine (stored embedding) is more than the margin below
+    # the weakest vector candidate behind every other candidate (they only fill slots the pool cannot fill otherwise).
+    rag_relevance_floor_enabled: bool = True
+    rag_relevance_floor_margin: float = DEFAULT_RAG_RELEVANCE_FLOOR_MARGIN
     # I1-1 phase 2: score documents by max(doc cosine, best stored chunk cosine - margin) in vector retrieval.
     rag_chunks_enabled: bool = True
     rag_chunk_score_margin: float = DEFAULT_RAG_CHUNK_SCORE_MARGIN
     # Paid: syncs with embed=true also embed chunks of new/changed long documents.
     rag_chunk_embed_on_sync: bool = False
+    # I1 follow-up: extra head chars of excerpted prompt bodies (0 or disabled = fixed 1,100-char excerpt as before).
+    rag_excerpt_head_extra_enabled: bool = True
+    rag_excerpt_head_extra_chars: int = DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -386,6 +403,7 @@ def get_settings() -> Settings:
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
         **_rag_rerank_settings(),
         **_rag_chunk_settings(),
+        **_rag_excerpt_settings(),
     )
 
 
@@ -419,6 +437,16 @@ def _rag_rerank_settings() -> dict[str, bool | float | int]:
             high=1.0,
         ),
         "rag_dedup_window_days": window,
+        "rag_relevance_floor_enabled": _parse_bool(
+            "RAG_RELEVANCE_FLOOR_ENABLED", env("RAG_RELEVANCE_FLOOR_ENABLED"), True
+        ),
+        "rag_relevance_floor_margin": _parse_float_range(
+            "RAG_RELEVANCE_FLOOR_MARGIN",
+            env("RAG_RELEVANCE_FLOOR_MARGIN"),
+            DEFAULT_RAG_RELEVANCE_FLOOR_MARGIN,
+            low=0.0,
+            high=1.0,
+        ),
     }
 
 
@@ -436,4 +464,21 @@ def _rag_chunk_settings() -> dict[str, bool | float]:
         "rag_chunk_embed_on_sync": _parse_bool(
             "RAG_CHUNK_EMBED_ON_SYNC", os.environ.get("RAG_CHUNK_EMBED_ON_SYNC"), False
         ),
+    }
+
+
+def _rag_excerpt_settings() -> dict[str, bool | int]:
+    """I1 follow-up prompt excerpt knobs (see the block above Settings)."""
+    env = os.environ.get
+    extra = _parse_int(env("RAG_EXCERPT_HEAD_EXTRA_CHARS"), DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS)
+    if not 0 <= extra <= MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS:
+        raise ValueError(
+            f"Unsupported RAG_EXCERPT_HEAD_EXTRA_CHARS '{extra}'. "
+            f"Expected an integer in [0, {MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS}]."
+        )
+    return {
+        "rag_excerpt_head_extra_enabled": _parse_bool(
+            "RAG_EXCERPT_HEAD_EXTRA_ENABLED", env("RAG_EXCERPT_HEAD_EXTRA_ENABLED"), True
+        ),
+        "rag_excerpt_head_extra_chars": extra,
     }

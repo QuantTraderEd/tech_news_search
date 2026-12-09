@@ -94,7 +94,8 @@ def test_shipped_dictionary_loads_and_matches_module_constants() -> None:
     assert reloaded.groups == DEFAULT_DICTIONARY.groups == SYNONYM_GROUPS
     assert len(SYNONYM_GROUPS) >= len(LEGACY_GROUPS) + 60
     raw = json.loads(SYNONYMS_PATH.read_text(encoding="utf-8"))
-    assert raw["version"] == synonyms_module.SUPPORTED_VERSION == 2  # v2 adds "whole_word" (I1-4 follow-up)
+    # v2 adds "whole_word" (I1-4 follow-up), v3 adds "exclude" (I1 follow-up: search dictionary boundaries)
+    assert raw["version"] == synonyms_module.SUPPORTED_VERSION == 3
     assert all(group["category"] in synonyms_module.VALID_CATEGORIES for group in raw["groups"])
 
 
@@ -201,7 +202,7 @@ def test_parse_search_query_accepts_custom_dictionary() -> None:
     [
         ([], "top level must be a JSON object"),
         (_doc(_group("가나다", "ABC"), extra=1), "unknown top-level keys"),
-        (_doc(_group("가나다", "ABC"), version=3), "unsupported version"),
+        (_doc(_group("가나다", "ABC"), version=4), "unsupported version"),
         ({"version": 1, "groups": []}, "non-empty list"),
         (_doc("not-an-object"), "group must be an object"),
         (_doc({"category": "company", "terms": ["가나다", "ABC"], "tags": []}), "unknown keys"),

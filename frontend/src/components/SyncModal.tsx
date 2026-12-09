@@ -403,7 +403,7 @@ function PreviewCard({ result }: { result: SyncResponse }) {
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <span>
             처리 예정 파일이 많습니다({formatNumber(pending)}개). 웹 UI 실행 시 자동으로 분할(페이징) 처리되며 중간 중지·저장을 지원하지만, 대규모 백필은 터미널{' '}
-            <code>scripts/sync_prod.sh</code> / <code>scripts/sync_data.sh</code> 사용이 더 빠릅니다.
+            <code>scripts/sync_prod.sh</code> / <code>scripts/sync_local_db.sh</code> 사용이 더 빠릅니다.
           </span>
         </p>
       )}

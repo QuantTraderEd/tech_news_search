@@ -2,7 +2,7 @@
 #
 # 실행 경로 (firebase.json 이 저장소 루트에 있으므로 항상 프로젝트 루트를 빌드 소스로 사용):
 #   0) 트리거(자동):   trigger-tech-news-search-web — GitHub main 브랜치에 frontend/** 또는 firebase.json 변경이 push 되면 실행
-#                      (리전 asia-northeast3, 빌드 SA sa-pvt-pjt-cloudbuild, doc/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md 11.5 참고)
+#                      (리전 asia-northeast3, 빌드 SA sa-pvt-pjt-cloudbuild, doc/plans/DEV_PLAN_NEWS_SEARCH_WEB_20261204.md 11.5 참고)
 #   1) 프로젝트 루트:  gcloud builds submit --region=asia-northeast3 --config=frontend/cloudbuild.yml \
 #                        --service-account=projects/<PROJECT_ID>/serviceAccounts/sa-pvt-pjt-cloudbuild@<PROJECT_ID>.iam.gserviceaccount.com .
 #
