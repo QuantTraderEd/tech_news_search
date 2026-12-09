@@ -2,6 +2,15 @@
 
 Vector candidates come from the in-memory ``VectorIndexCache`` (I2-1); the per-request SQLite BLOB
 scan remains as the fallback when the cache cannot be used (``:memory:`` DB, disabled, load error).
+
+After fusion the candidate pool is re-ranked in two stages before the final ``top_k`` cut:
+
+1. Recency (I1-2): when the question carries time intent ("최근", "latest", the current month, ...) and the
+   caller set no explicit date range, each RRF score is multiplied by a gentle publication-age factor.
+2. Near-duplicate suppression (I1-3): a thresholded MMR pass defers candidates whose stored embedding is
+   nearly identical (cosine >= threshold, published within a few days) to one already selected, so a
+   story re-reported by several outlets does not fill most of the slots. Without near-duplicates the
+   order is left untouched.
 """
 
 from __future__ import annotations
@@ -9,7 +18,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +84,24 @@ _KOREAN_STOPWORDS = {
     "있나",
     "있어",
     "어떤",
+    # I1-2 time cues: detect_recency_intent() reads them from the raw question, keywords drop them.
+    "최신",
+    "요새",
+    "근래",
+    "근황",
+    "현재",
+    "지금",
+    "오늘",
+    "어제",
+    "금일",
+    "금주",
+    "금월",
+    "이번",
+    "지난",
+    "이번주",
+    "이번달",
+    "지난주",
+    "지난달",
 }
 
 _ENGLISH_STOPWORDS = {
@@ -103,6 +132,15 @@ _ENGLISH_STOPWORDS = {
     "from",
     "by",
     "or",
+    # I1-2 time cues (see detect_recency_intent()).
+    "recently",
+    "currently",
+    "nowadays",
+    "today",
+    "yesterday",
+    "this",
+    "week",
+    "month",
 }
 
 # Longer particles checked first so "에서" strips before "에", "으로" before "로".
@@ -151,10 +189,15 @@ class RetrievedDoc:
     relevant_text: str
     categories: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Plain vector + FTS RRF fusion score (unchanged meaning; the recency factor is reported separately).
     rrf_score: float = 0.0
     vector_score: float | None = None
     fts_rank: int | None = None
     vector_rank: int | None = None
+    # I1-2: multiplier applied to rrf_score for ranking (None when recency re-ranking did not run).
+    recency_factor: float | None = None
+    # I1-3: id of the already-selected near-duplicate when this doc only made it in as a deferred filler.
+    duplicate_of: int | None = None
 
 
 def _strip_korean_particle(token: str) -> str:
@@ -219,6 +262,249 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
     return {}
 
 
+# ----------------------------------------------------------------------------------------------
+# I1-2: recency intent + decay
+# ----------------------------------------------------------------------------------------------
+
+# Publication dates are calendar dates in mixed source time zones; "today" is taken in KST, where users are.
+_KST = timezone(timedelta(hours=9))
+
+# Relative time cues. Korean cues match as substrings so particles ("최근의", "요즘은") still count.
+_KO_RECENCY_RE = re.compile(
+    r"최근|최신|요즘|요새|근래|근황|현황|현재|지금|오늘|어제|금일|금주|금월|이번\s*(?:주|달)|지난\s*(?:주|달)"
+)
+_EN_RECENCY_RE = re.compile(
+    r"\b(?:latest|recent|recently|current|currently|nowadays|today|yesterday|right\s+now|"
+    r"(?:this|last|past)\s+(?:week|month))\b",
+    re.IGNORECASE,
+)
+# Spaced Korean time phrases whose bare second syllable ("주", "달") would otherwise survive as a keyword
+# ("주*" prefix-matches most of the corpus). Particles may follow; "이번 주가" (= stock price) is left alone.
+_TIME_PHRASE_KO_RE = re.compile(
+    r"(?:이번|지난|금)\s+(?:주|달)(?:에|의|는|은|엔|부터|까지|동안|간)?(?![가-힣])"
+)
+# Explicit calendar periods count as time intent only when they resolve to the current or just-finished
+# period ("12월" asked in December, "4Q26" in Q4 2026). Past periods ("3월", "1Q26") and future ones keep
+# pure relevance ranking: boosting the newest documents would work against the question there.
+_MONTH_RE = re.compile(r"(?<!\d)(?:(20\d{2})\s*년\s*)?(1[0-2]|0?[1-9])\s*월")
+_QUARTER_KO_RE = re.compile(r"(?<!\d)(?:(20\d{2})\s*년\s*)?([1-4])\s*분기")
+_QUARTER_EN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:FY)?(?:([1-4])Q|Q([1-4]))(?:\s*'?(20\d{2}|\d{2}))?(?![A-Za-z0-9])", re.IGNORECASE
+)
+# A period that ended at most this many days ago still reads as "recent".
+_RECENT_PERIOD_GRACE_DAYS = 31
+
+
+def kst_today() -> date:
+    """Current calendar date in Korea Standard Time."""
+    return datetime.now(_KST).date()
+
+
+def _resolve_year(raw_year: str | None, period_start_month: int, today: date) -> int:
+    if raw_year:
+        year = int(raw_year)
+        return year + 2000 if year < 100 else year
+    # No year: the latest occurrence that has already started ("12월" asked in January = last December).
+    return today.year if period_start_month <= today.month else today.year - 1
+
+
+def _period_is_recent(start: date, end: date, today: date) -> bool:
+    return start <= today and (today - end).days <= _RECENT_PERIOD_GRACE_DAYS
+
+
+def _month_end(year: int, month: int) -> date:
+    return date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)
+
+
+def _explicit_period_cue(question: str, today: date) -> str | None:
+    for match in _MONTH_RE.finditer(question):
+        month = int(match.group(2))
+        year = _resolve_year(match.group(1), month, today)
+        if _period_is_recent(date(year, month, 1), _month_end(year, month), today):
+            return match.group(0)
+    quarter_matches: list[tuple[str, int, str | None]] = [
+        (m.group(0), int(m.group(2)), m.group(1)) for m in _QUARTER_KO_RE.finditer(question)
+    ]
+    quarter_matches += [
+        (m.group(0), int(m.group(1) or m.group(2)), m.group(3)) for m in _QUARTER_EN_RE.finditer(question)
+    ]
+    for text, quarter, raw_year in quarter_matches:
+        first_month = quarter * 3 - 2
+        year = _resolve_year(raw_year, first_month, today)
+        if _period_is_recent(date(year, first_month, 1), _month_end(year, first_month + 2), today):
+            return text
+    return None
+
+
+def detect_recency_intent(question: str, *, today: date | None = None) -> str | None:
+    """Return the time cue that makes ``question`` ask for recent documents, or None.
+
+    Runs on the raw question, before ``extract_rag_keywords`` drops these cues as stopwords.
+    """
+    text = question or ""
+    for pattern in (_KO_RECENCY_RE, _EN_RECENCY_RE):
+        match = pattern.search(text)
+        if match:
+            return match.group(0)
+    return _explicit_period_cue(text, today or kst_today())
+
+
+def strip_time_phrases(question: str) -> str:
+    """Blank out multi-word time phrases before keyword extraction (single-word cues are stopwords)."""
+    return _TIME_PHRASE_KO_RE.sub(" ", question or "")
+
+
+def _parse_iso_date(raw: Any) -> date | None:
+    if not isinstance(raw, str) or len(raw) < 10:
+        return None
+    try:
+        return date.fromisoformat(raw[:10])
+    except ValueError:
+        return None
+
+
+def recency_factors(
+    published: dict[int, date | None],
+    *,
+    half_life_days: float,
+    weight: float,
+    today: date,
+    eligible: set[int] | None = None,
+) -> dict[int, float]:
+    """Score multipliers ``(1 - weight) + weight / (1 + age / half_life)`` in ``[1 - weight, 1]``.
+
+    Ages count from the newest candidate (capped at ``today``), so a stale snapshot or a topic whose latest
+    coverage is weeks old still prefers its newest documents instead of flattening every bonus. Future
+    dates count as age 0; unknown dates get the floor ``1 - weight``.
+
+    With ``eligible`` only those ids can earn the bonus; the rest get the floor. The retriever passes the
+    vector candidates: an FTS-only hit matched a single (often generic) keyword such as "가격", and letting
+    the newest of those jump ahead would trade relevance for freshness.
+    """
+    known = [d for d in published.values() if d is not None]
+    if not known:
+        return {doc_id: 1.0 for doc_id in published}
+    anchor = min(max(known), today)
+    floor = 1.0 - weight
+    factors: dict[int, float] = {}
+    for doc_id, pub in published.items():
+        if pub is None or (eligible is not None and doc_id not in eligible):
+            factors[doc_id] = floor
+            continue
+        age = max((anchor - pub).days, 0)
+        factors[doc_id] = floor + weight / (1.0 + age / half_life_days)
+    return factors
+
+
+# ----------------------------------------------------------------------------------------------
+# I1-3: near-duplicate suppression (thresholded MMR)
+# ----------------------------------------------------------------------------------------------
+
+
+# Normalized titles shorter than this are too generic ("속보", "source:") to identify a reprint.
+_MIN_DEDUP_TITLE_CHARS = 8
+_TITLE_NORMALIZE_RE = re.compile(r"[^0-9a-z가-힣]+")
+
+
+def normalize_title(title: str | None) -> str | None:
+    """Lower-cased title without emoji, brackets, spaces or punctuation; None when too short to compare."""
+    norm = _TITLE_NORMALIZE_RE.sub("", (title or "").lower())
+    return norm if len(norm) >= _MIN_DEDUP_TITLE_CHARS else None
+
+
+def select_diverse(
+    ranked_ids: Sequence[int],
+    vectors: dict[int, np.ndarray],
+    published: dict[int, date | None],
+    *,
+    top_k: int,
+    similarity: float,
+    window_days: int,
+    titles: dict[int, str | None] | None = None,
+    title_similarity: float = 1.0,
+) -> tuple[list[int], dict[int, int]]:
+    """Greedy MMR with a step redundancy penalty: pick ``top_k`` ids in ranked order, deferring near-duplicates.
+
+    A candidate is a near-duplicate of an already selected doc when their publication dates are at most
+    ``window_days`` apart (the date guard keeps recurring same-template posts such as quarterly results or
+    daily market wraps apart) and their stored (unit) embeddings have cosine >= ``similarity``, or cosine
+    >= ``title_similarity`` with the same ``normalize_title`` of the raw ``titles`` (reposts of one article
+    across channels often embed at only 0.90-0.94 because of channel prefixes or trimmed bodies). Deferred
+    candidates only fill slots left over once the pool runs out of distinct ones, in their original order.
+    Docs without a usable vector are never treated as duplicates, so with no near-duplicates the result is
+    exactly ``ranked_ids[:top_k]``.
+
+    Returns ``(selected_ids, duplicate_of)`` where ``duplicate_of`` maps each deferred id that still made it
+    into the selection to the selected doc it duplicates.
+    """
+    k = max(int(top_k), 0)
+    if k == 0:
+        return [], {}
+
+    # Compare only vectors that share the dominant dimension (mixed-model leftovers are rare).
+    dims: dict[int, int] = {}
+    for doc_id in ranked_ids:
+        vec = vectors.get(doc_id)
+        if vec is not None:
+            dims[int(vec.shape[0])] = dims.get(int(vec.shape[0]), 0) + 1
+    if not dims:
+        return list(ranked_ids[:k]), {}
+    dim = max(dims, key=lambda d: dims[d])
+
+    # Selected docs that have a comparable vector, kept as a small dense matrix + day ordinals (NaN = unknown).
+    sel_matrix = np.empty((k, dim), dtype=np.float32)
+    sel_days = np.empty(k, dtype=np.float64)
+    sel_ids: list[int] = []
+    sel_titles: list[str | None] = []
+    raw_titles = titles or {}
+    norm_cache: dict[int, str | None] = {}
+
+    def title_of(doc_id: int) -> str | None:  # normalize lazily: only visited candidates need it
+        if doc_id not in norm_cache:
+            norm_cache[doc_id] = normalize_title(raw_titles.get(doc_id))
+        return norm_cache[doc_id]
+
+    selected: list[int] = []
+    deferred: list[tuple[int, int]] = []
+    for doc_id in ranked_ids:
+        if len(selected) >= k:
+            break
+        vec = vectors.get(doc_id)
+        if vec is None or vec.shape[0] != dim:
+            selected.append(doc_id)
+            continue
+        pub = published.get(doc_id)
+        day = float(pub.toordinal()) if pub is not None else float("nan")
+        n = len(sel_ids)
+        if n and day == day:
+            # einsum keeps these tiny products off multi-threaded BLAS: right after the full vector scan a
+            # pool-wide Gram matmul cost 5-15 ms per request in measurements; this whole loop takes ~0.4 ms.
+            sims = np.einsum("ij,j->i", sel_matrix[:n], vec)
+            in_window = np.abs(sel_days[:n] - day) <= window_days  # NaN days compare False
+            if in_window.any():
+                is_dup = sims >= similarity
+                title = title_of(doc_id) if raw_titles else None
+                if title is not None:
+                    same_title = np.fromiter((t == title for t in sel_titles), dtype=bool, count=n)
+                    is_dup |= same_title & (sims >= title_similarity)
+                is_dup &= in_window
+                if is_dup.any():
+                    best = int(np.argmax(np.where(is_dup, sims, -np.inf)))
+                    deferred.append((doc_id, sel_ids[best]))
+                    continue
+        sel_matrix[n] = vec
+        sel_days[n] = day
+        sel_ids.append(doc_id)
+        sel_titles.append(title_of(doc_id) if raw_titles else None)
+        selected.append(doc_id)
+
+    duplicate_of: dict[int, int] = {}
+    for doc_id, dup_of in deferred[: k - len(selected)]:
+        selected.append(doc_id)
+        duplicate_of[doc_id] = dup_of
+    return selected, duplicate_of
+
+
 class HybridRetriever:
     """Combines float16 embedding cosine similarity with dual-FTS5 BM25 using RRF."""
 
@@ -231,11 +517,13 @@ class HybridRetriever:
         rrf_k: int = 60,
         cache_enabled: bool = True,
         vector_cache: VectorIndexCache | None = None,
+        today_fn: Callable[[], date] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.db_path = db_path if db_path is not None else self.settings.db_path
         self.embedder = embedder or GeminiEmbedder(settings=self.settings)
         self.rrf_k = rrf_k
+        self.today_fn = today_fn or kst_today
         self.vector_cache = vector_cache or VectorIndexCache(
             self.db_path,
             enabled=cache_enabled,
@@ -394,6 +682,43 @@ class HybridRetriever:
 
         return [(doc_ids[int(i)], float(scores[int(i)])) for i in top_idx]
 
+    def _candidate_meta(
+        self, conn: Any, ids: Sequence[int]
+    ) -> tuple[dict[int, date | None], dict[int, str | None]]:
+        """Publication dates and raw titles of the whole candidate pool (one keyed lookup)."""
+        placeholders = ", ".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT id, published_date, title FROM contents WHERE id IN ({placeholders})", list(ids)
+        ).fetchall()
+        dates = {int(row["id"]): _parse_iso_date(row["published_date"]) for row in rows}
+        titles = {int(row["id"]): row["title"] for row in rows}
+        return {doc_id: dates.get(doc_id) for doc_id in ids}, titles
+
+    def _candidate_vectors(self, conn: Any, ids: Sequence[int]) -> dict[int, np.ndarray]:
+        """Stored embeddings of the candidate pool: in-memory index first, else a small keyed SQL read."""
+        try:
+            cached = self.vector_cache.get_vectors(ids)
+        except Exception as exc:  # the cache is an optimisation; never fail retrieval over it
+            logger.warning("Vector cache lookup failed; reading candidate embeddings from SQLite: %s", exc)
+            cached = None
+        if cached is not None:
+            return cached
+        placeholders = ", ".join("?" for _ in ids)
+        rows = conn.execute(
+            f"""
+            SELECT content_id, dimensions, embedding
+            FROM content_embeddings
+            WHERE content_id IN ({placeholders})
+            """,
+            list(ids),
+        ).fetchall()
+        vectors: dict[int, np.ndarray] = {}
+        for row in rows:
+            blob, dim = row["embedding"], int(row["dimensions"] or 0)
+            if blob is not None and dim > 0 and len(blob) == dim * 2:
+                vectors[int(row["content_id"])] = np.frombuffer(bytes(blob), dtype=np.float16).astype(np.float32)
+        return vectors
+
     def retrieve(
         self,
         question: str,
@@ -403,8 +728,14 @@ class HybridRetriever:
         candidate_pool: int = 40,
         vector_weight: float = 1.15,
         fts_weight: float = 1.0,
+        recency: bool | None = None,
+        dedup: bool | None = None,
     ) -> tuple[list[RetrievedDoc], list[str]]:
         """Retrieve Top-K relevant documents via hybrid Vector + FTS5 RRF fusion.
+
+        ``recency`` / ``dedup`` override the ``RAG_RECENCY_ENABLED`` / ``RAG_DEDUP_ENABLED`` settings for
+        this call (None = use settings). Recency additionally requires time intent in the question and
+        no explicit ``date_from`` / ``date_to`` filter: an explicit range is the user's own time scope.
 
         Returns (retrieved_docs, expanded_keywords).
         """
@@ -413,7 +744,19 @@ class HybridRetriever:
             return [], []
 
         effective_filters = filters or SearchFilters()
-        _, expanded_keywords = extract_rag_keywords(cleaned_q)
+        settings = self.settings
+        recency_on = settings.rag_recency_enabled if recency is None else recency
+        dedup_on = settings.rag_dedup_enabled if dedup is None else dedup
+        today = self.today_fn()
+        # Detect time intent on the raw question: extract_rag_keywords() drops these cues as stopwords.
+        recency_cue = (
+            detect_recency_intent(cleaned_q, today=today)
+            if recency_on
+            and settings.rag_recency_weight > 0
+            and not (effective_filters.date_from or effective_filters.date_to)
+            else None
+        )
+        _, expanded_keywords = extract_rag_keywords(strip_time_phrases(cleaned_q))
         filter_where, filter_params = _build_source_where(
             effective_filters, apply_source_type_filter=True
         )
@@ -442,14 +785,53 @@ class HybridRetriever:
                 fts_rank_map[doc_id] = rank
                 rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + fts_weight / (self.rrf_k + rank)
 
-            sorted_ids = [
+            limit = max(int(top_k), 1)
+            pool_ids = list(rrf_scores)
+            published: dict[int, date | None] = {}
+            titles: dict[int, str | None] = {}
+            if recency_cue is not None or dedup_on:
+                published, titles = self._candidate_meta(conn, pool_ids)
+
+            factors: dict[int, float] = {}
+            if recency_cue is not None:
+                factors = recency_factors(
+                    published,
+                    half_life_days=settings.rag_recency_half_life_days,
+                    weight=settings.rag_recency_weight,
+                    today=today,
+                    # FTS-only hits earn no freshness credit while vector evidence exists (FTS-only mode: all do).
+                    eligible=set(vec_score_map) if vec_score_map else None,
+                )
+            ranked_ids = [
                 doc_id
                 for doc_id, _ in sorted(
                     rrf_scores.items(),
-                    key=lambda item: (item[1], vec_score_map.get(item[0], -1.0)),
+                    key=lambda item: (item[1] * factors.get(item[0], 1.0), vec_score_map.get(item[0], -1.0)),
                     reverse=True,
-                )[: max(int(top_k), 1)]
+                )
             ]
+
+            duplicate_of: dict[int, int] = {}
+            if dedup_on and len(ranked_ids) > 1:
+                sorted_ids, duplicate_of = select_diverse(
+                    ranked_ids,
+                    self._candidate_vectors(conn, ranked_ids),
+                    published,
+                    top_k=limit,
+                    similarity=settings.rag_dedup_similarity,
+                    window_days=settings.rag_dedup_window_days,
+                    titles=titles,
+                    title_similarity=settings.rag_dedup_title_similarity,
+                )
+            else:
+                sorted_ids = ranked_ids[:limit]
+            if recency_cue is not None or duplicate_of:
+                logger.debug(
+                    "RAG re-rank: recency_cue=%r deferred_duplicates=%d pool=%d",
+                    recency_cue,
+                    len(duplicate_of),
+                    len(ranked_ids),
+                )
 
             placeholders = ", ".join("?" for _ in sorted_ids)
             rows_by_id = {
@@ -501,6 +883,8 @@ class HybridRetriever:
                     ),
                     fts_rank=fts_rank_map.get(doc_id),
                     vector_rank=vec_rank_map.get(doc_id),
+                    recency_factor=(round(factors[doc_id], 4) if doc_id in factors else None),
+                    duplicate_of=duplicate_of.get(doc_id),
                 )
             )
 
