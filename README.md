@@ -327,6 +327,7 @@ scripts/pull_prod_db.sh --output /tmp/prod.db -y  # 로컬 DB는 두고 다른 �
 - 교체 뒤 `PRAGMA quick_check`로 무결성을 확인하고, 교체 전·후 건수(전체·유형별·임베딩)를 출력합니다. 약 290MB 압축본 기준 20초 안팎이 걸립니다.
 - 반대 방향(로컬 → 운영 스냅샷 업로드)은 개발 계획서 11.2를 참고하세요. 운영 스냅샷을 로컬 DB로 덮어쓰면 운영에서만 동기화한 내용이 사라집니다.
 - **스냅샷 업로드 방식**: 서버는 동기화 뒤 스냅샷을 올릴 때 DB와 같은 크기의 백업 사본을 만들지 않고, 읽기 트랜잭션 하나 안에서 SQLite `sqlite_dbpage`로 모든 페이지를 읽어 압축기에 바로 넘깁니다(`method=dbpage`). Cloud Run의 `/tmp`는 메모리라 업로드 순간 사용량이 DB의 약 2.6배에서 1.6배로 줄고, 결과물은 이전 방식과 같습니다(1번 페이지 머리말 카운터만 다름). `sqlite_dbpage`가 없는 SQLite(예: Ubuntu 시스템 3.45 기반 로컬 `.venv`)나 `SNAPSHOT_DIRECT_COMPRESS_ENABLED=false`에서는 이전 방식(백업 사본 → 압축, `method=backup`)으로, 페이지 크기 재작성이 필요하면 `VACUUM INTO` 사본(`method=vacuum_into`)으로 올립니다. 기동 로그 `SQLite <버전>, sqlite_dbpage=True|False`와 업로드 로그의 `method=`로 확인합니다.
+- **스냅샷 내려받기 방식**: 서버 기동(콜드스타트)과 동기화 전 리로드, `pull_prod_db.sh`는 압축본을 파일로 저장하지 않고, 받는 바이트를 바로 풀어 DB 임시 파일에 씁니다(`method=stream`). Cloud Run의 `/tmp` 최고 사용량이 기동 때 DB의 약 1.6배에서 1.0배로, 리로드 때 약 2.6배에서 2.0배로 줄어듭니다. 임시 파일이 DB를 교체하기 전에 (1) 받은 압축 바이트 수가 객체 크기와 같은지, (2) 받은 바이트의 crc32c가 객체 메타데이터와 같은지(끊긴 뒤 이어 받은 경우에도), (3) 압축 스트림이 끝 표시에서 정확히 끝났는지, (4) 복원 파일의 SQLite 머리말(페이지 크기·페이지 수)이 맞는지 확인하고, 하나라도 어긋나면 기존 DB·마커를 그대로 둔 채 실패합니다. `SNAPSHOT_STREAM_DOWNLOAD_ENABLED=false`면 이전 방식(압축본 파일 → 압축 해제, `method=file`)입니다. 복원 로그 `Restored snapshot generation … method=stream|file, <초>s)`로 확인합니다.
 
 ### 4.7 로컬 DB 페이지 크기 전환·단편화 해소 (`scripts/optimize_db.sh`)
 

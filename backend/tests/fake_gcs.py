@@ -7,18 +7,39 @@ Mirrors the GCS semantics the snapshot generation lock relies on:
 - ``bucket.get_blob(name)`` / ``list_blobs()`` return handles pinned to the current version's metadata;
 - ``upload_from_filename(..., if_generation_match=g)`` raises ``PreconditionFailed`` (HTTP 412) unless the
   live generation equals ``g`` (``0`` = object must not exist), then updates the handle's generation.
+- ``crc32c`` metadata uses the real encoding (base64 of the big-endian CRC32C); ``download_to_file`` writes the
+  object into the given file object in 8,192-byte chunks, like the real client's single-GET download (I5-8).
+
+Download fault injection (bucket attributes, for the streamed snapshot restore tests):
+- ``download_chunks(data) -> chunks``: replaces the chunk list download_to_file writes (truncate, repeat, flip);
+- ``download_error``: raised after every chunk was written (mimics the library's ``DataCorruption``);
+- ``during_download(name)``: called after the first chunk was written (download_to_filename: after the file is
+  written), so tests can look at the temp files that exist mid-download.
 """
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import IO, Callable, Iterable
 
+import google_crc32c
 from google.api_core.exceptions import NotFound, PreconditionFailed
+
+DOWNLOAD_CHUNK_BYTES = 8192  # google-cloud-storage _SINGLE_GET_CHUNK_SIZE
+
+
+def crc32c_b64(data: bytes) -> str:
+    """CRC32C in GCS metadata / x-goog-hash encoding."""
+    return base64.b64encode(google_crc32c.Checksum(data).digest()).decode("ascii")
+
+
+def split_chunks(data: bytes, size: int = DOWNLOAD_CHUNK_BYTES) -> list[bytes]:
+    return [data[i : i + size] for i in range(0, len(data), size)]
 
 
 @dataclass
@@ -27,6 +48,7 @@ class _Version:
     generation: int
     md5_hash: str
     updated: dt.datetime
+    crc32c: str | None = None
     downloads: int = 0
 
 
@@ -52,6 +74,10 @@ class FakeGcsBlob:
     @property
     def size(self) -> int | None:
         return None if self._version is None else len(self._version.data)
+
+    @property
+    def crc32c(self) -> str | None:
+        return None if self._version is None else self._version.crc32c
 
     @property
     def updated(self) -> dt.datetime | None:
@@ -85,6 +111,20 @@ class FakeGcsBlob:
 
     def download_to_filename(self, filename: str) -> None:
         Path(filename).write_bytes(self._read())
+        if self._bucket.during_download is not None:
+            self._bucket.during_download(self.name)
+
+    def download_to_file(self, file_obj: IO[bytes], **kwargs: object) -> None:
+        bucket = self._bucket
+        bucket.download_to_file_calls.append((self.name, file_obj, dict(kwargs)))
+        data = self._read()
+        chunks = list(bucket.download_chunks(data)) if bucket.download_chunks is not None else split_chunks(data)
+        for i, chunk in enumerate(chunks):
+            file_obj.write(chunk)
+            if i == 0 and bucket.during_download is not None:
+                bucket.during_download(self.name)
+        if bucket.download_error is not None:
+            raise bucket.download_error
 
     def upload_from_filename(self, filename: str, *, if_generation_match: int | None = None) -> None:
         self._bucket.upload_calls.append((self.name, if_generation_match))
@@ -109,6 +149,11 @@ class FakeGcsBucket:
         self.download_calls: list[str] = []
         # Called at the start of every upload: lets tests inject a concurrent external write.
         self.before_upload: Callable[[str], None] | None = None
+        # Download fault injection / observation (see module docstring).
+        self.download_chunks: Callable[[bytes], Iterable[bytes]] | None = None
+        self.download_error: BaseException | None = None
+        self.during_download: Callable[[str], None] | None = None
+        self.download_to_file_calls: list[tuple[str, object, dict[str, object]]] = []
 
     def _write(self, name: str, data: bytes, md5_hash: str | None = None) -> _Version:
         generation = self._last_generation.get(name, 0) + 1
@@ -118,6 +163,7 @@ class FakeGcsBucket:
             generation=generation,
             md5_hash=md5_hash or hashlib.md5(data).hexdigest(),
             updated=dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=generation),
+            crc32c=crc32c_b64(data),
         )
         self.objects[name] = version
         return version

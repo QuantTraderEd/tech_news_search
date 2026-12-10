@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import gzip
 import json
@@ -9,13 +10,16 @@ import logging
 import os
 import shutil
 import sqlite3
+import struct
 import tempfile
 import time
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
+import google_crc32c
 import zstandard as zstd
 
 from app.config import Settings, get_settings
@@ -46,9 +50,26 @@ UPLOAD_METHOD_DBPAGE = "dbpage"  # pages streamed straight into the compressor, 
 UPLOAD_METHOD_BACKUP = "backup"  # online backup API staging copy, then compressed
 UPLOAD_METHOD_VACUUM_INTO = "vacuum_into"  # VACUUM INTO staging copy at the target page size (I2-2), then compressed
 
+# SnapshotStatus.method values of download_snapshot (how the restored DB file was produced, I5-8).
+DOWNLOAD_METHOD_STREAM = "stream"  # GCS bytes decompressed on the fly into the temp DB file (no compressed temp file)
+DOWNLOAD_METHOD_FILE = "file"  # compressed temp file first, then decompress_file (pre-I5-8)
+
+_GZIP_MAX_OUT_BYTES = 1024 * 1024  # cap on one zlib decompress() output while streaming a gzip snapshot
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_SQLITE_HEADER_BYTES = 100
+
 
 class SnapshotStreamError(RuntimeError):
     """Raised when the sqlite_dbpage page stream is not a gap-free, full-size copy of the database (no upload)."""
+
+
+class SnapshotDownloadError(RuntimeError):
+    """A streamed snapshot restore failed decompression or an integrity check; nothing was restored.
+
+    Deliberately not a ConnectionError/OSError subclass: google-cloud-storage retries (resumes with a Range
+    request) on ConnectionError, and a sink that already consumed part of a chunk would then receive those
+    bytes twice. Not a ValueError either, so the sync API does not turn a failed reload into HTTP 422.
+    """
 
 
 class SnapshotConflictError(RuntimeError):
@@ -80,7 +101,7 @@ class SnapshotStatus:
     previous_generation: int | None = None  # Base generation before a refresh/reload
     page_size: int | None = None  # SQLite page size of the uploaded snapshot file
     compacted: bool = False  # True when the snapshot was rebuilt with VACUUM INTO (I2-2)
-    method: str | None = None  # Upload only: "dbpage" | "backup" | "vacuum_into" (I5-4)
+    method: str | None = None  # Upload: dbpage|backup|vacuum_into (I5-4); download: stream|file (I5-8)
 
 
 def snapshot_marker_path(db_path: Path) -> Path:
@@ -287,6 +308,158 @@ def _remove_wal_sidecars(db_path: Path) -> None:
             sidecar.unlink()
 
 
+class _DecompressingSink:
+    """Write-only, non-seekable target for blob.download_to_file(): decompresses into dst as bytes arrive (I5-8).
+
+    The compressed snapshot is never stored. Rules that keep google-cloud-storage's resumable download exact:
+    - every exception raised by write() is a SnapshotDownloadError (not retriable by the library), so a chunk that
+      was partly consumed is never re-sent into the sink;
+    - after one failure every later write() fails too;
+    - compressed_bytes and the crc32c cover exactly the chunks write() accepted, i.e. what the library counts as
+      downloaded and resumes after.
+    There is deliberately no seek()/tell()/fileno(): a decompressive-transcoding response (which the library can
+    only resume by seeking back to 0) fails at once instead of being decoded twice.
+    """
+
+    def __init__(self, dst: BinaryIO, compression: str) -> None:
+        if compression == "zstd":
+            self._dec: Any = zstd.ZstdDecompressor().decompressobj()
+        elif compression == "gzip":
+            self._dec = zlib.decompressobj(wbits=31)  # one gzip member, as compress_file / _open_compressed_sink write
+        elif compression == "none":
+            self._dec = None
+        else:
+            raise ValueError(f"Unsupported snapshot compression: {compression}")
+        self._dst = dst
+        self.compression = compression
+        self.compressed_bytes = 0
+        self.raw_bytes = 0
+        self._crc = google_crc32c.Checksum()
+        self._error: BaseException | None = None
+
+    def write(self, data: Any) -> int:
+        if self._error is not None:
+            raise SnapshotDownloadError(f"snapshot stream already failed: {self._error!r}")
+        size = len(data)
+        if not size:
+            return 0
+        try:
+            if self.compression == "zstd":
+                self._write_zstd(data)
+            elif self.compression == "gzip":
+                self._write_gzip(bytes(data))
+            else:
+                self._emit(data)
+        except SnapshotDownloadError as exc:
+            self._error = exc
+            raise
+        except Exception as exc:  # zstd.ZstdError, zlib.error, OSError (ENOSPC, EPIPE, ...), ...
+            self._error = exc
+            raise SnapshotDownloadError(f"snapshot decompression failed: {type(exc).__name__}: {exc}") from exc
+        self._crc.update(bytes(data))
+        self.compressed_bytes += size
+        return size
+
+    def _write_zstd(self, data: Any) -> None:
+        if self._dec.eof:
+            raise SnapshotDownloadError("bytes after the end of the zstd frame")
+        self._emit(self._dec.decompress(data))
+        if self._dec.eof and self._dec.unused_data:
+            raise SnapshotDownloadError("bytes after the end of the zstd frame")
+
+    def _write_gzip(self, chunk: bytes) -> None:
+        if self._dec.eof:
+            raise SnapshotDownloadError("bytes after the end of the gzip member")
+        while True:
+            out = self._dec.decompress(chunk, _GZIP_MAX_OUT_BYTES)
+            self._emit(out)
+            chunk = self._dec.unconsumed_tail
+            if self._dec.eof:
+                if chunk or self._dec.unused_data:
+                    raise SnapshotDownloadError("bytes after the end of the gzip member")
+                return
+            if not chunk and len(out) < _GZIP_MAX_OUT_BYTES:
+                return  # input consumed and no output left pending
+
+    def _emit(self, out: Any) -> None:
+        if out:
+            self._dst.write(out)
+            self.raw_bytes += len(out)
+
+    @property
+    def crc32c(self) -> str:
+        """crc32c of the accepted compressed bytes, encoded like GCS object metadata (base64 of big-endian 4 bytes)."""
+        return base64.b64encode(self._crc.digest()).decode("ascii")
+
+    def finish(self) -> None:
+        """Require the compressed stream to have ended exactly at its end marker, then flush dst."""
+        if self._error is not None:
+            raise SnapshotDownloadError(f"snapshot stream failed: {self._error!r}")
+        if self.compression == "zstd":
+            if not self._dec.eof:
+                raise SnapshotDownloadError("zstd frame incomplete (the stream ended before the end of the frame)")
+            if self._dec.unused_data:
+                raise SnapshotDownloadError("bytes after the end of the zstd frame")
+        elif self.compression == "gzip" and not self._dec.eof:
+            raise SnapshotDownloadError("gzip member incomplete (the stream ended before the end of the member)")
+        try:
+            self._dst.flush()
+        except OSError as exc:
+            raise SnapshotDownloadError(f"could not write the restored snapshot: {exc}") from exc
+
+
+def _check_streamed_download(
+    sink: _DecompressingSink, expected_size: Any, expected_crc32c: str | None, gcs_uri: str
+) -> None:
+    """Compare what the sink accepted with the object metadata captured before the download started.
+
+    The library verifies crc32c only when the whole object arrived in one 200 response; after a resumed (206)
+    download it checks nothing, so this check is what catches a corrupted resumed response.
+    """
+    if expected_size is not None and sink.compressed_bytes != int(expected_size):
+        raise SnapshotDownloadError(
+            f"received {sink.compressed_bytes} compressed bytes, object size is {int(expected_size)} ({gcs_uri})"
+        )
+    if expected_crc32c:
+        if sink.crc32c != expected_crc32c:
+            raise SnapshotDownloadError(
+                f"crc32c mismatch: received {sink.crc32c}, object metadata {expected_crc32c} ({gcs_uri})"
+            )
+    else:
+        logger.warning(
+            "GCS snapshot %s metadata has no crc32c; streamed download checked by size and stream end only.",
+            gcs_uri,
+        )
+
+
+def _verify_restored_sqlite_file(path: Path) -> int:
+    """Cheap structural check of a restored temp file before it replaces the DB. Returns its page size.
+
+    Only ever called on the private temp file, never on the live DB: opening and closing a descriptor of a file
+    SQLite has open in this process would drop SQLite's POSIX locks on it.
+    """
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        header = fh.read(_SQLITE_HEADER_BYTES)
+    if len(header) < _SQLITE_HEADER_BYTES or header[:16] != _SQLITE_MAGIC:
+        raise SnapshotDownloadError(f"restored snapshot is not an SQLite database ({size} bytes)")
+    page_size = struct.unpack(">H", header[16:18])[0]
+    page_size = 65536 if page_size == 1 else page_size
+    if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
+        raise SnapshotDownloadError(f"restored snapshot has an invalid SQLite page size {page_size}")
+    if size < page_size or size % page_size:
+        raise SnapshotDownloadError(f"restored snapshot size {size} is not a whole number of {page_size}-byte pages")
+    change_counter, page_count = struct.unpack(">II", header[24:32])
+    version_valid_for = struct.unpack(">I", header[92:96])[0]
+    # The in-header page count is authoritative only when it is non-zero and the change counter matches
+    # version-valid-for (always true for files written by SQLite >= 3.7.0).
+    if page_count > 0 and change_counter == version_valid_for and page_count * page_size != size:
+        raise SnapshotDownloadError(
+            f"restored snapshot size {size} != {page_count} pages x {page_size} bytes (SQLite header)"
+        )
+    return page_size
+
+
 class SnapshotManager:
     """Manages downloading and uploading compressed SQLite snapshots to GCS."""
 
@@ -422,7 +595,18 @@ class SnapshotManager:
         )
 
     def download_snapshot(self, *, force: bool = False) -> SnapshotStatus:
-        """Download and atomically restore the compressed SQLite snapshot to db_path."""
+        """Download and atomically restore the compressed SQLite snapshot to db_path.
+
+        How the restored file is produced (SnapshotStatus.method):
+        - "stream" (default, I5-8): blob.download_to_file() feeds a _DecompressingSink that decompresses straight
+          into the temp DB file, so no compressed temp file exists (/tmp peak: one DB size on a cold start, old +
+          new DB on a reload). Before the temp file replaces the DB, four checks must pass: the received byte
+          count and crc32c equal the object metadata captured before the download, the compressed stream ended
+          exactly at its end marker, and the file has a consistent SQLite header.
+        - "file" (SNAPSHOT_STREAM_DOWNLOAD_ENABLED=false): the compressed object is first saved to a temp file
+          and then decompressed (pre-I5-8 behaviour).
+        Any failure leaves the DB file, its WAL sidecars and the marker untouched and removes the temp files.
+        """
         if not force and not self.settings.is_cloud_run_snapshot_mode:
             return SnapshotStatus(
                 action="skipped_local_mode",
@@ -449,27 +633,49 @@ class SnapshotManager:
             )
 
         compression = _detect_compression(self.settings.gcs_snapshot_blob)
+        method = DOWNLOAD_METHOD_STREAM if self.settings.snapshot_stream_download_enabled else DOWNLOAD_METHOD_FILE
+        # Capture the expected values BEFORE downloading: download_to_file()/download_to_filename() overwrite
+        # blob.crc32c / generation / etag from the last response's headers.
+        generation = _coerce_generation(getattr(blob, "generation", None))
+        expected_size = getattr(blob, "size", None)
+        expected_crc32c = getattr(blob, "crc32c", None)
+        started = time.perf_counter()
         download_tmp: Path | None = None
         restored_tmp: Path | None = None
 
         try:
-            with tempfile.NamedTemporaryFile(
-                dir=db_path.parent,
-                prefix=".snapshot_dl_",
-                delete=False,
-            ) as dl_f:
-                download_tmp = Path(dl_f.name)
+            logger.info("Downloading GCS snapshot %s -> %s (method=%s)", self.gcs_uri, db_path, method)
+            if method == DOWNLOAD_METHOD_STREAM:
+                with tempfile.NamedTemporaryFile(
+                    dir=db_path.parent,
+                    prefix=".snapshot_db_",
+                    delete=False,
+                ) as db_f:
+                    restored_tmp = Path(db_f.name)
+                    sink = _DecompressingSink(db_f, compression)
+                    # No arguments: same checksum="auto" / DEFAULT_RETRY defaults as download_to_filename.
+                    blob.download_to_file(sink)
+                    _check_streamed_download(sink, expected_size, expected_crc32c, self.gcs_uri)
+                    sink.finish()
+                _verify_restored_sqlite_file(restored_tmp)
+                raw_bytes, compressed_bytes = restored_tmp.stat().st_size, sink.compressed_bytes
+            else:
+                with tempfile.NamedTemporaryFile(
+                    dir=db_path.parent,
+                    prefix=".snapshot_dl_",
+                    delete=False,
+                ) as dl_f:
+                    download_tmp = Path(dl_f.name)
 
-            with tempfile.NamedTemporaryFile(
-                dir=db_path.parent,
-                prefix=".snapshot_db_",
-                delete=False,
-            ) as db_f:
-                restored_tmp = Path(db_f.name)
+                with tempfile.NamedTemporaryFile(
+                    dir=db_path.parent,
+                    prefix=".snapshot_db_",
+                    delete=False,
+                ) as db_f:
+                    restored_tmp = Path(db_f.name)
 
-            logger.info("Downloading GCS snapshot %s -> %s", self.gcs_uri, db_path)
-            blob.download_to_filename(str(download_tmp))
-            raw_bytes, compressed_bytes = decompress_file(download_tmp, restored_tmp, compression)
+                blob.download_to_filename(str(download_tmp))
+                raw_bytes, compressed_bytes = decompress_file(download_tmp, restored_tmp, compression)
 
             _remove_wal_sidecars(db_path)
             os.replace(restored_tmp, db_path)
@@ -477,13 +683,14 @@ class SnapshotManager:
 
             # Ensure newer tables/indexes/triggers are present without losing restored data.
             init_db(db_path, settings=self.settings)
-            generation = _coerce_generation(getattr(blob, "generation", None))
             self._record(generation=generation, action="restored", blob=blob)
             logger.info(
-                "Restored snapshot generation %s (%d compressed -> %d raw bytes) to %s",
+                "Restored snapshot generation %s (%d compressed -> %d raw bytes, method=%s, %.1fs) to %s",
                 generation,
                 compressed_bytes,
                 raw_bytes,
+                method,
+                time.perf_counter() - started,
                 db_path,
             )
             return SnapshotStatus(
@@ -494,6 +701,7 @@ class SnapshotManager:
                 raw_bytes=raw_bytes,
                 compressed_bytes=compressed_bytes,
                 generation=generation,
+                method=method,
             )
         finally:
             for tmp_path in (download_tmp, restored_tmp):

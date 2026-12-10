@@ -290,6 +290,9 @@ class Settings:
     # I5-4: snapshot upload streams DB pages (sqlite_dbpage) straight into the compressor instead of first writing
     # a full staging copy to /tmp (RAM on Cloud Run). False, or a SQLite build without sqlite_dbpage, keeps the copy.
     snapshot_direct_compress_enabled: bool = True
+    # I5-8: snapshot download decompresses the GCS byte stream straight into the restored DB file instead of first
+    # saving the compressed object to /tmp (RAM on Cloud Run). False keeps the compressed temp file (method=file).
+    snapshot_stream_download_enabled: bool = True
     # I1-2: recency bonus applied to the RRF score when the question has time intent ("최근", "latest", ...).
     rag_recency_enabled: bool = True
     # Age (days before the newest candidate) at which the recency decay term halves: 1 / (1 + age / half_life).
@@ -407,6 +410,9 @@ def get_settings() -> Settings:
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
         snapshot_direct_compress_enabled=_parse_bool(
             "SNAPSHOT_DIRECT_COMPRESS_ENABLED", os.environ.get("SNAPSHOT_DIRECT_COMPRESS_ENABLED"), True
+        ),
+        snapshot_stream_download_enabled=_parse_bool(
+            "SNAPSHOT_STREAM_DOWNLOAD_ENABLED", os.environ.get("SNAPSHOT_STREAM_DOWNLOAD_ENABLED"), True
         ),
         **_rag_rerank_settings(),
         **_rag_chunk_settings(),
