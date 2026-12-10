@@ -153,7 +153,9 @@ steps:
           "--max-instances=1"
           # 콜드스타트(스냅샷 다운로드·압축 해제) 가속
           "--cpu-boost"
-          # /tmp 는 RAM: DB(약 0.5GB, 2026-12) + 기동 시 압축본, 동기화 후 스냅샷 업로드 시 압축본까지 수용.
+          # /tmp 는 RAM: DB(약 1GB, 2026-12) 와 동기화 후 스냅샷 업로드 시 압축본까지 수용.
+          # 기동 시 내려받기는 기본(method=stream)이면 압축본을 파일로 두지 않고 바로 풀어 DB 한 벌만 쓴다
+          # (리로드는 옛 DB + 새 DB). SNAPSHOT_STREAM_DOWNLOAD_ENABLED=false(method=file)면 압축본 파일이 더 생긴다.
           # 업로드는 기본(method=dbpage)이면 DB + 압축본이고, 백업 사본(DB 한 벌)은 backup·vacuum_into 방식에서만 더 생긴다.
           # 1 vCPU 의 최대 메모리가 4Gi 이므로 더 올리려면 --cpu=2 이상이 필요하다.
           "--memory=4Gi"

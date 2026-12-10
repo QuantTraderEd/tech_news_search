@@ -586,6 +586,15 @@ class HybridRetriever:
         """Drop the in-memory vector index so the next query reloads it from SQLite."""
         self.vector_cache.invalidate()
 
+    def release_db_handles(self) -> None:
+        """Drop the vector index and close its long-lived read-only watcher connection (I5-8).
+
+        Called around a snapshot reload: on tmpfs (Cloud Run /tmp) a DB file replaced by os.replace() keeps its
+        memory while any descriptor or mmap still points at it, and the watcher is the only handle that outlives
+        a request. The cache stays usable; the next lookup reopens the watcher on the current file.
+        """
+        self.vector_cache.close()
+
     def _fts_candidates(
         self,
         conn: Any,

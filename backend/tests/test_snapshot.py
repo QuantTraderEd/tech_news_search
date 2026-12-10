@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
+import io
 import json
 import logging
 import os
+import random
+import re
 import sqlite3
+import struct
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+import google_crc32c
 import pytest
+import zstandard as zstd
 
 import app.db.snapshot as snapshot_mod
 from app.config import get_settings
@@ -18,17 +26,19 @@ from app.db.connection import db_session, get_connection, init_db
 from app.db.pull_snapshot_cli import RemoteSnapshot, is_unchanged, marker_path
 from app.db.snapshot import (
     SnapshotConflictError,
+    SnapshotDownloadError,
     SnapshotManager,
     SnapshotStreamError,
     bootstrap_database,
     compress_database_pages,
+    compress_file,
     dbpage_supported,
     decompress_file,
     read_snapshot_marker,
     snapshot_marker_path,
     sqlite_dbpage_available,
 )
-from tests.fake_gcs import FakeStorageClient
+from tests.fake_gcs import FakeStorageClient, split_chunks
 
 _FakeStorageClient = FakeStorageClient
 
@@ -325,6 +335,7 @@ def test_refresh_if_stale_reloads_only_when_remote_generation_differs(tmp_path: 
     downloads_before = len(bucket.download_calls)
     status = manager.refresh_if_stale()
     assert status.action == "reloaded"
+    assert status.method == "stream"  # I5-8 §7.1-13: the reload went through the streamed restore
     assert (status.previous_generation, status.generation) == (0, 1)
     assert _titles(cfg_a.db_path, cfg_a) == ["문서 7"]
     assert len(bucket.download_calls) == downloads_before + 1
@@ -943,3 +954,539 @@ def test_startup_logs_sqlite_version_and_dbpage_support(tmp_path: Path, caplog) 
             pass
     expected = f"SQLite {sqlite3.sqlite_version}, sqlite_dbpage={sqlite_dbpage_available()}"
     assert any(r.getMessage() == expected for r in caplog.records)
+
+
+# ---------------------------------------------------------------- I5-8 streamed snapshot download
+# Numbers in the test docstrings refer to DEV_PLAN_I5_8 §7.1 (unit test list).
+
+_STREAM_BLOBS = {
+    "zstd": "search_db/news_search.db.zst",
+    "gzip": "search_db/news_search.db.gz",
+    "none": "search_db/news_search.db",
+}
+_COMPRESSIONS = list(_STREAM_BLOBS)
+
+
+def _source_db(directory: Path, n: int = 150, **overrides) -> tuple[Path, object]:
+    """App-schema DB (WAL mode, embeddings + FTS) closed on return, so its bytes can be read directly."""
+    directory.mkdir(parents=True, exist_ok=True)
+    cfg = replace(_make_settings(directory, storage_mode="local"), **overrides)
+    _seed_i54(cfg, n)
+    return cfg.db_path, cfg
+
+
+def _encode(db_bytes: bytes, compression: str, work: Path) -> bytes:
+    """Object bytes exactly as compress_file (the upload codec settings) produces them."""
+    work.mkdir(parents=True, exist_ok=True)
+    raw, packed = work / "raw.db", work / "packed.obj"
+    raw.write_bytes(db_bytes)
+    compress_file(raw, packed, compression)
+    data = packed.read_bytes()
+    raw.unlink()
+    packed.unlink()
+    return data
+
+
+def _stream_cfg(directory: Path, compression: str = "zstd", **overrides):
+    directory.mkdir(parents=True, exist_ok=True)
+    cfg = _make_settings(directory, storage_mode="cloud_run_snapshot", snapshot_blob=_STREAM_BLOBS[compression])
+    return replace(cfg, **overrides)
+
+
+def _snapshot_temp_files(directory: Path) -> list[str]:
+    return sorted(p.name for p in directory.glob(".snapshot_*"))
+
+
+def _live_state(cfg) -> dict[str, object]:
+    """Everything a failed restore must leave untouched (all connections are closed when this runs)."""
+    def read(path: Path) -> bytes | None:
+        return path.read_bytes() if path.exists() else None
+
+    db_bytes = read(cfg.db_path)
+    return {
+        "db_sha256": None if db_bytes is None else hashlib.sha256(db_bytes).hexdigest(),
+        "marker": read(snapshot_marker_path(cfg.db_path)),
+        "wal": read(Path(f"{cfg.db_path}-wal")),
+        "shm": read(Path(f"{cfg.db_path}-shm")),
+    }
+
+
+def _restored_instance(tmp_path: Path, compression: str):
+    """A cloud instance that restored generation 1, with sentinel WAL sidecars, and a newer generation 2 to fetch."""
+    src_db, _ = _source_db(tmp_path / "src", 150)
+    fake_gcs = _FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    blob_name = _STREAM_BLOBS[compression]
+    bucket.put_bytes(blob_name, _encode(src_db.read_bytes(), compression, tmp_path / "enc"))
+    cfg = _stream_cfg(tmp_path / "dst", compression)
+    assert bootstrap_database(cfg, storage_client=fake_gcs).generation == 1
+    Path(f"{cfg.db_path}-wal").write_bytes(b"wal-sentinel")
+    Path(f"{cfg.db_path}-shm").write_bytes(b"shm-sentinel")
+
+    newer_db, _ = _source_db(tmp_path / "src2", 180)
+    newer = _encode(newer_db.read_bytes(), compression, tmp_path / "enc")
+    bucket.put_bytes(blob_name, newer)
+    return cfg, fake_gcs, bucket, blob_name, newer
+
+
+def _assert_failed_restore_left_everything(cfg, before: dict[str, object], generation_before: int | None = 1) -> None:
+    assert _live_state(cfg) == before
+    assert _snapshot_temp_files(cfg.db_path.parent) == []
+    assert SnapshotManager(cfg, storage_client=_FakeStorageClient()).local_generation() == generation_before
+
+
+def _flip_byte(data: bytes, offset: int) -> bytes:
+    return data[:offset] + bytes([data[offset] ^ 0xFF]) + data[offset + 1 :]
+
+
+@pytest.mark.parametrize("compression", _COMPRESSIONS)
+def test_stream_restore_round_trip_matches_decompress_file(
+    tmp_path: Path, compression: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§7.1-1: bootstrap restores with method=stream, byte-identical to decompress_file of the same object."""
+    src_cfg = _stream_cfg(tmp_path / "src", compression)
+    _seed_i54(src_cfg, 150)
+    fake_gcs = _FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    blob_name = _STREAM_BLOBS[compression]
+    SnapshotManager(src_cfg, storage_client=fake_gcs).upload_snapshot()  # the real upload produces the object
+    data = bucket.objects[blob_name].data
+    expected = _restore_uploaded(bucket, blob_name, tmp_path / "expected", "expected").read_bytes()
+
+    cfg = _stream_cfg(tmp_path / "dst", compression)
+    Path(f"{cfg.db_path}-wal").write_bytes(b"stale-wal-bytes")
+    before_init: list[bytes] = []
+    real_init_db = snapshot_mod.init_db
+
+    def recording_init_db(db_path, **kwargs):
+        before_init.append(Path(db_path).read_bytes())  # restored file, no connection open on it yet
+        return real_init_db(db_path, **kwargs)
+
+    monkeypatch.setattr(snapshot_mod, "init_db", recording_init_db)
+    status = bootstrap_database(cfg, storage_client=fake_gcs)
+
+    assert (status.action, status.method) == ("restored", "stream")
+    assert before_init == [expected]
+    assert status.raw_bytes == len(expected) == cfg.db_path.stat().st_size
+    assert status.compressed_bytes == len(data)
+    assert status.generation == bucket.generation_of(blob_name) == read_snapshot_marker(cfg.db_path)["generation"]
+    assert not Path(f"{cfg.db_path}-wal").exists()
+    assert _snapshot_temp_files(cfg.db_path.parent) == []
+    assert [call[0] for call in bucket.download_to_file_calls] == [blob_name]
+    assert _db_facts(cfg.db_path)["integrity"] == "ok"
+    assert _db_facts(cfg.db_path)["contents"] == 150
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["stream", "switch-off"])
+def test_stream_restore_creates_no_compressed_temp_file(tmp_path: Path, enabled: bool) -> None:
+    """§7.1-2: mid-download only .snapshot_db_* exists (stream); the switch-off path also has .snapshot_dl_*."""
+    src_db, _ = _source_db(tmp_path / "src")
+    fake_gcs = _FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    bucket.put_bytes(_BLOB, _encode(src_db.read_bytes(), "zstd", tmp_path / "enc"))
+    cfg = _stream_cfg(tmp_path / "dst", snapshot_stream_download_enabled=enabled)
+    seen: list[list[str]] = []
+    bucket.during_download = lambda _name: seen.append(_snapshot_temp_files(cfg.db_path.parent))
+
+    status = bootstrap_database(cfg, storage_client=fake_gcs)
+
+    assert status.method == ("stream" if enabled else "file")
+    (names,) = seen
+    assert any(name.startswith(".snapshot_db_") for name in names)
+    assert any(name.startswith(".snapshot_dl_") for name in names) is (not enabled)
+    assert len(names) == (1 if enabled else 2)
+    assert _snapshot_temp_files(cfg.db_path.parent) == []
+
+
+def test_switch_off_uses_download_to_filename_and_restores_the_same_bytes(tmp_path: Path, caplog) -> None:
+    """§7.1-3: SNAPSHOT_STREAM_DOWNLOAD_ENABLED=false -> method=file via download_to_filename, same result."""
+    src_db, _ = _source_db(tmp_path / "src")
+    fake_gcs = _FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    data = _encode(src_db.read_bytes(), "zstd", tmp_path / "enc")
+    bucket.put_bytes(_BLOB, data)
+
+    results: dict[bool, tuple[object, bytes]] = {}
+    for enabled in (True, False):
+        cfg = _stream_cfg(tmp_path / f"dst-{enabled}", snapshot_stream_download_enabled=enabled)
+        calls_before = len(bucket.download_to_file_calls)
+        with caplog.at_level(logging.INFO, logger="app.db.snapshot"):
+            status = bootstrap_database(cfg, storage_client=fake_gcs)
+        assert len(bucket.download_to_file_calls) == calls_before + (1 if enabled else 0)
+        results[enabled] = (status, cfg.db_path.read_bytes())
+
+    stream_status, stream_bytes = results[True]
+    file_status, file_bytes = results[False]
+    assert (stream_status.method, file_status.method) == ("stream", "file")
+    assert file_bytes == stream_bytes
+    assert (file_status.raw_bytes, file_status.compressed_bytes) == (stream_status.raw_bytes, len(data))
+    assert file_status.generation == stream_status.generation == 1
+    assert len(bucket.download_calls) == 2  # one download each; the file path went through download_to_filename
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("(method=file)" in m and m.startswith("Downloading GCS snapshot") for m in messages)
+    assert any("method=file, " in m and m.startswith("Restored snapshot generation") for m in messages)
+
+
+def test_stream_sink_is_write_only_and_download_uses_library_defaults(tmp_path: Path) -> None:
+    """§7.1-4: the sink handed to download_to_file has write() but no seek/tell/fileno; no extra kwargs."""
+    src_db, _ = _source_db(tmp_path / "src", 40)
+    fake_gcs = _FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    data = _encode(src_db.read_bytes(), "zstd", tmp_path / "enc")
+    bucket.put_bytes(_BLOB, data)
+    bootstrap_database(_stream_cfg(tmp_path / "dst"), storage_client=fake_gcs)
+
+    ((_name, sink, kwargs),) = bucket.download_to_file_calls
+    assert kwargs == {}  # checksum="auto", DEFAULT_RETRY: identical to download_to_filename
+    assert hasattr(sink, "write")
+    assert not any(hasattr(sink, attr) for attr in ("seek", "tell", "fileno", "read"))
+    assert sink.compressed_bytes == len(data)
+    assert sink.crc32c == bucket.objects[_BLOB].crc32c
+
+    fresh = snapshot_mod._DecompressingSink(io.BytesIO(), "zstd")
+    empty_crc = fresh.crc32c
+    assert fresh.write(b"") == 0
+    assert (fresh.compressed_bytes, fresh.raw_bytes, fresh.crc32c) == (0, 0, empty_crc)
+    with pytest.raises(ValueError, match="Unsupported snapshot compression"):
+        snapshot_mod._DecompressingSink(io.BytesIO(), "brotli")
+
+
+_TRUNCATIONS = {
+    "last-byte": lambda data: split_chunks(data[:-1]),
+    "last-chunk": lambda data: split_chunks(data)[:-1],
+    "half": lambda data: split_chunks(data[: len(data) // 2]),
+}
+
+
+@pytest.mark.parametrize("cut", list(_TRUNCATIONS))
+@pytest.mark.parametrize("compression", _COMPRESSIONS)
+def test_truncated_stream_fails_and_keeps_the_live_db(tmp_path: Path, compression: str, cut: str) -> None:
+    """§7.1-5: a stream that ends early (no library error) is rejected; DB, sidecars, marker untouched."""
+    cfg, fake_gcs, bucket, _blob_name, _newer = _restored_instance(tmp_path, compression)
+    before = _live_state(cfg)
+    bucket.download_chunks = _TRUNCATIONS[cut]
+
+    with pytest.raises(SnapshotDownloadError, match="compressed bytes|incomplete"):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)
+
+
+@pytest.mark.parametrize(
+    ("compression", "data_end"),
+    [("zstd", -1), ("zstd", None), ("gzip", -1), ("gzip", -8)],
+    ids=["zstd-last-byte", "zstd-full", "gzip-last-byte", "gzip-no-trailer"],
+)
+def test_sink_finish_requires_the_end_of_the_compressed_stream(
+    tmp_path: Path, compression: str, data_end: int | None
+) -> None:
+    """§7.1-5 (codec level): finish() fails unless the frame/member ended, independent of the size check."""
+    src_db, _ = _source_db(tmp_path / "src", 40)
+    data = _encode(src_db.read_bytes(), compression, tmp_path / "enc")[:data_end]
+    sink = snapshot_mod._DecompressingSink(io.BytesIO(), compression)
+    for chunk in split_chunks(data):
+        sink.write(chunk)
+    if data_end is None:
+        sink.finish()
+        assert sink.raw_bytes == src_db.stat().st_size
+    else:
+        with pytest.raises(SnapshotDownloadError, match="incomplete"):
+            sink.finish()
+
+
+@pytest.mark.parametrize("compression", _COMPRESSIONS)
+def test_duplicated_chunk_fails_and_keeps_the_live_db(tmp_path: Path, compression: str) -> None:
+    """§7.1-6: one chunk delivered twice (a bad resume) is rejected."""
+    cfg, fake_gcs, bucket, _blob_name, _newer = _restored_instance(tmp_path, compression)
+    before = _live_state(cfg)
+
+    def duplicate_middle(data: bytes) -> list[bytes]:
+        chunks = split_chunks(data)
+        middle = len(chunks) // 2
+        return chunks[: middle + 1] + chunks[middle:]
+
+    bucket.download_chunks = duplicate_middle
+    with pytest.raises(SnapshotDownloadError):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)
+
+
+@pytest.mark.parametrize("compression", _COMPRESSIONS)
+def test_flipped_byte_fails_and_keeps_the_live_db(tmp_path: Path, compression: str) -> None:
+    """§7.1-7: a corrupted byte (e.g. in a resumed response the library does not verify) is rejected."""
+    cfg, fake_gcs, bucket, _blob_name, newer = _restored_instance(tmp_path, compression)
+    before = _live_state(cfg)
+    offset = len(newer) // 2
+    bucket.download_chunks = lambda data: split_chunks(_flip_byte(data, offset))
+
+    match = "crc32c mismatch" if compression == "none" else "crc32c mismatch|decompression failed"
+    with pytest.raises(SnapshotDownloadError, match=match):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)
+
+
+@pytest.mark.parametrize(
+    ("compression", "kind"),
+    [("zstd", "garbage"), ("zstd", "two-frames"), ("gzip", "garbage"), ("gzip", "two-members")],
+)
+def test_bytes_after_the_end_of_the_stream_fail(tmp_path: Path, compression: str, kind: str) -> None:
+    """§7.1-8: trailing bytes / a second frame or member are rejected even when the metadata matches them."""
+    cfg, fake_gcs, bucket, blob_name, newer = _restored_instance(tmp_path, compression)
+    before = _live_state(cfg)
+    payload = newer + (b"trailing-garbage" if kind == "garbage" else newer)
+    bucket.put_bytes(blob_name, payload)  # size and crc32c metadata describe the padded object
+
+    with pytest.raises(SnapshotDownloadError, match="after the end"):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)
+
+
+def _bad_sqlite_payload(kind: str, db_bytes: bytes) -> bytes:
+    page_size = struct.unpack(">H", db_bytes[16:18])[0]
+    if kind == "random":
+        return random.Random(8).randbytes(64 * 1024)
+    if kind == "missing-last-page":
+        return db_bytes[:-page_size]
+    if kind == "page-size-field":
+        return db_bytes[:16] + struct.pack(">H", 1000) + db_bytes[18:]
+    if kind == "partial-page":
+        return db_bytes + b"\x00" * 100
+    raise AssertionError(kind)
+
+
+@pytest.mark.parametrize(
+    ("kind", "match"),
+    [
+        ("random", "not an SQLite database"),
+        ("missing-last-page", "SQLite header"),
+        ("page-size-field", "invalid SQLite page size"),
+        ("partial-page", "whole number"),
+    ],
+)
+def test_sqlite_header_check_rejects_bad_restored_files(tmp_path: Path, kind: str, match: str) -> None:
+    """§7.1-9: valid compression but not a consistent SQLite file -> rejected before the swap."""
+    cfg, fake_gcs, bucket, blob_name, _newer = _restored_instance(tmp_path, "zstd")
+    before = _live_state(cfg)
+    db_bytes = _source_db(tmp_path / "src3", 60)[0].read_bytes()
+    bucket.put_bytes(blob_name, _encode(_bad_sqlite_payload(kind, db_bytes), "zstd", tmp_path / "enc"))
+
+    with pytest.raises(SnapshotDownloadError, match=match):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)
+
+
+def test_library_data_corruption_propagates_unchanged(tmp_path: Path) -> None:
+    """§7.1-10: the library's own DataCorruption (raised after all bytes were written) passes through as is."""
+    from google.cloud.storage.exceptions import DataCorruption
+
+    cfg, fake_gcs, bucket, _blob_name, _newer = _restored_instance(tmp_path, "zstd")
+    before = _live_state(cfg)
+    bucket.download_error = DataCorruption(None, "Checksum mismatch while downloading")
+
+    with pytest.raises(DataCorruption):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)
+
+
+class _FailingDst:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    def write(self, data: bytes) -> int:
+        raise self.exc
+
+    def flush(self) -> None:  # pragma: no cover - never reached
+        pass
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        ConnectionResetError(104, "Connection reset by peer"),
+        BrokenPipeError(32, "Broken pipe"),
+        OSError(errno.ENOSPC, "No space left on device"),
+        zstd.ZstdError("simulated codec failure"),
+    ],
+    ids=["connection-reset", "broken-pipe", "enospc", "zstd-error"],
+)
+def test_sink_errors_are_never_retriable_by_the_library(inner: BaseException) -> None:
+    """§7.1-11: every sink failure surfaces as SnapshotDownloadError, which google-cloud-storage never retries."""
+    from google.cloud.storage.retry import _should_retry
+
+    sink = snapshot_mod._DecompressingSink(_FailingDst(inner), "none")  # type: ignore[arg-type]
+    with pytest.raises(SnapshotDownloadError) as excinfo:
+        sink.write(b"x" * 8192)
+    exc = excinfo.value
+    assert exc.__cause__ is inner
+    assert not _should_retry(exc)
+    assert not isinstance(exc, (ConnectionError, OSError, ValueError))
+    assert sink.compressed_bytes == 0  # the failed chunk is not counted (the library does not count it either)
+
+    with pytest.raises(SnapshotDownloadError, match="already failed"):
+        sink.write(b"y")
+    with pytest.raises(SnapshotDownloadError):
+        sink.finish()
+
+
+def test_real_codec_error_is_wrapped_and_enospc_during_restore_keeps_the_live_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§7.1-11 (end to end): a real ZstdError and a full /tmp both fail cleanly."""
+    from google.cloud.storage.retry import _should_retry
+
+    sink = snapshot_mod._DecompressingSink(io.BytesIO(), "zstd")
+    with pytest.raises(SnapshotDownloadError, match="decompression failed") as excinfo:
+        sink.write(b"this is not a zstd frame at all" * 300)
+    assert isinstance(excinfo.value.__cause__, zstd.ZstdError)
+    assert not _should_retry(excinfo.value)
+
+    cfg, fake_gcs, _bucket, _blob_name, _newer = _restored_instance(tmp_path, "zstd")
+    before = _live_state(cfg)
+
+    class _FullTmpSink(snapshot_mod._DecompressingSink):
+        def _emit(self, out) -> None:
+            if out:
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(snapshot_mod, "_DecompressingSink", _FullTmpSink)
+    with pytest.raises(SnapshotDownloadError, match="No space left") as excinfo:
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+    assert isinstance(excinfo.value.__cause__, OSError)
+    _assert_failed_restore_left_everything(cfg, before)
+
+
+def test_missing_crc32c_metadata_warns_but_size_is_still_checked(tmp_path: Path, caplog) -> None:
+    """§7.1-12: no crc32c in the metadata -> restore with one WARNING; a short stream still fails."""
+    cfg, fake_gcs, bucket, blob_name, _newer = _restored_instance(tmp_path, "zstd")
+    bucket.objects[blob_name].crc32c = None
+
+    before = _live_state(cfg)
+    bucket.download_chunks = _TRUNCATIONS["last-chunk"]
+    with pytest.raises(SnapshotDownloadError, match="compressed bytes"):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+    _assert_failed_restore_left_everything(cfg, before)
+
+    bucket.download_chunks = None
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.db.snapshot"):
+        status = SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+    assert (status.action, status.method, status.generation) == ("restored", "stream", 2)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "no crc32c" in warnings[0]
+
+
+def test_reload_uses_stream_and_a_failed_reload_keeps_the_previous_generation(tmp_path: Path, caplog) -> None:
+    """§7.1-13: refresh_if_stale reloads with method=stream; a failed reload raises and keeps generation/DB."""
+    cfg, fake_gcs, bucket, _blob_name, _newer = _restored_instance(tmp_path, "zstd")
+    manager = SnapshotManager(cfg, storage_client=fake_gcs)
+    before = _live_state(cfg)
+
+    bucket.download_chunks = _TRUNCATIONS["half"]
+    with pytest.raises(SnapshotDownloadError):
+        manager.refresh_if_stale()
+    _assert_failed_restore_left_everything(cfg, before)
+
+    bucket.download_chunks = None
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.db.snapshot"):
+        status = manager.refresh_if_stale()
+    assert (status.action, status.method) == ("reloaded", "stream")
+    assert (status.previous_generation, status.generation) == (1, 2)
+    assert manager.local_generation() == 2
+    assert _db_facts(cfg.db_path)["contents"] == 180
+    restored = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Restored snapshot generation")]
+    assert len(restored) == 1
+    assert re.search(r"method=stream, \d+\.\ds\) to ", restored[0]), restored[0]
+
+
+def test_snapshot_stream_download_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """§7.1-13 (setting): default True; false/0/off -> False; anything else is rejected."""
+    monkeypatch.delenv("SNAPSHOT_STREAM_DOWNLOAD_ENABLED", raising=False)
+    assert get_settings().snapshot_stream_download_enabled is True
+    for raw, expected in [("", True), ("true", True), ("1", True), ("false", False), ("0", False), ("off", False),
+                          ("No", False)]:
+        monkeypatch.setenv("SNAPSHOT_STREAM_DOWNLOAD_ENABLED", raw)
+        assert get_settings().snapshot_stream_download_enabled is expected, raw
+    monkeypatch.setenv("SNAPSHOT_STREAM_DOWNLOAD_ENABLED", "maybe")
+    with pytest.raises(ValueError, match="SNAPSHOT_STREAM_DOWNLOAD_ENABLED"):
+        get_settings()
+
+
+def test_crc32c_uses_the_c_implementation() -> None:
+    """Runtime image guard: the pure-Python crc32c fallback would make a 0.5 GB checksum take minutes."""
+    assert google_crc32c.implementation == "c"
+    assert snapshot_mod.google_crc32c is google_crc32c
+
+
+@pytest.mark.parametrize("page_size", [4096, 16384], ids=["4k", "16k"])
+@pytest.mark.parametrize("method", ["dbpage", "backup", "vacuum_into"])
+def test_every_upload_method_round_trips_through_the_stream_restore(
+    tmp_path: Path, method: str, page_size: int, request
+) -> None:
+    """Real upload_snapshot objects (all three methods, WAL DB with a commit still in the WAL) pass every check."""
+    if method == "dbpage":
+        request.getfixturevalue("require_dbpage")
+    src_cfg = replace(
+        _i54_settings(tmp_path / "src"),
+        sqlite_page_size=page_size,
+        snapshot_direct_compress_enabled=(method == "dbpage"),
+    )
+    (tmp_path / "src").mkdir()
+    _seed_i54(src_cfg, 200)
+    assert _page_size_of(src_cfg.db_path) == page_size
+
+    fake_gcs = _FakeStorageClient()
+    blocker = sqlite3.connect(src_cfg.db_path)  # keeps one commit in the WAL during the upload
+    try:
+        blocker.execute("BEGIN")
+        blocker.execute("SELECT COUNT(*) FROM contents").fetchone()
+        with db_session(src_cfg.db_path, settings=src_cfg, commit=True) as writer:
+            assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            _insert_row(writer, 1)
+        up = SnapshotManager(src_cfg, storage_client=fake_gcs).upload_snapshot(
+            force=True, run_optimize=False, compact_page_size=(method == "vacuum_into")
+        )
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert (up.method, up.page_size) == (method, page_size)
+
+    dst_cfg = replace(_stream_cfg(tmp_path / "dst"), sqlite_page_size=page_size)
+    status = SnapshotManager(dst_cfg, storage_client=fake_gcs).download_snapshot()
+
+    assert (status.action, status.method, status.raw_bytes) == ("restored", "stream", up.raw_bytes)
+    assert _page_size_of(dst_cfg.db_path) == page_size
+    facts = _db_facts(dst_cfg.db_path)
+    assert facts == _db_facts(src_cfg.db_path)
+    assert (facts["integrity"], facts["contents"]) == ("ok", 201)
+    assert _snapshot_temp_files(tmp_path / "dst") == []
+
+
+@pytest.mark.parametrize(
+    ("compression", "payload", "match"),
+    [
+        ("zstd", b"", "zstd frame incomplete"),
+        ("zstd", zstd.ZstdCompressor().compress(b""), "not an SQLite database"),
+        ("gzip", b"", "gzip member incomplete"),
+        ("none", b"", "not an SQLite database"),
+        ("none", b"SQLite format 3\x00" + b"\x10\x00" + b"\x00" * 82, "whole number"),
+    ],
+    ids=["zstd-0-bytes", "zstd-empty-frame", "gzip-0-bytes", "none-0-bytes", "none-header-only"],
+)
+def test_empty_or_tiny_objects_fail_and_keep_the_live_db(
+    tmp_path: Path, compression: str, payload: bytes, match: str
+) -> None:
+    """Empty / header-only objects (size and crc32c metadata match them) never replace the live DB (I5-8 test pass)."""
+    cfg, fake_gcs, bucket, blob_name, _newer = _restored_instance(tmp_path, compression)
+    before = _live_state(cfg)
+    bucket.put_bytes(blob_name, payload)
+
+    with pytest.raises(SnapshotDownloadError, match=match):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)

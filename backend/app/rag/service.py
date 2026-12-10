@@ -282,6 +282,14 @@ class RagService:
         """Drop the retriever's in-memory vector index (e.g. right after a sync wrote to the DB)."""
         self.retriever.invalidate_cache()
 
+    def release_db_handles(self) -> None:
+        """Close the retriever's long-lived DB handles (vector cache watcher) around a snapshot reload (I5-8)."""
+        release = getattr(self.retriever, "release_db_handles", None)
+        if callable(release):
+            release()
+        else:  # retriever test doubles without the method
+            self.retriever.invalidate_cache()
+
     def _user_prompt(self, question: str, docs: list[RetrievedDoc], keywords: Sequence[str]) -> str:
         """Prompt shared by the JSON and streaming paths (excerpt head extension per ``RAG_EXCERPT_HEAD_EXTRA_*``)."""
         settings = self.settings
