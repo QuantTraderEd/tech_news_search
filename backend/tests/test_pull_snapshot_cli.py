@@ -23,6 +23,7 @@ from app.db.pull_snapshot_cli import (
     pull_snapshot,
 )
 from app.db.snapshot import compress_file
+from tests.fake_gcs import crc32c_b64, split_chunks
 
 BLOB = "search_db/news_search.db.zst"
 
@@ -45,12 +46,22 @@ class _FakeBlob:
     def updated(self) -> dt.datetime:
         return dt.datetime(2026, 12, 8, 0, 49, tzinfo=dt.timezone.utc)
 
+    @property
+    def crc32c(self) -> str | None:
+        data = self._bucket.store.get(self.name)
+        return None if data is None else crc32c_b64(data)
+
     def exists(self) -> bool:
         return self.name in self._bucket.store
 
     def download_to_filename(self, filename: str) -> None:
         self._bucket.downloads += 1
         Path(filename).write_bytes(self._bucket.store[self.name])
+
+    def download_to_file(self, file_obj, **_kwargs) -> None:  # I5-8 streamed restore (8 KiB chunks like the client)
+        self._bucket.downloads += 1
+        for chunk in split_chunks(self._bucket.store[self.name]):
+            file_obj.write(chunk)
 
 
 class _FakeBucket:

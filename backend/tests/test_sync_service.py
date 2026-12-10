@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from app.config import get_settings
@@ -942,3 +945,177 @@ def test_paged_sync_invalidates_stale_plan_when_remote_snapshot_reloads(tmp_path
     assert res.snapshot_action == "reloaded+uploaded"
     assert res.snapshot_generation == 3
     assert res.processed_files == 1  # only 20261021 was missing after gen=2 reload!
+
+
+# ---------------------------------------------------------------------------------------------
+# I5-8: release long-lived DB handles (RAG vector cache watcher) around a snapshot reload
+# ---------------------------------------------------------------------------------------------
+
+
+def _publish_dev_snapshot(dev, fake_gcs, n: int) -> int:
+    """Developer adds one Telegram document locally and force-uploads a new snapshot generation."""
+    _write_local_telegram(dev, f"202609{n:02d}", "d_ticker", [_telegram_msg(5800 + n, f"I5-8 문서 {n}\n\n본문 {n}.")])
+    assert SyncService(dev).sync_local().inserted_count == 1
+    return SnapshotManager(dev, storage_client=fake_gcs).upload_snapshot(force=True).generation
+
+
+def test_release_db_handles_hook_runs_only_around_a_real_reload(tmp_path: Path, monkeypatch, caplog) -> None:
+    """DEV_PLAN_I5_8 §7.1-15: hook call points (same gen 0, reload 2, remote_missing 1, dry run 0, mid-page 0)."""
+    from app.ingestion.sync_service import SyncPlanStore
+
+    for sub in ("dev", "inst"):
+        (tmp_path / sub).mkdir()
+    dev = _make_settings(tmp_path / "dev", storage_mode="local")
+    inst = _make_settings(tmp_path / "inst", storage_mode="cloud_run_snapshot")
+    fake_gcs = FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    assert _publish_dev_snapshot(dev, fake_gcs, 1) == 1
+    assert bootstrap_database(inst, storage_client=fake_gcs).generation == 1
+
+    events: list[str] = []
+    real_refresh = SnapshotManager.refresh_if_stale
+
+    def spying_refresh(self):
+        events.append("refresh")
+        status = real_refresh(self)
+        events.append(status.action)
+        return status
+
+    monkeypatch.setattr(SnapshotManager, "refresh_if_stale", spying_refresh)
+
+    def sync(hook=lambda: events.append("hook"), plan_store=None, **kwargs):
+        service = SyncService(inst, storage_client=fake_gcs, plan_store=plan_store, release_db_handles=hook)
+        kwargs.setdefault("date_from", "20261001")
+        kwargs.setdefault("date_to", "20261001")
+        return service.sync_gcs(upload_snapshot=False, **kwargs)
+
+    # Same generation: no reload, no hook.
+    assert sync().snapshot_reload is None
+    assert events == []
+
+    # Newer snapshot: hook right before refresh_if_stale and right after the reload.
+    _publish_dev_snapshot(dev, fake_gcs, 2)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        assert sync().snapshot_reload == "1->2"
+    assert events == ["hook", "refresh", "reloaded", "hook"]
+    messages = [r.getMessage() for r in caplog.records]
+    assert "Released DB handles before snapshot reload." in messages
+    assert "Released DB handles after snapshot reload." in messages
+
+    # Dry run never reloads, so it never releases handles.
+    _publish_dev_snapshot(dev, fake_gcs, 3)
+    events.clear()
+    assert sync(dry_run=True).snapshot_action == "reload_pending"
+    assert events == []
+
+    # A failing hook is logged and never fails the sync (the reload still happens).
+    def broken_hook() -> None:
+        events.append("broken")
+        raise RuntimeError("cache busy")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.ingestion.sync_service"):
+        res = sync(hook=broken_hook)
+    assert res.snapshot_reload == "2->3"
+    assert events == ["broken", "refresh", "reloaded", "broken"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(m.startswith("Could not release DB handles before snapshot reload: RuntimeError") for m in warnings)
+    assert any(m.startswith("Could not release DB handles after snapshot reload: RuntimeError") for m in warnings)
+
+    # Remote snapshot deleted: refresh_if_stale keeps the DB (remote_missing), so only the "before" call.
+    del bucket.objects[SNAPSHOT_BLOB]
+    events.clear()
+    assert sync().snapshot_generation == 0
+    assert events == ["hook", "refresh", "remote_missing"]
+
+    # Paged session: the first page may reload; later pages (cursor / unfinalized plan) never do.
+    _publish_dev_snapshot(dev, fake_gcs, 4)
+    for day, msg_id in (("20261020", 1), ("20261021", 2)):
+        bucket.put_json(
+            f"news_data/{day}/telegram_d_ticker_{day}.json",
+            [_telegram_msg(msg_id, f"헤드라인 {msg_id}\n\n본문 {msg_id} 내용입니다.")],
+            md5_hash=f"hash_i58_{msg_id}",
+        )
+    plan_store = SyncPlanStore()
+    window = {"date_from": "20261020", "date_to": "20261021"}
+    events.clear()
+    first = sync(plan_store=plan_store, max_files=1, finalize=False, **window)
+    assert first.next_cursor is not None
+    assert events == ["hook", "refresh", "reloaded", "hook"]
+    _publish_dev_snapshot(dev, fake_gcs, 5)
+    events.clear()
+    second = sync(plan_store=plan_store, max_files=1, finalize=False, cursor=first.next_cursor,
+                  plan_id=first.plan_id, **window)
+    assert second.processed_files == 1
+    assert events == []
+
+
+def _deleted_links_to(db_path: Path) -> list[str]:
+    """Open descriptors of this process that point at an unlinked file once named db_path (or its sidecars)."""
+    links = []
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue
+        if target.startswith(str(db_path)) and target.endswith(" (deleted)"):
+            links.append(target)
+    return links
+
+
+def _add_embeddings(cfg, value: float) -> int:
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        ids = [row[0] for row in conn.execute("SELECT id FROM contents ORDER BY id")]
+        conn.executemany(
+            "INSERT OR REPLACE INTO content_embeddings "
+            "(content_id, model, dimensions, content_hash, embedding, embedded_at) "
+            "VALUES (?, 'test-model', 768, 'hash', ?, '2026-12-08T00:00:00Z')",
+            [(content_id, np.full(768, value, dtype=np.float16).tobytes()) for content_id in ids],
+        )
+    return len(ids)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs Linux /proc/self/fd")
+def test_release_db_handles_lets_the_real_vector_cache_drop_the_replaced_db(tmp_path: Path) -> None:
+    """DEV_PLAN_I5_8 §7.1-16: the watcher pins the old (unlinked) DB after a reload until release_db_handles()."""
+    from app.rag.retriever import HybridRetriever
+    from app.rag.service import RagService
+    from app.rag.vector_cache import VectorIndexCache
+
+    for sub in ("dev", "inst"):
+        (tmp_path / sub).mkdir()
+    dev = _make_settings(tmp_path / "dev", storage_mode="local")
+    inst = _make_settings(tmp_path / "inst", storage_mode="cloud_run_snapshot")
+    fake_gcs = FakeStorageClient()
+    _write_local_telegram(dev, "20260901", "d_ticker", [_telegram_msg(5900, "벡터 문서\n\n본문.")])
+    SyncService(dev).sync_local()
+    assert _add_embeddings(dev, 0.5) == 1
+    SnapshotManager(dev, storage_client=fake_gcs).upload_snapshot(force=True)
+    assert bootstrap_database(inst, storage_client=fake_gcs).generation == 1
+
+    cache = VectorIndexCache(inst.db_path, mmap_size_bytes=268435456)
+    rag = RagService(inst, retriever=HybridRetriever(inst, embedder=object(), vector_cache=cache), embedder=object())
+    assert cache.get_index().size == 1  # the watcher is now open on generation 1's file
+    assert _deleted_links_to(inst.db_path) == []
+
+    # Real reload path (os.replace inside download_snapshot) without the hook: the old file stays pinned.
+    _publish_dev_snapshot(dev, fake_gcs, 2)
+    _add_embeddings(dev, 0.25)
+    SnapshotManager(dev, storage_client=fake_gcs).upload_snapshot(force=True)  # gen 3: 2 docs, 2 vectors
+    assert SnapshotManager(inst, storage_client=fake_gcs).refresh_if_stale().action == "reloaded"
+    assert f"{inst.db_path} (deleted)" in _deleted_links_to(inst.db_path)
+
+    rag.release_db_handles()
+    assert _deleted_links_to(inst.db_path) == []
+    assert cache.get_index().size == 2  # reopened on the new file
+
+    # Through SyncService with the hook wired as routes.py does: nothing is pinned when the sync returns.
+    _publish_dev_snapshot(dev, fake_gcs, 3)
+    res = SyncService(inst, storage_client=fake_gcs, release_db_handles=rag.release_db_handles).sync_gcs(
+        date_from="20261001", date_to="20261001", upload_snapshot=False
+    )
+    assert res.snapshot_reload is not None
+    assert _deleted_links_to(inst.db_path) == []
+    assert cache.get_index().size == 2  # gen 4 has 3 documents but still 2 vectors
+    cache.close()

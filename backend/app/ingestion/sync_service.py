@@ -730,11 +730,15 @@ class SyncService:
         storage_client: Any | None = None,
         embedder: Any | None = None,
         plan_store: SyncPlanStore | None = None,
+        release_db_handles: Callable[[], None] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._storage_client = storage_client
         self._embedder = embedder
         self._plan_store = plan_store if plan_store is not None else SyncPlanStore()
+        # I5-8: closes long-lived DB handles of the serving process (the RAG vector cache watcher) right before and
+        # after a snapshot reload, so the replaced DB file's tmpfs memory is returned within this sync.
+        self._release_db_handles_hook = release_db_handles
 
     def sync_local(
         self,
@@ -871,9 +875,13 @@ class SyncService:
             result.snapshot_generation = local_gen
             return
 
+        # Before: the vector index (~0.3 GB) is not held while the new snapshot is restored. After a reload:
+        # the watcher on the replaced file is closed, which is what actually frees the old DB's /tmp memory.
+        self._release_db_handles("before")
         status = manager.refresh_if_stale()
         result.snapshot_generation = status.generation
         if status.action == "reloaded":
+            self._release_db_handles("after")
             result.snapshot_reload = f"{status.previous_generation}->{status.generation}"
             result.snapshot_action = "reloaded"
             logger.warning(
@@ -884,6 +892,20 @@ class SyncService:
             )
         elif status.action not in ("up_to_date", "skipped_local_mode"):
             logger.info("Snapshot pre-sync check: %s (generation %s).", status.action, status.generation)
+
+    def _release_db_handles(self, when: str) -> None:
+        """Run the optional release hook around a snapshot reload; a failing hook never fails the sync."""
+        hook = self._release_db_handles_hook
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception as exc:
+            logger.warning(
+                "Could not release DB handles %s snapshot reload: %s: %s", when, type(exc).__name__, exc
+            )
+            return
+        logger.info("Released DB handles %s snapshot reload.", when)
 
     def _check_snapshot_for_dry_run(self, result: SyncResult) -> None:
         """Dry-run counterpart of _refresh_snapshot_before_sync: report, never reload.
