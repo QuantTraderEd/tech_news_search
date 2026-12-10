@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import platform
 import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -62,7 +63,12 @@ def create_app(
             status.db_path,
         )
         # I5-4: whether snapshot uploads can skip the staging copy (probed on an in-memory connection).
-        logger.info("SQLite %s, sqlite_dbpage=%s", sqlite3.sqlite_version, sqlite_dbpage_available())
+        logger.info(
+            "Python %s, SQLite %s, sqlite_dbpage=%s",
+            platform.python_version(),
+            sqlite3.sqlite_version,
+            sqlite_dbpage_available(),
+        )
         yield
 
     application = FastAPI(

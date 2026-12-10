@@ -9,7 +9,7 @@
 #   STORAGE_MODE=cloud_run_snapshot : 기동 시 GCS 압축 스냅샷 -> /tmp/news_search.db 복원
 # - Cloud Run 이 주입하는 동적 PORT 환경변수를 수용한다 (미지정 시 8080).
 
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
