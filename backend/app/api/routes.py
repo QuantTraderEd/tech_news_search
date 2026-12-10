@@ -52,6 +52,22 @@ def _get_rag_service(request: Request) -> RagService:
     return request.app.state.rag_service
 
 
+def _release_db_handles(request: Request) -> None:
+    """Drop caches and close long-lived DB handles around a snapshot reload (I5-8, SyncService hook).
+
+    The RAG vector cache keeps a read-only watcher connection open; after os.replace() it would pin the old DB
+    file's tmpfs memory until the next RAG query. Test doubles without release_db_handles fall back to
+    invalidate_cache().
+    """
+    _get_repository(request).invalidate_cache()
+    rag_service = _get_rag_service(request)
+    release = getattr(rag_service, "release_db_handles", None)
+    if callable(release):
+        release()
+    else:
+        rag_service.invalidate_cache()
+
+
 def verify_app_access(
     request: Request,
     x_access_token: str | None = Header(default=None, alias="X-Access-Token"),
@@ -306,6 +322,7 @@ async def trigger_sync(
             storage_client=storage_client,
             embedder=embedder,
             plan_store=plan_store,
+            release_db_handles=lambda: _release_db_handles(request),
         )
         try:
             if payload.source == "gcs":

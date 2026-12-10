@@ -519,3 +519,56 @@ def test_sync_api_client_driven_3stage_paging_and_429_retry_after(tmp_path: Path
             ).fetchall()
         assert len(rows) == 1
         assert tuple(rows[0]) == (3, 3, 3)
+
+
+class _RagDouble:
+    """Stand-in for app.state.rag_service that records cache calls (optionally without release_db_handles)."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def invalidate_cache(self) -> None:
+        self.calls.append("invalidate_cache")
+
+
+class _ReleasingRagDouble(_RagDouble):
+    def release_db_handles(self) -> None:
+        self.calls.append("release_db_handles")
+
+
+def test_sync_reload_releases_rag_db_handles_or_falls_back_to_invalidate(tmp_path: Path) -> None:
+    """DEV_PLAN_I5_8 §7.1-17: POST /sync that reloads a snapshot closes the RAG DB handles before and after."""
+    (tmp_path / "ext").mkdir()
+    fake_gcs = FakeStorageClient()
+    app = _make_test_app(tmp_path, storage_mode="cloud_run_snapshot", storage_client=fake_gcs)
+    ext_cfg = replace(app.state.settings, storage_mode="local", db_path=tmp_path / "ext" / "ext.db")
+    init_db(ext_cfg.db_path, settings=ext_cfg)
+
+    def external_upload() -> None:
+        SnapshotManager(ext_cfg, storage_client=fake_gcs).upload_snapshot(force=True)
+
+    with TestClient(app) as client:  # lifespan bootstrap: no snapshot -> empty DB, generation 0
+        releasing = _ReleasingRagDouble()
+        app.state.rag_service = releasing
+        external_upload()  # gen 1
+        first = client.post("/api/v1/sync", json={"source": "local"})
+        assert first.status_code == 200
+        assert first.json()["snapshot_reload"] == "0->1"
+        # before + after the reload, then the usual post-sync invalidation in the endpoint's finally block
+        assert releasing.calls == ["release_db_handles", "release_db_handles", "invalidate_cache"]
+
+        legacy = _RagDouble()
+        app.state.rag_service = legacy
+        external_upload()  # gen 3 (the sync above uploaded gen 2)
+        second = client.post("/api/v1/sync", json={"source": "local"})
+        assert second.status_code == 200
+        assert second.json()["snapshot_reload"] == "2->3"
+        assert legacy.calls == ["invalidate_cache"] * 3
+
+        # No reload -> no extra release.
+        app.state.rag_service = releasing
+        releasing.calls.clear()
+        third = client.post("/api/v1/sync", json={"source": "local"})
+        assert third.status_code == 200
+        assert third.json()["snapshot_reload"] is None
+        assert releasing.calls == ["invalidate_cache"]
