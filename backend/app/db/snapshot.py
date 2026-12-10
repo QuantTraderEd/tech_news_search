@@ -42,7 +42,7 @@ _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer
 SNAPSHOT_MARKER_SUFFIX = ".snapshot.json"
 
 # I5-4: every page of the main database, in page order, as seen by the reading connection's transaction.
-# sqlite_dbpage needs SQLITE_ENABLE_DBPAGE_VTAB (on in python:3.12-slim's SQLite 3.46.1, off in Ubuntu's 3.45.1).
+# sqlite_dbpage needs SQLITE_ENABLE_DBPAGE_VTAB (on in python:3.14-slim's SQLite 3.46.1, off in Ubuntu's 3.45.1).
 _DBPAGE_SQL = "SELECT pgno, data FROM sqlite_dbpage('main') ORDER BY pgno"
 
 # SnapshotStatus.method values of upload_snapshot (how the uploaded file was produced).

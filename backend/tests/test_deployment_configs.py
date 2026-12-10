@@ -272,7 +272,7 @@ def _write_executable(path: Path, content: str) -> None:
 
 def test_backend_dockerfile_base_image_env_and_layout() -> None:
     instructions = _dockerfile_instructions(BACKEND_DOCKERFILE)
-    assert _instruction_args(instructions, "FROM") == ["python:3.12-slim"]
+    assert _instruction_args(instructions, "FROM") == ["python:3.14-slim"]
 
     env_args = " ".join(_instruction_args(instructions, "ENV"))
     assert "PYTHONDONTWRITEBYTECODE=1" in env_args

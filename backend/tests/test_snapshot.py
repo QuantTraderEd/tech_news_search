@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import platform
 import random
 import re
 import sqlite3
@@ -952,7 +953,10 @@ def test_startup_logs_sqlite_version_and_dbpage_support(tmp_path: Path, caplog) 
     with caplog.at_level(logging.INFO, logger="app.main"):
         with TestClient(create_app(settings=cfg, storage_client=_FakeStorageClient())):
             pass
-    expected = f"SQLite {sqlite3.sqlite_version}, sqlite_dbpage={sqlite_dbpage_available()}"
+    expected = (
+        f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}, "
+        f"sqlite_dbpage={sqlite_dbpage_available()}"
+    )
     assert any(r.getMessage() == expected for r in caplog.records)
 
 
