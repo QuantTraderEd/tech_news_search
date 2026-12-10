@@ -807,6 +807,72 @@ def test_compress_database_pages_always_ends_the_read_transaction(
         conn.close()
 
 
+class _DbpageProbeFails:
+    """Connection proxy whose sqlite_dbpage queries raise the given OperationalError (everything else is real)."""
+
+    def __init__(self, conn: sqlite3.Connection, message: str) -> None:
+        self._conn = conn
+        self._message = message
+
+    def execute(self, sql: str, *args):
+        if "sqlite_dbpage" in sql:
+            raise sqlite3.OperationalError(self._message)
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+
+@pytest.mark.parametrize(
+    ("message", "supported"),
+    [
+        ("no such table: sqlite_dbpage", False),
+        ("database is locked", None),
+        ("disk I/O error", None),
+        ("no such table: contents", None),
+    ],
+    ids=["missing-vtab", "locked", "io-error", "other-missing-table"],
+)
+def test_dbpage_supported_only_treats_missing_vtab_as_unsupported(message: str, supported: bool | None) -> None:
+    conn = sqlite3.connect(":memory:")
+    try:
+        probe = _DbpageProbeFails(conn, message)
+        if supported is None:
+            with pytest.raises(sqlite3.OperationalError, match=message):
+                dbpage_supported(probe)  # type: ignore[arg-type]
+        else:
+            assert dbpage_supported(probe) is supported  # type: ignore[arg-type]
+    finally:
+        conn.close()
+
+
+def test_transient_dbpage_probe_error_aborts_upload_instead_of_backup_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    cfg = _i54_settings(tmp_path)
+    fake_gcs = _FakeStorageClient()
+    bucket = fake_gcs.bucket("test-bucket")
+    bootstrap_database(cfg, storage_client=fake_gcs)  # empty DB, marker generation 0
+    _seed_i54(cfg, 30)
+    marker_before = read_snapshot_marker(cfg.db_path)
+    real_session = snapshot_mod.db_session
+
+    @contextmanager
+    def locked_probe_session(*args, **kwargs):
+        with real_session(*args, **kwargs) as conn:
+            yield _DbpageProbeFails(conn, "database is locked")
+
+    monkeypatch.setattr(snapshot_mod, "db_session", locked_probe_session)
+    with caplog.at_level(logging.WARNING, logger="app.db.snapshot"):
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            SnapshotManager(cfg, storage_client=fake_gcs).upload_snapshot(run_optimize=False)
+
+    assert bucket.upload_calls == [] and _BLOB not in bucket.objects
+    assert not list(tmp_path.glob(".snapshot_*"))  # neither a staging copy nor a compressed file is left
+    assert read_snapshot_marker(cfg.db_path) == marker_before
+    assert not any("sqlite_dbpage" in r.getMessage() for r in caplog.records)  # no misleading fallback warning
+
+
 def test_upload_method_selection_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog) -> None:
     cfg = _i54_settings(tmp_path)
     _seed_i54(cfg, 30)

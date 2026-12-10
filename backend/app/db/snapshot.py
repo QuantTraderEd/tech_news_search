@@ -183,11 +183,19 @@ def compress_file(src_path: Path, dst_path: Path, compression: str) -> tuple[int
 
 
 def dbpage_supported(conn: sqlite3.Connection) -> bool:
-    """True when this SQLite build has the sqlite_dbpage virtual table (SQLITE_ENABLE_DBPAGE_VTAB)."""
+    """True when this SQLite build has the sqlite_dbpage virtual table (SQLITE_ENABLE_DBPAGE_VTAB).
+
+    Only "no such table: sqlite_dbpage" means unsupported. Any other OperationalError (database is locked,
+    disk I/O error, ...) is re-raised, so a transient failure never silently switches an upload to the
+    memory-hungry backup copy.
+    """
     try:
         conn.execute("SELECT pgno FROM sqlite_dbpage('main') WHERE pgno = 1").fetchall()
-    except sqlite3.OperationalError:  # no such table: sqlite_dbpage
-        return False
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if "no such table" in message and "sqlite_dbpage" in message:
+            return False
+        raise
     return True
 
 
