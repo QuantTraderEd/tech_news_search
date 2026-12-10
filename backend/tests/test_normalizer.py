@@ -212,6 +212,49 @@ def test_telegram_normalization_empty_skip_and_archive_header_title() -> None:
     }
 
 
+def test_telegram_ahnttena_channel_label_and_digest_title() -> None:
+    # Daily digest post (shape of https://t.me/ahnttena/226): the '출근길 안테나 | MM.DD 요일' line is the title.
+    digest = normalize_telegram_message(
+        {
+            "id": 226,
+            "date": "2026-11-16T22:14:02+00:00",
+            "text": (
+                "출근길 안테나 | 11.17 화요일 \n\n① 미국, 해외 데이터센터 통한 중국의 AI 칩 접근 차단\n\n"
+                "미국 상무부가 첨단 AI 칩 수출통제 강화 조치를 발표.\n\n"
+                "📡 안테나 텔레그램 구독하기: https://t.me/ahnttena"
+            ),
+            "views": 1500,
+            "forwards": 12,
+            "url": "https://t.me/ahnttena/226",
+            "has_media": True,
+            "media_type": "web link",
+            "message_ids": [226],
+            "photo_urls": [],
+        },
+        channel_name="ahnttena",
+        collected_ymd="20261116",
+    )
+    assert digest is not None
+    assert digest.canonical_url == "https://t.me/ahnttena/226"
+    assert digest.source == "ahnttena"
+    assert digest.source_label == "안테나 (@ahnttena)"
+    assert digest.author == "@ahnttena"
+    assert digest.title == "출근길 안테나 | 11.17 화요일"
+    assert digest.published_date == "2026-11-16"
+    assert digest.metadata == {"views": 1500, "forwards": 12, "has_media": True, "media_type": "web link"}
+
+    # Photo-only post without text is not indexed.
+    assert (
+        normalize_telegram_message(
+            {"id": 294, "date": "2026-12-03T23:18:00+00:00", "text": "", "url": "https://t.me/ahnttena/294",
+             "has_media": True, "media_type": "photo", "message_ids": [294], "photo_urls": []},
+            channel_name="ahnttena",
+            collected_ymd="20261203",
+        )
+        is None
+    )
+
+
 def test_telegram_title_skips_emoji_only_lines_and_falls_back() -> None:
     # Emoji-only first line (breaking-news marker) is skipped; the next line is the headline.
     assert (

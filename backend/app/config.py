@@ -79,7 +79,7 @@ _TWITTER_CANONICAL_MAP: dict[str, tuple[str, str]] = {
     **{handle.lower(): (handle, "2nd") for handle in TWITTER_GROUP_2ND},
 }
 
-# Tracked Telegram channels synced from tech_news_telegram/telegram_scrap_test.py
+# Tracked Telegram channels synced from tech_news_telegram/telegram_scrap_run.py (CHANNEL_URLS)
 # lowercase_key -> (canonical_channel_name, display_label)
 TELEGRAM_CHANNEL_META: dict[str, tuple[str, str]] = {
     "samsung_global_ai_sw": ("Samsung_Global_AI_SW", "Samsung Global AI/SW (@Samsung_Global_AI_SW)"),
@@ -88,6 +88,7 @@ TELEGRAM_CHANNEL_META: dict[str, tuple[str, str]] = {
     "s_esthermobility": ("s_esthermobility", "삼성 자동차/모빌리티 (@s_esthermobility)"),
     "growth_semi": ("growth_semi", "그로스리서치 반도체 (@growth_semi)"),
     "aethersemiconductor": ("aethersemiconductor", "Aether Semiconductor (@aethersemiconductor)"),
+    "ahnttena": ("ahnttena", "안테나 (@ahnttena)"),
     "bumgore": ("bumgore", "시장이야기 by 제이슨 (@bumgore)"),
     "bornlupin": ("bornlupin", "루팡 (@bornlupin)"),
     "d_ticker": ("d_ticker", "딘스티커 (@d_ticker)"),
