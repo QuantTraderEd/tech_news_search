@@ -130,6 +130,8 @@ def test_source_resolution_helpers() -> None:
     assert resolve_telegram_source("fresh_channel") == ("fresh_channel", "@fresh_channel", "fresh_channel")
     assert resolve_telegram_source("Badonions") == ("badonions", "나쁜양파 (@Badonions)", "Badonions")
     assert resolve_telegram_source("@valjuman") == ("valjuman", "지엘리서치 (@valjuman)", "valjuman")
+    assert resolve_telegram_source("ahnttena") == ("ahnttena", "안테나 (@ahnttena)", "ahnttena")
+    assert resolve_telegram_source("@AhnTtena") == ("ahnttena", "안테나 (@ahnttena)", "ahnttena")
 
 
 def test_telegram_channel_meta_keys_match_lowercase_handles() -> None:
