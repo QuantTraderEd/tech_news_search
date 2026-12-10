@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
@@ -12,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router as api_v1_router
 from app.config import Settings, get_settings
-from app.db.snapshot import bootstrap_database
+from app.db.snapshot import bootstrap_database, sqlite_dbpage_available
 from app.ingestion.sync_service import SyncPlanStore
 from app.rag.embedder import GeminiEmbedder
 from app.rag.service import RagService
@@ -60,6 +61,8 @@ def create_app(
             status.storage_mode,
             status.db_path,
         )
+        # I5-4: whether snapshot uploads can skip the staging copy (probed on an in-memory connection).
+        logger.info("SQLite %s, sqlite_dbpage=%s", sqlite3.sqlite_version, sqlite_dbpage_available())
         yield
 
     application = FastAPI(

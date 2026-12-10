@@ -287,6 +287,9 @@ class Settings:
     # Page size applied when a new database file is created (existing files keep theirs until
     # compact_database() rebuilds them). Defaulted so Settings(...) call sites stay compatible.
     sqlite_page_size: int = DEFAULT_SQLITE_PAGE_SIZE
+    # I5-4: snapshot upload streams DB pages (sqlite_dbpage) straight into the compressor instead of first writing
+    # a full staging copy to /tmp (RAM on Cloud Run). False, or a SQLite build without sqlite_dbpage, keeps the copy.
+    snapshot_direct_compress_enabled: bool = True
     # I1-2: recency bonus applied to the RRF score when the question has time intent ("최근", "latest", ...).
     rag_recency_enabled: bool = True
     # Age (days before the newest candidate) at which the recency decay term halves: 1 / (1 + age / half_life).
@@ -402,6 +405,9 @@ def get_settings() -> Settings:
         sqlite_cache_size_kb=_parse_int(os.environ.get("SQLITE_CACHE_SIZE_KB"), 64000),
         sqlite_mmap_size_bytes=_parse_int(os.environ.get("SQLITE_MMAP_SIZE_BYTES"), 268435456),
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
+        snapshot_direct_compress_enabled=_parse_bool(
+            "SNAPSHOT_DIRECT_COMPRESS_ENABLED", os.environ.get("SNAPSHOT_DIRECT_COMPRESS_ENABLED"), True
+        ),
         **_rag_rerank_settings(),
         **_rag_chunk_settings(),
         **_rag_excerpt_settings(),

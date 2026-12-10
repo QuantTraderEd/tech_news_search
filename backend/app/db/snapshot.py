@@ -10,9 +10,11 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 import zstandard as zstd
 
@@ -34,6 +36,19 @@ _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer
 # Shared with app.db.pull_snapshot_cli (same file, same keys) so every SnapshotManager instance in a
 # process — bootstrap, per-request SyncService, CLI — agrees on the DB's lineage.
 SNAPSHOT_MARKER_SUFFIX = ".snapshot.json"
+
+# I5-4: every page of the main database, in page order, as seen by the reading connection's transaction.
+# sqlite_dbpage needs SQLITE_ENABLE_DBPAGE_VTAB (on in python:3.12-slim's SQLite 3.46.1, off in Ubuntu's 3.45.1).
+_DBPAGE_SQL = "SELECT pgno, data FROM sqlite_dbpage('main') ORDER BY pgno"
+
+# SnapshotStatus.method values of upload_snapshot (how the uploaded file was produced).
+UPLOAD_METHOD_DBPAGE = "dbpage"  # pages streamed straight into the compressor, no staging copy (I5-4)
+UPLOAD_METHOD_BACKUP = "backup"  # online backup API staging copy, then compressed
+UPLOAD_METHOD_VACUUM_INTO = "vacuum_into"  # VACUUM INTO staging copy at the target page size (I2-2), then compressed
+
+
+class SnapshotStreamError(RuntimeError):
+    """Raised when the sqlite_dbpage page stream is not a gap-free, full-size copy of the database (no upload)."""
 
 
 class SnapshotConflictError(RuntimeError):
@@ -65,6 +80,7 @@ class SnapshotStatus:
     previous_generation: int | None = None  # Base generation before a refresh/reload
     page_size: int | None = None  # SQLite page size of the uploaded snapshot file
     compacted: bool = False  # True when the snapshot was rebuilt with VACUUM INTO (I2-2)
+    method: str | None = None  # Upload only: "dbpage" | "backup" | "vacuum_into" (I5-4)
 
 
 def snapshot_marker_path(db_path: Path) -> Path:
@@ -164,6 +180,85 @@ def compress_file(src_path: Path, dst_path: Path, compression: str) -> tuple[int
         raise ValueError(f"Unsupported snapshot compression: {compression}")
 
     return raw_size, dst_path.stat().st_size
+
+
+def dbpage_supported(conn: sqlite3.Connection) -> bool:
+    """True when this SQLite build has the sqlite_dbpage virtual table (SQLITE_ENABLE_DBPAGE_VTAB).
+
+    Only "no such table: sqlite_dbpage" means unsupported. Any other OperationalError (database is locked,
+    disk I/O error, ...) is re-raised, so a transient failure never silently switches an upload to the
+    memory-hungry backup copy.
+    """
+    try:
+        conn.execute("SELECT pgno FROM sqlite_dbpage('main') WHERE pgno = 1").fetchall()
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if "no such table" in message and "sqlite_dbpage" in message:
+            return False
+        raise
+    return True
+
+
+def sqlite_dbpage_available() -> bool:
+    """dbpage_supported() probed on a private in-memory connection (never touches the DB file)."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        return dbpage_supported(conn)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _open_compressed_sink(dst_path: Path, compression: str) -> Iterator[BinaryIO]:
+    """Writable stream into dst_path with the same codec settings as compress_file (closed on exit)."""
+    if compression == "zstd":
+        with dst_path.open("wb") as dst_f, zstd.ZstdCompressor(level=3).stream_writer(dst_f, closefd=False) as sink:
+            yield sink  # type: ignore[misc]
+    elif compression == "gzip":
+        with gzip.open(dst_path, "wb", compresslevel=6) as sink:
+            yield sink  # type: ignore[misc]
+    elif compression == "none":
+        with dst_path.open("wb") as sink:
+            yield sink
+    else:
+        raise ValueError(f"Unsupported snapshot compression: {compression}")
+
+
+def compress_database_pages(conn: sqlite3.Connection, dst_path: Path, compression: str) -> tuple[int, int, int]:
+    """Compress every page of conn's main database, as one read transaction sees it, into dst_path.
+
+    Returns (raw_bytes, compressed_bytes, page_size). The decompressed output is a standalone copy of the
+    database file at the moment the transaction started: committed frames still in the WAL are included and
+    later writes/checkpoints by other connections are not. Pages are read through SQLite (sqlite_dbpage),
+    never with open() on the live file: closing any descriptor of that file in this process would drop the
+    POSIX locks SQLite holds on it. Raises SnapshotStreamError unless the pages arrive numbered 1..page_count
+    without gaps and each is exactly page_size bytes. The read transaction is always ended before returning.
+    """
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN")  # deferred: the first read below pins the snapshot until the rollback
+    pages = None
+    try:
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        seen = 0
+        with _open_compressed_sink(dst_path, compression) as sink:
+            pages = conn.execute(_DBPAGE_SQL)
+            for pgno, data in pages:
+                seen += 1
+                if pgno != seen:
+                    raise SnapshotStreamError(f"sqlite_dbpage returned page {pgno} where page {seen} was expected.")
+                if data is None or len(data) != page_size:
+                    size = None if data is None else len(data)
+                    raise SnapshotStreamError(f"sqlite_dbpage page {pgno} has {size} bytes, expected {page_size}.")
+                sink.write(data)
+        if seen != page_count:
+            raise SnapshotStreamError(f"sqlite_dbpage returned {seen} pages, expected page_count {page_count}.")
+    finally:
+        if pages is not None:
+            pages.close()
+        conn.rollback()
+    return page_size * page_count, dst_path.stat().st_size, page_size
 
 
 def decompress_file(src_path: Path, dst_path: Path, compression: str) -> tuple[int, int]:
@@ -412,17 +507,20 @@ class SnapshotManager:
         run_optimize: bool = True,
         compact_page_size: bool | None = None,
     ) -> SnapshotStatus:
-        """Create a consistent SQLite backup, compress it, and atomically upload to GCS.
+        """Compress a consistent copy of the SQLite DB and atomically upload it to GCS.
 
-        compact_page_size controls how the staging copy is produced (the live DB is never rewritten):
-        - None (default, "auto"): only when the live DB's page size differs from SQLITE_PAGE_SIZE, build
-          the staging copy with ``VACUUM INTO`` at the target page size (I2-2 one-time migration: the
-          next upload converts a 4 KiB snapshot, after which restored DBs already have the target size and
-          later uploads take the plain backup path again). SQLITE_PAGE_SIZE=4096 keeps the legacy path.
-        - True: always ``VACUUM INTO`` (defragmented snapshot even when the page size already matches).
-        - False: always the legacy byte-for-byte online backup.
-        ``VACUUM INTO`` only holds a read transaction (writers are not blocked) and its output is smaller
-        than the backup copy, so /tmp usage during upload does not grow.
+        How the uploaded file is produced (SnapshotStatus.method; the live DB is never rewritten):
+        - "vacuum_into": the page size must be rewritten. compact_page_size None (default, "auto") picks this
+          only when the live DB's page size differs from SQLITE_PAGE_SIZE (I2-2 one-time migration: the next
+          upload converts a 4 KiB snapshot, later uploads take the paths below); True always picks it (a
+          defragmented snapshot even when the page size already matches); False never does. ``VACUUM INTO``
+          writes a staging copy at the target page size (read transaction only, writers are not blocked).
+        - "backup": SNAPSHOT_DIRECT_COMPRESS_ENABLED=false, or this SQLite build lacks sqlite_dbpage. The online
+          backup API writes a byte-for-byte staging copy, which is then compressed (pre-I5-4 behaviour).
+        - "dbpage" (otherwise): no staging copy. compress_database_pages() streams every page through SQLite
+          inside one read transaction straight into the compressor, so /tmp peaks at DB + compressed file
+          instead of DB + staging copy + compressed file (I5-4). A SnapshotStreamError aborts the upload; there
+          is deliberately no automatic fallback to "backup" (it needs one more DB size of memory).
 
         force=False uploads with ``if_generation_match`` set to the DB's base generation (0 when the
         DB started empty or its lineage is unknown, i.e. "create only"), so a snapshot replaced
@@ -448,24 +546,16 @@ class SnapshotManager:
         try:
             with tempfile.NamedTemporaryFile(
                 dir=db_path.parent,
-                prefix=".snapshot_stage_",
-                suffix=".db",
-                delete=False,
-            ) as stage_f:
-                staging_db = Path(stage_f.name)
-
-            with tempfile.NamedTemporaryFile(
-                dir=db_path.parent,
                 prefix=".snapshot_upload_",
                 delete=False,
             ) as comp_f:
                 compressed_tmp = Path(comp_f.name)
 
-            # Produce a clean, consistent standalone SQLite file using the online backup API.
             with db_session(db_path, settings=self.settings, commit=True) as src_conn:
                 if run_optimize:
                     optimize_fts(src_conn)
                     src_conn.commit()
+                prepare_started = time.perf_counter()
                 checkpoint_truncate(src_conn)
 
                 target_page_size = int(self.settings.sqlite_page_size)
@@ -474,33 +564,52 @@ class SnapshotManager:
                     if compact_page_size is None
                     else bool(compact_page_size)
                 )
-                if compact:
-                    vacuum_into(src_conn, staging_db, page_size=target_page_size)
+                method = self._select_upload_method(src_conn, compact=compact)
+                if method == UPLOAD_METHOD_DBPAGE:
+                    raw_bytes, compressed_bytes, snapshot_page_size = compress_database_pages(
+                        src_conn, compressed_tmp, compression
+                    )
                 else:
-                    dst_conn = sqlite3.connect(str(staging_db))
-                    try:
-                        src_conn.backup(dst_conn)
-                        dst_conn.commit()
-                    finally:
-                        dst_conn.close()
+                    # Staging copy (DB-sized file next to the DB) only for the copy-then-compress methods.
+                    with tempfile.NamedTemporaryFile(
+                        dir=db_path.parent,
+                        prefix=".snapshot_stage_",
+                        suffix=".db",
+                        delete=False,
+                    ) as stage_f:
+                        staging_db = Path(stage_f.name)
+                    if method == UPLOAD_METHOD_VACUUM_INTO:
+                        vacuum_into(src_conn, staging_db, page_size=target_page_size)
+                    else:
+                        dst_conn = sqlite3.connect(str(staging_db))
+                        try:
+                            src_conn.backup(dst_conn)
+                            dst_conn.commit()
+                        finally:
+                            dst_conn.close()
 
-            staging_conn = sqlite3.connect(str(staging_db))
-            try:
-                snapshot_page_size = database_page_size(staging_conn)
-            finally:
-                staging_conn.close()
+            if staging_db is not None:
+                staging_conn = sqlite3.connect(str(staging_db))
+                try:
+                    snapshot_page_size = database_page_size(staging_conn)
+                finally:
+                    staging_conn.close()
+                raw_bytes, compressed_bytes = compress_file(staging_db, compressed_tmp, compression)
+            prepare_sec = time.perf_counter() - prepare_started
 
-            raw_bytes, compressed_bytes = compress_file(staging_db, compressed_tmp, compression)
             expected_generation: int | None = None
             if not force:
                 expected_generation = self.local_generation() or 0
             blob = self._get_blob()
             logger.info(
-                "Uploading SQLite snapshot (%d raw -> %d compressed bytes, page_size=%d%s) to %s (%s)",
+                "Uploading SQLite snapshot (%d raw -> %d compressed bytes, page_size=%d, method=%s%s, "
+                "prepared in %.1fs) to %s (%s)",
                 raw_bytes,
                 compressed_bytes,
                 snapshot_page_size,
+                method,
                 ", compacted" if compact else "",
+                prepare_sec,
                 self.gcs_uri,
                 "forced" if expected_generation is None else f"if_generation_match={expected_generation}",
             )
@@ -542,12 +651,28 @@ class SnapshotManager:
                 previous_generation=expected_generation,
                 page_size=snapshot_page_size,
                 compacted=compact,
+                method=method,
             )
         finally:
             for tmp_path in (staging_db, compressed_tmp):
                 if tmp_path is not None and tmp_path.exists():
                     tmp_path.unlink()
 
+    def _select_upload_method(self, conn: sqlite3.Connection, *, compact: bool) -> str:
+        """Pick how upload_snapshot produces the file (see its docstring; first matching rule wins)."""
+        if compact:
+            return UPLOAD_METHOD_VACUUM_INTO
+        if not self.settings.snapshot_direct_compress_enabled:
+            return UPLOAD_METHOD_BACKUP
+        if not dbpage_supported(conn):
+            if self.settings.is_cloud_run_snapshot_mode:
+                logger.warning(
+                    "SQLite %s has no sqlite_dbpage; snapshot upload falls back to a full staging copy "
+                    "(method=backup, about one more DB size of /tmp memory).",
+                    sqlite3.sqlite_version,
+                )
+            return UPLOAD_METHOD_BACKUP
+        return UPLOAD_METHOD_DBPAGE
 
     def _uploaded_generation(self, blob: Any) -> int | None:
         """Generation of the object just written (upload response metadata, else a metadata re-read)."""
