@@ -2,7 +2,7 @@
 
 국내 테크 뉴스, 글로벌 반도체·AI 인플루언서의 X(트위터) 게시글, 텔레그램 리서치 채널 분석 글을 **하나의 SQLite 검색 DB로 통합 색인**하고, 키워드 검색과 **근거 기반 AI 분석 질의(하이브리드 RAG)** 를 제공하는 개인용 웹 애플리케이션입니다.
 
-- 백엔드: `backend/` — Python 3.12 · FastAPI REST/SSE API (`:8080`)
+- 백엔드: `backend/` — Python 3.14 · FastAPI REST/SSE API (`:8080`)
 - 프론트엔드: `frontend/` — React 18 · TypeScript · Vite · Tailwind CSS SPA (`:5173`)
 - 배포: Firebase Hosting(정적 SPA) + Cloud Run 서울 리전(`min=0, max=1`) + GCS 압축 DB 스냅샷 — GitHub `main` push 시 Cloud Build 트리거가 백엔드·프론트엔드를 각각 자동 배포
 
@@ -96,7 +96,7 @@ tech_news_search/
 │   │   └── rag/                  # embedder.py, retriever.py (RRF), service.py (인용·URL 매핑·SSE)
 │   ├── tests/                    # pytest (정제·동기화·스냅샷·검색·RAG·API·배포 설정)
 │   ├── requirements.txt
-│   ├── Dockerfile                # python:3.12-slim, WORKDIR /app/backend → PROJECT_ROOT=/app
+│   ├── Dockerfile                # python:3.14-slim, WORKDIR /app/backend → PROJECT_ROOT=/app
 │   ├── docker-entrypoint.sh      # DB 디렉토리 소유자 권한으로 실행 (root 소유 파일 방지)
 │   ├── .dockerignore / .gcloudignore
 │   └── cloudbuild.yml            # Cloud Build(트리거: main push) → Artifact Registry → Cloud Run(asia-northeast3)
@@ -130,7 +130,7 @@ tech_news_search/
 
 ### 3.1 사전 요구사항
 
-- Python **3.12**, Node.js **22.12 이상**(npm 10+), (선택) Docker 24+ / Docker Compose v2
+- Python **3.14**, Node.js **22.12 이상**(npm 10+), (선택) Docker 24+ / Docker Compose v2
 - (선택) GCS 동기화·배포용 `gcloud` CLI
 
 ### 3.2 설치
@@ -139,7 +139,7 @@ tech_news_search/
 cd ~/tech_news_search
 
 # 백엔드 가상환경 (scripts/*.sh 는 프로젝트 루트의 .venv 를 자동으로 사용)
-python3.12 -m venv .venv
+python3.14 -m venv .venv
 .venv/bin/pip install -r backend/requirements.txt
 
 # 프론트엔드 의존성 (nvm 사용 예시 — run_web.sh 가 최초 실행 시 자동 설치도 수행)
@@ -326,7 +326,7 @@ scripts/pull_prod_db.sh --output /tmp/prod.db -y  # 로컬 DB는 두고 다른 �
 - DB 파일을 열고 있는 프로세스가 있으면 교체하지 않습니다. 열려 있는 연결의 WAL이 새 DB에 섞이는 것을 막기 위해서입니다. 로컬 API를 먼저 멈추세요 (`scripts/stop_dev.sh` 또는 `docker compose stop backend`).
 - 교체 뒤 `PRAGMA quick_check`로 무결성을 확인하고, 교체 전·후 건수(전체·유형별·임베딩)를 출력합니다. 약 290MB 압축본 기준 20초 안팎이 걸립니다.
 - 반대 방향(로컬 → 운영 스냅샷 업로드)은 개발 계획서 11.2를 참고하세요. 운영 스냅샷을 로컬 DB로 덮어쓰면 운영에서만 동기화한 내용이 사라집니다.
-- **스냅샷 업로드 방식**: 서버는 동기화 뒤 스냅샷을 올릴 때 DB와 같은 크기의 백업 사본을 만들지 않고, 읽기 트랜잭션 하나 안에서 SQLite `sqlite_dbpage`로 모든 페이지를 읽어 압축기에 바로 넘깁니다(`method=dbpage`). Cloud Run의 `/tmp`는 메모리라 업로드 순간 사용량이 DB의 약 2.6배에서 1.6배로 줄고, 결과물은 이전 방식과 같습니다(1번 페이지 머리말 카운터만 다름). `sqlite_dbpage`가 없는 SQLite(예: Ubuntu 시스템 3.45 기반 로컬 `.venv`)나 `SNAPSHOT_DIRECT_COMPRESS_ENABLED=false`에서는 이전 방식(백업 사본 → 압축, `method=backup`)으로, 페이지 크기 재작성이 필요하면 `VACUUM INTO` 사본(`method=vacuum_into`)으로 올립니다. 기동 로그 `SQLite <버전>, sqlite_dbpage=True|False`와 업로드 로그의 `method=`로 확인합니다.
+- **스냅샷 업로드 방식**: 서버는 동기화 뒤 스냅샷을 올릴 때 DB와 같은 크기의 백업 사본을 만들지 않고, 읽기 트랜잭션 하나 안에서 SQLite `sqlite_dbpage`로 모든 페이지를 읽어 압축기에 바로 넘깁니다(`method=dbpage`). Cloud Run의 `/tmp`는 메모리라 업로드 순간 사용량이 DB의 약 2.6배에서 1.6배로 줄고, 결과물은 이전 방식과 같습니다(1번 페이지 머리말 카운터만 다름). `sqlite_dbpage`가 없는 SQLite(예: Ubuntu 시스템 3.45 기반 로컬 `.venv`)나 `SNAPSHOT_DIRECT_COMPRESS_ENABLED=false`에서는 이전 방식(백업 사본 → 압축, `method=backup`)으로, 페이지 크기 재작성이 필요하면 `VACUUM INTO` 사본(`method=vacuum_into`)으로 올립니다. 기동 로그 `Python <버전>, SQLite <버전>, sqlite_dbpage=True|False`와 업로드 로그의 `method=`로 확인합니다.
 - **스냅샷 내려받기 방식**: 서버 기동(콜드스타트)과 동기화 전 리로드, `pull_prod_db.sh`는 압축본을 파일로 저장하지 않고, 받는 바이트를 바로 풀어 DB 임시 파일에 씁니다(`method=stream`). Cloud Run의 `/tmp` 최고 사용량이 기동 때 DB의 약 1.6배에서 1.0배로, 리로드 때 약 2.6배에서 2.0배로 줄어듭니다. 임시 파일이 DB를 교체하기 전에 (1) 받은 압축 바이트 수가 객체 크기와 같은지, (2) 받은 바이트의 crc32c가 객체 메타데이터와 같은지(끊긴 뒤 이어 받은 경우에도), (3) 압축 스트림이 끝 표시에서 정확히 끝났는지, (4) 복원 파일의 SQLite 머리말(페이지 크기·페이지 수)이 맞는지 확인하고, 하나라도 어긋나면 기존 DB·마커를 그대로 둔 채 실패합니다. 동기화 직전 리로드에서는 리로드 전후로 RAG 벡터 캐시의 감시 연결을 닫아(로그 `Released DB handles before|after snapshot reload`) 교체된 옛 DB의 메모리를 같은 동기화 안에서 돌려줍니다. `SNAPSHOT_STREAM_DOWNLOAD_ENABLED=false`면 이전 방식(압축본 파일 → 압축 해제, `method=file`)입니다. 복원 로그 `Restored snapshot generation … method=stream|file, <초>s)`로 확인합니다.
 
 ### 4.7 로컬 DB 페이지 크기 전환·단편화 해소 (`scripts/optimize_db.sh`)

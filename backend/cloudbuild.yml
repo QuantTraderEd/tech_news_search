@@ -60,7 +60,7 @@ steps:
           -t "$_IMAGE_NAME:ci-$BUILD_ID" \
           "$${BUILD_CONTEXT}"
 
-  # 방금 빌드한 런타임 이미지(python:3.12-slim + requirements.txt 의 pytest/httpx/PyYAML)를 스텝 이미지로 재사용한다.
+  # 방금 빌드한 런타임 이미지(python:3.14-slim + requirements.txt 의 pytest/httpx/PyYAML)를 스텝 이미지로 재사용한다.
   # 이미지에는 tests/ 가 없으므로(.dockerignore) /workspace 의 소스를 검사한다. 의존성 재설치 없이 배포 런타임에서 검증.
   # ci-$BUILD_ID 는 빌드마다 고유한 로컬 전용 태그라 로컬 이미지가 없으면 pull 실패로 빌드가 중단된다(이전 이미지로 대체되지 않음).
   - name: $_IMAGE_NAME:ci-$BUILD_ID
@@ -97,7 +97,7 @@ steps:
         # ruff.toml 과 같은 옵션을 명시해 backend/ 단독 제출(ruff.toml 미업로드)에서도 같은 결과를 낸다.
         # E501(줄 길이)은 기존 코드 잔존 항목이 있어 제외하고, 구문·import·미사용 변수 오류는 모두 검사한다.
         echo "[Test] ruff check ($$(pwd))"
-        ruff check --no-cache --select E,F,I,W --ignore E501 --line-length 120 --target-version py312 .
+        ruff check --no-cache --select E,F,I,W --ignore E501 --line-length 120 --target-version py314 .
         # Cloud Build 스텝은 root 로 실행되지만 운영 컨테이너는 docker-entrypoint.sh 가 비루트 app(10001)으로 낮춰 실행한다.
         # 운영과 같은 사용자로 테스트한다 (root 의 SQLite 는 WAL 을 열 때마다 fchown 해 ctime 을 바꾸므로 동작이 달라진다).
         RUN_AS=()

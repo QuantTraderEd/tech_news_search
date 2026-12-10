@@ -29,7 +29,7 @@
 ```bash
 export GEMINI_FALLBACK_CONFIG_PATH=   # 실제 Gemini 호출 차단 (아래 주의 참고)
 ../.venv/bin/pytest -q
-ruff check --no-cache --select E,F,I,W --ignore E501 --line-length 120 --target-version py312 .
+ruff check --no-cache --select E,F,I,W --ignore E501 --line-length 120 --target-version py314 .
 ```
 
 ruff는 CI와 같은 옵션으로 돌린다. 옵션 없이 돌리면 `E501`이 걸린다.
