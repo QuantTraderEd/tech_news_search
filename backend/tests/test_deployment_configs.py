@@ -863,6 +863,29 @@ def test_cloudbuild_test_step_runs_pytest_as_runtime_user(tmp_path: Path, uid: s
 
 
 @requires_bash
+@pytest.mark.parametrize("uid", ["0", "1000"], ids=["root-cloud-build", "non-root"])
+def test_cloudbuild_test_step_requires_sqlite_dbpage_in_pytest_env(tmp_path: Path, uid: str) -> None:
+    """I5-4: pytest (also behind setpriv) sees REQUIRE_SQLITE_DBPAGE=1, so dbpage tests fail instead of skip."""
+    script = _cloudbuild_steps_by_id()["Test"]["args"][1]
+    assert "export REQUIRE_SQLITE_DBPAGE=1" in script
+
+    workspace = _make_ci_workspace(tmp_path, "project_root")
+    env, calls_log = _fake_ci_env(tmp_path, uid=uid)
+    env.pop("REQUIRE_SQLITE_DBPAGE", None)  # the value must come from the step script, not the caller
+    seen_env = tmp_path / "pytest_env.txt"
+    _write_executable(
+        tmp_path / "bin" / "pytest",
+        f'#!/bin/sh\nprintf "%s" "${{REQUIRE_SQLITE_DBPAGE-unset}}" > "{seen_env}"\n',
+    )
+
+    proc = _run_cloudbuild_step("Test", workspace, _cloudbuild_values(), env)
+    assert proc.returncode == 0, proc.stderr
+    assert seen_env.read_text(encoding="utf-8") == "1"
+    tools = [tool for tool, _, _ in _read_calls(calls_log)]
+    assert tools == (["pip", "ruff", "setpriv"] if uid == "0" else ["pip", "ruff"])
+
+
+@requires_bash
 @pytest.mark.parametrize(
     ("failing_tool", "expected_tools"),
     [
