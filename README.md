@@ -326,6 +326,7 @@ scripts/pull_prod_db.sh --output /tmp/prod.db -y  # 로컬 DB는 두고 다른 �
 - DB 파일을 열고 있는 프로세스가 있으면 교체하지 않습니다. 열려 있는 연결의 WAL이 새 DB에 섞이는 것을 막기 위해서입니다. 로컬 API를 먼저 멈추세요 (`scripts/stop_dev.sh` 또는 `docker compose stop backend`).
 - 교체 뒤 `PRAGMA quick_check`로 무결성을 확인하고, 교체 전·후 건수(전체·유형별·임베딩)를 출력합니다. 약 290MB 압축본 기준 20초 안팎이 걸립니다.
 - 반대 방향(로컬 → 운영 스냅샷 업로드)은 개발 계획서 11.2를 참고하세요. 운영 스냅샷을 로컬 DB로 덮어쓰면 운영에서만 동기화한 내용이 사라집니다.
+- **스냅샷 업로드 방식**: 서버는 동기화 뒤 스냅샷을 올릴 때 DB와 같은 크기의 백업 사본을 만들지 않고, 읽기 트랜잭션 하나 안에서 SQLite `sqlite_dbpage`로 모든 페이지를 읽어 압축기에 바로 넘깁니다(`method=dbpage`). Cloud Run의 `/tmp`는 메모리라 업로드 순간 사용량이 DB의 약 2.6배에서 1.6배로 줄고, 결과물은 이전 방식과 같습니다(1번 페이지 머리말 카운터만 다름). `sqlite_dbpage`가 없는 SQLite(예: Ubuntu 시스템 3.45 기반 로컬 `.venv`)나 `SNAPSHOT_DIRECT_COMPRESS_ENABLED=false`에서는 이전 방식(백업 사본 → 압축, `method=backup`)으로, 페이지 크기 재작성이 필요하면 `VACUUM INTO` 사본(`method=vacuum_into`)으로 올립니다. 기동 로그 `SQLite <버전>, sqlite_dbpage=True|False`와 업로드 로그의 `method=`로 확인합니다.
 
 ### 4.7 로컬 DB 페이지 크기 전환·단편화 해소 (`scripts/optimize_db.sh`)
 

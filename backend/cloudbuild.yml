@@ -104,7 +104,10 @@ steps:
         if [ "$$(id -u)" = 0 ]; then
           RUN_AS=(setpriv --reuid=10001 --regid=10001 --clear-groups --)
         fi
-        echo "[Test] $${RUN_AS[*]} pytest $${PYTEST_ARGS[*]}"
+        # I5-4: 운영 이미지의 SQLite 에는 sqlite_dbpage 가 있어야 한다(스냅샷 업로드가 백업 사본 없이 압축).
+        # 이 값이 있으면 sqlite_dbpage 테스트가 건너뛰지 않고 실패한다. setpriv 는 환경 변수를 그대로 넘긴다.
+        export REQUIRE_SQLITE_DBPAGE=1
+        echo "[Test] REQUIRE_SQLITE_DBPAGE=$${REQUIRE_SQLITE_DBPAGE} $${RUN_AS[*]} pytest $${PYTEST_ARGS[*]}"
         "$${RUN_AS[@]}" pytest "$${PYTEST_ARGS[@]}"
 
   - name: gcr.io/cloud-builders/docker
