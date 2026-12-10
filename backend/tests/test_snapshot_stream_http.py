@@ -47,6 +47,8 @@ class _FaultPlan:
     cut_after: dict[int, int] = field(default_factory=dict)
     corrupt: dict[int, int] = field(default_factory=dict)
     ignore_range: dict[int, bool] = field(default_factory=dict)
+    # Pretend decompressive transcoding (x-goog-stored-content-encoding: gzip), DEV_PLAN_I5_8 §4.4 C9.
+    transcode: bool = False
 
 
 class _FakeGcsServer(ThreadingHTTPServer):
@@ -137,7 +139,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("x-goog-generation", str(_GENERATION))
         self.send_header("x-goog-metageneration", "1")
         self.send_header("x-goog-stored-content-length", str(len(data)))
-        self.send_header("x-goog-stored-content-encoding", "identity")
+        self.send_header("x-goog-stored-content-encoding", "gzip" if plan.transcode else "identity")
         self.send_header("x-goog-hash", f"crc32c={srv.crc32c}")
         self.send_header("x-goog-hash", f"md5={srv.md5}")
         if status == 206:
@@ -303,4 +305,19 @@ def test_http_server_ignoring_range_after_a_drop_is_rejected(http_env: _Env) -> 
     with pytest.raises((DataCorruption, SnapshotDownloadError)):
         SnapshotManager(cfg, storage_client=http_env.client).download_snapshot()
 
+    _assert_untouched(cfg, old_sha)
+
+
+def test_http_transcoded_response_fails_at_once_without_touching_the_db(http_env: _Env) -> None:
+    """§4.4 C9 (added by the I5-8 test pass): a decompressive-transcoding response can only be resumed by seek(0);
+    the sink has no seek, so the restore fails immediately (no retry loop) and the live DB stays as it was."""
+    http_env.server.plan = _FaultPlan(transcode=True)
+    cfg = http_env.settings("t")
+    old_sha = _old_db(cfg)
+
+    with pytest.raises(Exception) as excinfo:
+        SnapshotManager(cfg, storage_client=http_env.client).download_snapshot()
+
+    assert not isinstance(excinfo.value, (DataCorruption, SnapshotDownloadError)), repr(excinfo.value)
+    assert len(http_env.server.media_log) == 1
     _assert_untouched(cfg, old_sha)

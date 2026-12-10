@@ -1465,3 +1465,28 @@ def test_every_upload_method_round_trips_through_the_stream_restore(
     assert facts == _db_facts(src_cfg.db_path)
     assert (facts["integrity"], facts["contents"]) == ("ok", 201)
     assert _snapshot_temp_files(tmp_path / "dst") == []
+
+
+@pytest.mark.parametrize(
+    ("compression", "payload", "match"),
+    [
+        ("zstd", b"", "zstd frame incomplete"),
+        ("zstd", zstd.ZstdCompressor().compress(b""), "not an SQLite database"),
+        ("gzip", b"", "gzip member incomplete"),
+        ("none", b"", "not an SQLite database"),
+        ("none", b"SQLite format 3\x00" + b"\x10\x00" + b"\x00" * 82, "whole number"),
+    ],
+    ids=["zstd-0-bytes", "zstd-empty-frame", "gzip-0-bytes", "none-0-bytes", "none-header-only"],
+)
+def test_empty_or_tiny_objects_fail_and_keep_the_live_db(
+    tmp_path: Path, compression: str, payload: bytes, match: str
+) -> None:
+    """Empty / header-only objects (size and crc32c metadata match them) never replace the live DB (I5-8 test pass)."""
+    cfg, fake_gcs, bucket, blob_name, _newer = _restored_instance(tmp_path, compression)
+    before = _live_state(cfg)
+    bucket.put_bytes(blob_name, payload)
+
+    with pytest.raises(SnapshotDownloadError, match=match):
+        SnapshotManager(cfg, storage_client=fake_gcs).download_snapshot()
+
+    _assert_failed_restore_left_everything(cfg, before)
