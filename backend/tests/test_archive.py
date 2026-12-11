@@ -711,6 +711,29 @@ def test_t19_verify_archive_file_detects_tampering(tmp_path: Path, case: str, me
         verify_archive_file(raw)
 
 
+def test_t19_quick_check_failure_alone_rejects_the_file(tmp_path: Path) -> None:
+    """I5-5 F6 (M40): a page that belongs to no b-tree ("never used") leaves every row readable and every hash
+    right; only PRAGMA quick_check sees it, and its result must reject the file."""
+    db = tmp_path / "src.db"
+    make_db(db)
+    path = tmp_path / "sep.sqlite"
+    export_file(db, "2026-09", path)
+    data = bytearray(path.read_bytes())
+    page_count = int.from_bytes(data[28:32], "big")
+    page_size = len(data) // page_count
+    data += bytes(page_size)
+    data[28:32] = (page_count + 1).to_bytes(4, "big")  # header database size now includes the orphan page
+    path.write_bytes(bytes(data))
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM contents").fetchone()[0] == 4  # still readable
+        assert "never used" in conn.execute("PRAGMA quick_check").fetchone()[0]
+    finally:
+        conn.close()
+    with pytest.raises(ArchiveVerifyError, match="quick_check"):
+        verify_archive_file(path)
+
+
 def test_t43_compare_with_db_reports_differences(tmp_path: Path) -> None:
     """Library half of T43 (verify --against-db): same month -> same; edited DB -> ids by kind of difference."""
     db = tmp_path / "src.db"
@@ -1211,11 +1234,20 @@ def test_t34_failure_in_second_file_rolls_back_only_that_file(tmp_path: Path, mo
 
     monkeypatch.setattr(archive_mod, "_before_restore_step", fail)
     target = tmp_path / "view.db"
-    with pytest.raises(RuntimeError, match="injected"):
-        restore(target, archives)
+    cfg = archive_settings(target)
+    init_db(target, settings=cfg)
+    conn = get_connection(target, settings=cfg)
+    try:
+        plan = plan_restore(conn, archives, embedding_model=MODEL, embedding_dim=768, policy="abort")
+        with pytest.raises(RuntimeError, match="injected"):
+            apply_restore(conn, plan)
+        # The restoring connection itself: the archive is detached and no transaction is left open.
+        assert [r[1] for r in conn.execute("PRAGMA database_list")] == ["main"]
+        assert not conn.in_transaction
+    finally:
+        conn.close()
     assert _ids(target, "SELECT published_date FROM contents") == ["2026-08-31"]
     assert _ids(target, "SELECT COUNT(*) FROM content_embeddings") == [1]
-    assert _ids(target, "PRAGMA database_list") == [0]  # nothing left attached in a new connection
 
     monkeypatch.setattr(archive_mod, "_before_restore_step", lambda label, step: None)
     plan, report = restore(target, archives)

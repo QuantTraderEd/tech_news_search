@@ -96,7 +96,7 @@ class UsageError(Exception):
 
 
 def _mb(n: int | None) -> str:
-    return "-" if n is None else f"{n / (1024 * 1024):,.1f} MB"
+    return "-" if n is None else f"{n / (1024 * 1024):,.1f} MiB"
 
 
 def _counts_text(counts: dict[str, Any]) -> str:
