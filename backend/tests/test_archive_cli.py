@@ -209,6 +209,20 @@ def test_t40_export_uses_marker_generation_only_when_unchanged(env: CliEnv) -> N
     assert [f.split("/")[0] for f in _local_copies(out3)] == CLOSED
 
 
+def test_malformed_published_date_is_reported_and_does_not_block_its_month(env: CliEnv) -> None:
+    """I5-5 F3: one "2026-11-05T00:00:00" row: 2026-11 is still exported (without it) and the row is counted."""
+    conn = get_connection(env.src, settings=archive_settings(env.src))
+    conn.execute("UPDATE contents SET published_date = published_date || 'T00:00:00' WHERE canonical_url = 'u:v2'")
+    conn.commit()
+    conn.close()
+    assert env.run("export", "--db", str(env.src), "--closed", *env.dirs) == 0
+    out = env.output()
+    assert re.search(r"published_date 가 YYYY-MM-DD 가 아닌 글 1건", out)
+    assert [f.split("/")[0] for f in _local_copies(env.out)] == CLOSED
+    manifest = _manifest_of(next((env.out / "2026-11").iterdir()), env.tmp)
+    assert manifest.counts["contents"] == 2 and manifest.month_closed is True
+
+
 # ---------------------------------------------------------------------------------------------
 # T41 ~ T42 confirmation and refusals
 # ---------------------------------------------------------------------------------------------

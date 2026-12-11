@@ -70,6 +70,9 @@ _MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 # published_date values that belong to a month: exactly YYYY-MM-DD (anything else is reported, never archived).
 _DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
+# The one "belongs to a month" condition: month counts, month selection (export, DB comparison), the malformed count
+# and the archive's "rows outside the month" check all use it, so a row like "2026-09-02T00:00:00" is in no month.
+_WELL_FORMED_DATE_SQL = f"{ARCHIVE_DATE_COLUMN} GLOB '{_DATE_GLOB}'"
 _INSERT_BATCH_ROWS = 500
 _COPY_CHUNK_BYTES = 1024 * 1024
 _EMBEDDING_TABLES = ("content_embeddings", "content_chunks")
@@ -339,8 +342,7 @@ def month_counts(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
     out: dict[str, dict[str, int]] = {}
     rows = conn.execute(
         f"SELECT substr({ARCHIVE_DATE_COLUMN}, 1, 7) AS m, source_type, COUNT(*) FROM main.contents "
-        f"WHERE {ARCHIVE_DATE_COLUMN} GLOB ? GROUP BY 1, 2 ORDER BY 1, 2",
-        (_DATE_GLOB,),
+        f"WHERE {_WELL_FORMED_DATE_SQL} GROUP BY 1, 2 ORDER BY 1, 2"
     ).fetchall()
     for month, source_type, count in rows:
         entry = out.setdefault(month, {"contents": 0, "news": 0, "telegram": 0, "twitter": 0})
@@ -352,8 +354,7 @@ def month_counts(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
 def malformed_date_count(conn: sqlite3.Connection) -> int:
     """Documents whose published_date is not YYYY-MM-DD (they belong to no month and are never archived)."""
     row = conn.execute(
-        f"SELECT COUNT(*) FROM main.contents WHERE {ARCHIVE_DATE_COLUMN} IS NULL OR NOT ({ARCHIVE_DATE_COLUMN} GLOB ?)",
-        (_DATE_GLOB,),
+        f"SELECT COUNT(*) FROM main.contents WHERE {ARCHIVE_DATE_COLUMN} IS NULL OR NOT ({_WELL_FORMED_DATE_SQL})"
     ).fetchone()
     return int(row[0])
 
@@ -487,7 +488,7 @@ def _after_table_read(table: str) -> None:
 
 
 def _month_ids_sql(with_ids: bool) -> str:
-    sql = f"SELECT id FROM main.contents WHERE substr({ARCHIVE_DATE_COLUMN}, 1, 7) = ?"
+    sql = f"SELECT id FROM main.contents WHERE {_WELL_FORMED_DATE_SQL} AND substr({ARCHIVE_DATE_COLUMN}, 1, 7) = ?"
     if with_ids:
         sql += " AND id IN (SELECT value FROM json_each(?))"
     return sql
@@ -777,8 +778,8 @@ def verify_archive_file(path: Path) -> ArchiveManifest:
             raise ArchiveVerifyError(f"{name}: content_sha256 이 명세와 다릅니다")
         outside = conn.execute(
             f"SELECT COUNT(*) FROM contents WHERE {ARCHIVE_DATE_COLUMN} IS NULL "
-            f"OR NOT ({ARCHIVE_DATE_COLUMN} GLOB ?) OR substr({ARCHIVE_DATE_COLUMN}, 1, 7) != ?",
-            (_DATE_GLOB, manifest.month),
+            f"OR NOT ({_WELL_FORMED_DATE_SQL}) OR substr({ARCHIVE_DATE_COLUMN}, 1, 7) != ?",
+            (manifest.month,),
         ).fetchone()[0]
         if outside:
             raise ArchiveVerifyError(f"{name}: {manifest.month} 달 밖 행 {outside}건")

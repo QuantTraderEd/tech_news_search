@@ -285,6 +285,45 @@ def test_t4_month_counts_and_malformed_dates(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_t4_malformed_date_with_a_month_prefix_is_in_no_month_and_does_not_block_it(tmp_path: Path) -> None:
+    """I5-5 F3: "2026-09-02T00:00:00" starts like 2026-09 but is not YYYY-MM-DD. Counting, selecting (export and
+    DB comparison) and the archive's own check use one condition, so the month is archived without that row."""
+    bad = [
+        {"url": "u:bad-iso", "date": "2026-09-02T00:00:00", "chunks": 2},
+        {"url": "u:bad-short", "date": "2026-09-1"},
+        {"url": "u:bad-slash", "date": "2026/09/01"},
+    ]
+    clean, mixed = tmp_path / "clean.db", tmp_path / "mixed.db"
+    make_db(clean)
+    make_db(mixed, STANDARD_DOCS + bad)
+    conn = get_connection(mixed, settings=archive_settings(mixed), read_only=True)
+    try:
+        assert month_counts(conn)["2026-09"]["contents"] == 4
+        assert malformed_date_count(conn) == 3
+        bad_ids = [r[0] for r in conn.execute("SELECT id FROM contents WHERE canonical_url LIKE 'u:bad-%'")]
+        manifest = export_to(conn, "2026-09", tmp_path / "mixed.sqlite")
+        assert archive_mod.compare_with_db(conn, tmp_path / "mixed.sqlite", manifest).same
+    finally:
+        conn.close()
+    assert manifest.counts["contents"] == 4 and manifest.counts["content_chunks"] == 5
+    assert manifest.content_sha256 == export_file(clean, "2026-09", tmp_path / "clean.sqlite").content_sha256
+    archived = sqlite3.connect(tmp_path / "mixed.sqlite")
+    try:
+        for table, column in (
+            ("contents", "id"),
+            ("content_embeddings", "content_id"),
+            ("content_chunks", "content_id"),
+        ):
+            rows = archived.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {column} IN (SELECT value FROM json_each(?))",
+                (json.dumps(bad_ids),),
+            ).fetchone()[0]
+            assert rows == 0, table
+    finally:
+        archived.close()
+    verify_archive_file(tmp_path / "mixed.sqlite")
+
+
 # ---------------------------------------------------------------------------------------------
 # T5 ~ T9 hashes and format
 # ---------------------------------------------------------------------------------------------
