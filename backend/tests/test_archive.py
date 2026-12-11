@@ -6,9 +6,176 @@ No real GCS or Gemini call: GCS is tests/fake_gcs.py, embeddings are arbitrary b
 
 from __future__ import annotations
 
-import pytest
+import base64
+import datetime as dt
+import hashlib
+import json
+import sqlite3
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
-from app.config import DEFAULT_GCS_ARCHIVE_PREFIX, get_settings
+import pytest
+import zstandard as zstd
+
+import app.db.archive as archive_mod
+from app.config import DEFAULT_GCS_ARCHIVE_PREFIX, Settings, get_settings
+from app.db.archive import (
+    ARCHIVE_TABLES,
+    ArchiveError,
+    ArchiveManifest,
+    ArchiveVerifyError,
+    canonical_line,
+    compress_archive,
+    compute_hashes,
+    decompress_archive,
+    export_month,
+    is_month_closed,
+    malformed_date_count,
+    manifest_hashes,
+    month_counts,
+    next_month,
+    parse_month,
+    parse_month_spec,
+    verify_archive_file,
+)
+from app.db.connection import get_connection, init_db
+
+SNAP_BLOB = "search_db/news_search.db.zst"
+CREATED_AT = "2026-12-11T05:10:12+00:00"
+CREATED_BY = {"app": "tech_news_search", "build": "test", "python": "3", "sqlite": "3", "zstandard": "0"}
+MODEL = "gemini-embedding-001"
+
+# ---------------------------------------------------------------------------------------------
+# Helpers shared with test_archive_cli.py (no test_* names here)
+# ---------------------------------------------------------------------------------------------
+
+
+def archive_settings(db_path: Path, **overrides: Any) -> Settings:
+    return replace(
+        get_settings(),
+        storage_mode="local",
+        db_path=db_path,
+        gcs_bucket_name="test-bucket",
+        gcs_snapshot_blob=SNAP_BLOB,
+        gcs_archive_prefix="search_db/archive/v1",
+        gemini_embedding_model=MODEL,
+        gemini_embedding_dim=768,
+        **overrides,
+    )
+
+
+def vector(seed: int, salt: str = "") -> bytes:
+    """1,536 arbitrary bytes standing in for a 768-dim float16 embedding."""
+    return (hashlib.sha256(f"{seed}{salt}".encode()).digest() * 48)[:1536]
+
+
+def add_doc(
+    conn: sqlite3.Connection,
+    *,
+    url: str,
+    date: str,
+    doc_id: int | None = None,
+    source_type: str = "twitter",
+    title: str | None = None,
+    body: str | None = None,
+    summary: str | None = None,
+    chunks: int = 0,
+    embed: bool = True,
+    model: str = MODEL,
+    dims: int = 768,
+) -> int:
+    """Insert one document (+ embedding + chunks) through the app schema; returns its id."""
+    title = title if title is not None else f"제목 {url}"
+    body = body if body is not None else f"본문 {url} " + "가나다라마바사 " * 5
+    cur = conn.execute(
+        """
+        INSERT INTO contents (id, canonical_url, url, source_type, source, source_label, published_date,
+                              published_at, title, summary, clean_content, collected_ymd, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'src', 'Src', ?, ?, ?, ?, ?, '20261201', 'c', 'u')
+        """,
+        (doc_id, url, url, source_type, date, f"{date}T01:02:03+00:00", title, summary, body),
+    )
+    new_id = int(doc_id if doc_id is not None else cur.lastrowid)
+    if embed:
+        conn.execute(
+            "INSERT INTO content_embeddings (content_id, model, dimensions, content_hash, embedding, embedded_at) "
+            "VALUES (?, ?, ?, ?, ?, 'e')",
+            (new_id, model, dims, f"h{new_id}", vector(new_id)),
+        )
+    for i in range(chunks):
+        conn.execute(
+            "INSERT INTO content_chunks (content_id, chunk_index, char_start, char_end, chunk_hash, model, dimensions,"
+            " embedding, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'e')",
+            (new_id, i, i * 10, i * 10 + 10, f"c{new_id}.{i}", model, dims, vector(new_id, f"c{i}")),
+        )
+    return new_id
+
+
+def make_db(path: Path, docs: list[dict[str, Any]] | None = None) -> Settings:
+    """App-schema DB (init_db) with the given documents (defaults: STANDARD_DOCS). All connections are closed."""
+    cfg = archive_settings(path)
+    init_db(path, settings=cfg)
+    conn = get_connection(path, settings=cfg)
+    try:
+        for doc in STANDARD_DOCS if docs is None else docs:
+            add_doc(conn, **doc)
+        conn.commit()
+    finally:
+        conn.close()
+    return cfg
+
+
+STANDARD_DOCS: list[dict[str, Any]] = [
+    {"url": "https://x.com/a/1", "date": "2026-08-31", "chunks": 2},
+    {"url": "https://x.com/a/2", "date": "2026-09-01", "source_type": "telegram", "chunks": 3},
+    {"url": "https://x.com/a/3", "date": "2026-09-15", "source_type": "news", "summary": "요약"},
+    {"url": "https://x.com/a/4", "date": "2026-09-30"},
+    {"url": "https://x.com/a/5", "date": "2026-10-01", "chunks": 1},
+    {"url": "https://x.com/a/6", "date": "2026-09-20", "chunks": 2, "title": "HBM 공급"},
+    {"url": "https://x.com/a/7", "date": "2025-11-03"},
+]
+
+
+def export_to(conn: sqlite3.Connection, month: str, dest: Path, **kwargs: Any) -> ArchiveManifest:
+    kwargs.setdefault("source_generation", 1796950263206035)
+    kwargs.setdefault("source_blob", SNAP_BLOB)
+    kwargs.setdefault("created_at", CREATED_AT)
+    kwargs.setdefault("created_by", CREATED_BY)
+    return export_month(conn, month, dest, **kwargs)
+
+
+def export_file(db_path: Path, month: str, dest: Path, **kwargs: Any) -> ArchiveManifest:
+    conn = get_connection(db_path, settings=archive_settings(db_path), read_only=True)
+    try:
+        return export_to(conn, month, dest, **kwargs)
+    finally:
+        conn.close()
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def rewrite_manifest(path: Path, **changes: Any) -> None:
+    """Recompute counts/hashes/embedding_models of an (edited) archive file so only the intended check fails."""
+    conn = sqlite3.connect(path)
+    try:
+        meta = {k: json.loads(v) for k, v in conn.execute("SELECT key, value FROM archive_meta")}
+        hashes = compute_hashes(conn, meta["columns"])
+        meta["hashes"] = manifest_hashes(hashes)
+        meta["counts"].update({t: hashes[t][0] for t in ARCHIVE_TABLES})
+        meta["embedding_models"] = archive_mod._embedding_model_groups(conn)
+        meta.update(changes)
+        conn.execute("DELETE FROM archive_meta")
+        conn.executemany(
+            "INSERT INTO archive_meta (key, value) VALUES (?, ?)",
+            [(k, json.dumps(v, ensure_ascii=False, sort_keys=True)) for k, v in meta.items()],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
 
 # ---------------------------------------------------------------------------------------------
 # T1 settings
@@ -49,3 +216,476 @@ def test_t1_archive_prefix_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     # A sibling prefix that merely shares the leading characters is fine.
     monkeypatch.setenv("GCS_ARCHIVE_PREFIX", "search_db/news")
     assert get_settings().gcs_archive_prefix == "search_db/news"
+
+
+# ---------------------------------------------------------------------------------------------
+# T2 ~ T4 months
+# ---------------------------------------------------------------------------------------------
+
+
+def test_t2_parse_month_and_spec() -> None:
+    assert parse_month("2026-09") == "2026-09"
+    for bad in ("2026-9", "202609", "2026-13", "2026-00", "", "2026-09-01"):
+        with pytest.raises(ValueError):
+            parse_month(bad)
+    closed = parse_month_spec("2025-11..2026-11")
+    assert len(closed) == 13 and closed[0] == "2025-11" and closed[-1] == "2026-11"
+    assert parse_month_spec("2026-03,2026-01,2026-03") == ["2026-01", "2026-03"]
+    assert parse_month_spec(" 2026-12..2027-01 , 2026-11 ") == ["2026-11", "2026-12", "2027-01"]
+    for bad in ("2026-11..2026-01", "2026-01,", "", "2026-1..2026-02", "2000-01..2020-01"):
+        with pytest.raises(ValueError):
+            parse_month_spec(bad)
+    assert len(parse_month_spec("2000-01..2019-12")) == 240  # the maximum
+    with pytest.raises(ValueError, match="240"):
+        parse_month_spec("2000-01..2020-01")  # 241 months
+    assert next_month("2026-12") == "2027-01" and next_month("2026-01") == "2026-02"
+
+
+def test_t3_is_month_closed_uses_utc_date_and_grace_days() -> None:
+    assert not is_month_closed("2026-11", today=dt.date(2026, 12, 5))
+    assert is_month_closed("2026-11", today=dt.date(2026, 12, 6))
+    assert not is_month_closed("2026-11", today=dt.date(2026, 11, 30), grace_days=0)
+    assert is_month_closed("2026-11", today=dt.date(2026, 12, 1), grace_days=0)
+    assert not is_month_closed("2026-12", today=dt.date(2027, 1, 5))
+    assert is_month_closed("2026-12", today=dt.date(2027, 1, 6))
+    assert not is_month_closed("2026-12", today=dt.date(2026, 12, 11))
+    with pytest.raises(ValueError):
+        is_month_closed("2026-11", today=dt.date(2026, 12, 6), grace_days=-1)
+
+
+def test_t4_month_counts_and_malformed_dates(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(
+        db,
+        STANDARD_DOCS
+        + [
+            {"url": "https://x.com/bad/1", "date": "2026/09/01"},
+            {"url": "https://x.com/bad/2", "date": "2026-09"},
+        ],
+    )
+    conn = get_connection(db, settings=archive_settings(db), read_only=True)
+    try:
+        counts = month_counts(conn)
+        assert counts["2026-09"] == {"contents": 4, "news": 1, "telegram": 1, "twitter": 2}
+        assert counts["2026-08"]["contents"] == 1 and counts["2026-10"]["contents"] == 1
+        assert sorted(counts) == ["2025-11", "2026-08", "2026-09", "2026-10"]
+        assert malformed_date_count(conn) == 2
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# T5 ~ T9 hashes and format
+# ---------------------------------------------------------------------------------------------
+
+
+def test_t5_canonical_line() -> None:
+    assert canonical_line((1, "가", None, b"\x00\x01", 1.5)) == '[1,"가",null,{"b64":"AAE="},1.5]\n'.encode()
+    assert canonical_line([memoryview(b"\xff")]) == b'[{"b64":"/w=="}]\n'
+    with pytest.raises(ValueError):
+        canonical_line([float("nan")])
+    with pytest.raises(TypeError):
+        canonical_line([object()])
+    with pytest.raises(TypeError):
+        canonical_line([True])
+
+
+def _independent_line(values: list[Any]) -> bytes:
+    """§5.2 re-implemented with json/hashlib/base64 only (not the module's functions)."""
+    out = []
+    for v in values:
+        out.append({"b64": base64.b64encode(v).decode("ascii")} if isinstance(v, bytes) else v)
+    return (json.dumps(out, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _independent_content_sha256(path: Path) -> tuple[str, dict[str, str]]:
+    conn = sqlite3.connect(path)
+    try:
+        per_table: dict[str, tuple[int, str]] = {}
+        orders = {"contents": "id", "content_embeddings": "content_id", "content_chunks": "content_id, chunk_index"}
+        for table, order in orders.items():
+            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+            sha = hashlib.sha256(_independent_line(cols))
+            n = 0
+            for row in conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY {order}"):
+                sha.update(_independent_line(list(row)))
+                n += 1
+            per_table[table] = (n, sha.hexdigest())
+    finally:
+        conn.close()
+    text = "".join(f"{t} {n} {h}\n" for t, (n, h) in per_table.items())
+    return hashlib.sha256(text.encode("ascii")).hexdigest(), {t: h for t, (_, h) in per_table.items()}
+
+
+def test_t6_content_sha256_matches_independent_implementation(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    sep = export_file(db, "2026-09", tmp_path / "sep.sqlite")
+    expected, tables = _independent_content_sha256(tmp_path / "sep.sqlite")
+    assert sep.content_sha256 == expected
+    assert {t: sep.hashes[t] for t in ARCHIVE_TABLES} == tables
+    assert (sep.counts["contents"], sep.counts["content_embeddings"], sep.counts["content_chunks"]) == (4, 4, 5)
+
+    # A month without chunks: the chunk table hash is the hash of the column line alone.
+    nov = export_file(db, "2025-11", tmp_path / "nov.sqlite")
+    chunk_cols = nov.columns["content_chunks"]
+    assert nov.counts["content_chunks"] == 0
+    assert nov.hashes["content_chunks"] == hashlib.sha256(_independent_line(chunk_cols)).hexdigest()
+    assert nov.content_sha256 == _independent_content_sha256(tmp_path / "nov.sqlite")[0]
+
+
+def test_t7_bytes_reproducible_only_with_same_created_at(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    a = export_file(db, "2026-09", tmp_path / "a.sqlite")
+    b = export_file(db, "2026-09", tmp_path / "b.sqlite")
+    c = export_file(db, "2026-09", tmp_path / "c.sqlite", created_at="2027-01-01T00:00:00+00:00")
+    assert file_sha256(tmp_path / "a.sqlite") == file_sha256(tmp_path / "b.sqlite")
+    assert file_sha256(tmp_path / "a.sqlite") != file_sha256(tmp_path / "c.sqlite")
+    assert a.content_sha256 == b.content_sha256 == c.content_sha256
+    compress_archive(tmp_path / "a.sqlite", tmp_path / "a.zst")
+    compress_archive(tmp_path / "b.sqlite", tmp_path / "b.zst")
+    assert file_sha256(tmp_path / "a.zst") == file_sha256(tmp_path / "b.zst")
+
+
+def test_t8_manifest_and_archive_schema(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    dest = tmp_path / "sep.sqlite"
+    manifest = export_file(db, "2026-09", dest)
+
+    arc = sqlite3.connect(dest)
+    src = sqlite3.connect(db)
+    try:
+        meta = {k: json.loads(v) for k, v in arc.execute("SELECT key, value FROM archive_meta")}
+        assert set(meta) == set(archive_mod.MANIFEST_KEYS)
+        assert meta["format"] == "tns-month-archive" and meta["format_version"] == 1
+        assert meta["month"] == "2026-09" and meta["date_column"] == "published_date"
+        assert meta["selection"] == {"kind": "month"} and meta["month_closed"] is True
+        assert meta["source_generation"] == 1796950263206035 and meta["source_blob"] == SNAP_BLOB
+        assert meta["created_at"] == CREATED_AT and meta["created_by"] == CREATED_BY
+        for table in ARCHIVE_TABLES:
+            assert meta["columns"][table] == [r[1] for r in src.execute(f"PRAGMA table_info({table})")]
+        ids = [r[0] for r in src.execute("SELECT id FROM contents WHERE published_date LIKE '2026-09%' ORDER BY id")]
+        assert meta["id_range"] == [ids[0], ids[-1]]
+        assert meta["published_date_range"] == ["2026-09-01", "2026-09-30"]
+        assert meta["counts"] == {
+            "contents": 4,
+            "content_embeddings": 4,
+            "content_chunks": 5,
+            "chunk_docs": 2,
+            "by_source_type": {"news": 1, "telegram": 1, "twitter": 2},
+        }
+        assert meta["embedding_models"] == [
+            {"table": "content_embeddings", "model": MODEL, "dimensions": 768, "rows": 4},
+            {"table": "content_chunks", "model": MODEL, "dimensions": 768, "rows": 5},
+        ]
+        assert meta == manifest.as_dict()
+
+        ddl = {r[0]: r[1] for r in src.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'")}
+        arc_objects = {(r[0], r[1]): r[2] for r in arc.execute("SELECT type, name, sql FROM sqlite_master")}
+        for table in ARCHIVE_TABLES:
+            assert arc_objects[("table", table)] == ddl[table]
+        assert {name for kind, name in arc_objects if kind == "table"} == {
+            "contents",
+            "content_embeddings",
+            "content_chunks",
+            "archive_meta",
+            "sqlite_sequence",
+        }
+        assert not [key for key in arc_objects if key[0] in ("trigger", "view")]
+        assert not [key for key in arc_objects if key[0] == "index" and not key[1].startswith("sqlite_autoindex")]
+        assert arc.execute("PRAGMA page_size").fetchone()[0] == 16384
+        assert arc.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    finally:
+        arc.close()
+        src.close()
+
+
+def test_t9_extra_source_column_is_archived(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE contents ADD COLUMN extra TEXT")
+    conn.execute("UPDATE contents SET extra = 'x-' || id WHERE published_date = '2026-09-15'")
+    conn.commit()
+    conn.close()
+    manifest = export_file(db, "2026-09", tmp_path / "sep.sqlite")
+    assert manifest.columns["contents"][-1] == "extra"
+    arc = sqlite3.connect(tmp_path / "sep.sqlite")
+    try:
+        assert arc.execute("SELECT COUNT(*) FROM contents WHERE extra LIKE 'x-%'").fetchone()[0] == 1
+    finally:
+        arc.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# T10 ~ T16 export
+# ---------------------------------------------------------------------------------------------
+
+
+def _ids(path: Path, sql: str) -> list[Any]:
+    conn = sqlite3.connect(path)
+    try:
+        return [r[0] for r in conn.execute(sql)]
+    finally:
+        conn.close()
+
+
+def test_t10_month_boundaries_and_related_rows(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    dest = tmp_path / "sep.sqlite"
+    export_file(db, "2026-09", dest)
+    assert _ids(dest, "SELECT published_date FROM contents ORDER BY published_date") == [
+        "2026-09-01",
+        "2026-09-15",
+        "2026-09-20",
+        "2026-09-30",
+    ]
+    sep_ids = set(_ids(dest, "SELECT id FROM contents"))
+    assert set(_ids(dest, "SELECT content_id FROM content_embeddings")) == sep_ids
+    assert set(_ids(dest, "SELECT content_id FROM content_chunks")) <= sep_ids
+    # The neighbours' chunks (2026-08-31: 2 chunks, 2026-10-01: 1 chunk) are not in the September file.
+    assert len(_ids(dest, "SELECT content_id FROM content_chunks")) == 5
+
+
+def test_t11_content_ids_subset(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    sep = set(_ids(db, "SELECT id FROM contents WHERE published_date LIKE '2026-09%'"))
+    aug = _ids(db, "SELECT id FROM contents WHERE published_date LIKE '2026-08%'")
+    pick = sorted(sep)[:2]
+    manifest = export_file(db, "2026-09", tmp_path / "sub.sqlite", content_ids=[*pick, *aug, 99999, pick[0]])
+    assert manifest.selection == {"kind": "subset", "requested_ids": 4}
+    assert _ids(tmp_path / "sub.sqlite", "SELECT id FROM contents ORDER BY id") == pick
+    with pytest.raises(ArchiveError, match="없습니다"):
+        export_file(db, "2026-09", tmp_path / "none.sqlite", content_ids=[*aug, 99999])
+    assert not (tmp_path / "none.sqlite").exists()
+    with pytest.raises(ArchiveError, match="비어"):
+        export_file(db, "2026-09", tmp_path / "empty.sqlite", content_ids=[])
+
+
+def test_t12_empty_month_raises_without_file(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    with pytest.raises(ArchiveError):
+        export_file(db, "2026-07", tmp_path / "jul.sqlite")
+    assert not (tmp_path / "jul.sqlite").exists()
+    assert not (tmp_path / "jul.sqlite-journal").exists()
+
+
+def test_t13_existing_dest_is_not_touched(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    dest = tmp_path / "sep.sqlite"
+    dest.write_bytes(b"keep me")
+    with pytest.raises(FileExistsError):
+        export_file(db, "2026-09", dest)
+    assert dest.read_bytes() == b"keep me"
+
+
+def test_t14_source_connection_and_file_untouched(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    cfg = make_db(db)
+    before = file_sha256(db)  # every connection is closed here
+    conn = get_connection(db, settings=cfg, read_only=True)
+    try:
+        conn.execute("BEGIN")
+        conn.execute("SELECT COUNT(*) FROM contents").fetchone()
+        with pytest.raises(ArchiveError, match="트랜잭션"):
+            export_to(conn, "2026-09", tmp_path / "x.sqlite")
+        assert not (tmp_path / "x.sqlite").exists()
+        conn.execute("ROLLBACK")
+        export_to(conn, "2026-09", tmp_path / "sep.sqlite")
+        assert not conn.in_transaction
+        assert [r[1] for r in conn.execute("PRAGMA database_list")] == ["main"]
+    finally:
+        conn.close()
+    assert file_sha256(db) == before
+
+
+def test_t15_one_read_snapshot_despite_concurrent_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T15: another connection commits right after the first table was read (deterministic hook, no sleep)."""
+    db = tmp_path / "src.db"
+    cfg = make_db(db)
+    baseline = export_file(db, "2026-09", tmp_path / "baseline.sqlite")
+    writer = get_connection(db, settings=cfg)
+    calls: list[str] = []
+
+    def concurrent_write(table: str) -> None:
+        calls.append(table)
+        if table != "contents":
+            return
+        add_doc(writer, url="https://x.com/late/1", date="2026-09-10", chunks=2)
+        sep_id = writer.execute("SELECT MIN(id) FROM contents WHERE published_date LIKE '2026-09%'").fetchone()[0]
+        writer.execute("UPDATE content_embeddings SET embedding = ? WHERE content_id = ?", (vector(0, "x"), sep_id))
+        writer.execute("DELETE FROM content_chunks WHERE content_id = (SELECT MIN(content_id) FROM content_chunks)")
+        writer.commit()
+
+    monkeypatch.setattr(archive_mod, "_after_table_read", concurrent_write)
+    src = get_connection(db, settings=cfg)
+    try:
+        during = export_to(src, "2026-09", tmp_path / "during.sqlite")
+    finally:
+        src.close()
+    monkeypatch.setattr(archive_mod, "_after_table_read", lambda table: None)
+    after = export_file(db, "2026-09", tmp_path / "after.sqlite")
+    writer.close()
+
+    assert calls == list(ARCHIVE_TABLES)
+    assert during.content_sha256 == baseline.content_sha256
+    assert during.counts == baseline.counts
+    assert after.counts["contents"] == baseline.counts["contents"] + 1
+    assert after.content_sha256 != baseline.content_sha256
+
+
+def test_t16_failure_midway_leaves_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "src.db"
+    cfg = make_db(db)
+
+    def boom(table: str) -> None:
+        if table == "content_embeddings":
+            raise RuntimeError("injected write failure")
+
+    monkeypatch.setattr(archive_mod, "_after_table_read", boom)
+    conn = get_connection(db, settings=cfg, read_only=True)
+    try:
+        with pytest.raises(RuntimeError, match="injected"):
+            export_to(conn, "2026-09", tmp_path / "sep.sqlite")
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+    assert not (tmp_path / "sep.sqlite").exists()
+    assert not (tmp_path / "sep.sqlite-journal").exists()
+    monkeypatch.setattr(archive_mod, "_after_table_read", lambda table: None)
+    with pytest.raises(sqlite3.OperationalError):
+        export_file(db, "2026-09", tmp_path / "missing_dir" / "sep.sqlite")
+    assert not (tmp_path / "missing_dir").exists()
+
+
+# ---------------------------------------------------------------------------------------------
+# T17 ~ T19 compression and verification
+# ---------------------------------------------------------------------------------------------
+
+
+def _exported_zst(tmp_path: Path) -> tuple[Path, Path, ArchiveManifest]:
+    db = tmp_path / "src.db"
+    make_db(db)
+    raw = tmp_path / "sep.sqlite"
+    manifest = export_file(db, "2026-09", raw)
+    zst = tmp_path / "sep.sqlite.zst"
+    compress_archive(raw, zst)
+    return raw, zst, manifest
+
+
+def test_t17_compress_round_trip_with_checksum_and_size(tmp_path: Path) -> None:
+    raw, zst, manifest = _exported_zst(tmp_path)
+    params = zstd.get_frame_parameters(zst.read_bytes()[:18])
+    assert params.content_size == raw.stat().st_size
+    assert params.has_checksum
+    out = tmp_path / "round.sqlite"
+    assert decompress_archive(zst, out) == raw.stat().st_size
+    assert out.read_bytes() == raw.read_bytes()
+    assert verify_archive_file(out) == manifest
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda b: b[: len(b) // 2] + bytes([b[len(b) // 2] ^ 0xFF]) + b[len(b) // 2 + 1 :], "checksum|orrupt"),
+        (lambda b: b[:-100], "incomplete"),
+        (lambda b: b + b"\x00" * 8, "after the end"),
+    ],
+    ids=["flip", "truncate", "append"],
+)
+def test_t18_damaged_compressed_file(tmp_path: Path, mutate: Any, message: str) -> None:
+    _, zst, _ = _exported_zst(tmp_path)
+    zst.write_bytes(mutate(zst.read_bytes()))
+    out = tmp_path / "out.sqlite"
+    with pytest.raises(ArchiveVerifyError, match=message):
+        decompress_archive(zst, out)
+    assert not out.exists()
+
+
+def _edit(path: Path, *sql: str) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        for statement in sql:
+            conn.execute(statement)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("value", "contents 해시"),
+        ("delete", "건수"),
+        ("other_month", "달 밖"),
+        ("orphan", "고아"),
+        ("missing_key", "필수 키"),
+        ("format_version", "형식 버전"),
+        ("extra_column", "열 목록"),
+        ("not_sqlite", "SQLite"),
+    ],
+)
+def test_t19_verify_archive_file_detects_tampering(tmp_path: Path, case: str, message: str) -> None:
+    raw, _, manifest = _exported_zst(tmp_path)
+    first = manifest.id_range[0]
+    if case == "value":
+        _edit(raw, f"UPDATE contents SET title = title || '!' WHERE id = {first}")
+    elif case == "delete":
+        _edit(raw, f"DELETE FROM content_embeddings WHERE content_id = {first}")
+    elif case == "other_month":
+        _edit(
+            raw,
+            "INSERT INTO contents (id, canonical_url, url, source_type, source, source_label, published_date,"
+            " published_at, title, clean_content, collected_ymd, created_at, updated_at) VALUES (99999, 'u:x', 'u:x',"
+            " 'twitter', 's', 'S', '2026-10-01', '2026-10-01', 't', 'b', '20261001', 'c', 'u')",
+        )
+        rewrite_manifest(raw)
+    elif case == "orphan":
+        _edit(raw, "INSERT INTO content_embeddings VALUES (99999, 'gemini-embedding-001', 768, 'h', x'00', 'e')")
+        rewrite_manifest(raw)
+    elif case == "missing_key":
+        _edit(raw, "DELETE FROM archive_meta WHERE key = 'created_by'")
+    elif case == "format_version":
+        rewrite_manifest(raw, format_version=2)
+    elif case == "extra_column":
+        _edit(raw, "ALTER TABLE contents ADD COLUMN extra TEXT")
+    elif case == "not_sqlite":
+        raw.write_bytes(b"not a database" * 100)
+    with pytest.raises(ArchiveVerifyError, match=message):
+        verify_archive_file(raw)
+
+
+def test_t43_compare_with_db_reports_differences(tmp_path: Path) -> None:
+    """Library half of T43 (verify --against-db): same month -> same; edited DB -> ids by kind of difference."""
+    db = tmp_path / "src.db"
+    cfg = make_db(db)
+    raw = tmp_path / "sep.sqlite"
+    manifest = export_file(db, "2026-09", raw)
+    conn = get_connection(db, settings=cfg, read_only=True)
+    try:
+        same = archive_mod.compare_with_db(conn, raw, manifest)
+    finally:
+        conn.close()
+    assert same.same and same.db_counts == {"contents": 4, "content_embeddings": 4, "content_chunks": 5}
+
+    conn = get_connection(db, settings=cfg)
+    try:
+        ids = [r[0] for r in conn.execute("SELECT id FROM contents WHERE published_date LIKE '2026-09%' ORDER BY id")]
+        conn.execute("UPDATE contents SET title = '수정' WHERE id = ?", (ids[0],))
+        conn.execute("DELETE FROM content_chunks WHERE content_id = ? AND chunk_index = 0", (ids[-1],))
+        conn.execute("DELETE FROM contents WHERE id = ?", (ids[1],))
+        new_id = add_doc(conn, url="https://x.com/new/1", date="2026-09-09")
+        conn.commit()
+        diff = archive_mod.compare_with_db(conn, raw, manifest)
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+    assert not diff.same
+    assert diff.only_archive == [ids[1]] and diff.only_db == [new_id]
+    assert diff.differ == sorted([ids[0], ids[-1]])
