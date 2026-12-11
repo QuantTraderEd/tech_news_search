@@ -41,7 +41,9 @@ def get_connection(
 
     timeout_sec = max(cfg.sqlite_busy_timeout_ms / 1000.0, 1.0)
     if read_only and not is_memory:
-        uri = f"file:{target}?mode=ro"
+        # as_uri() percent-encodes the path: a raw "%20", "#" or "?" in it would otherwise be decoded or cut
+        # by SQLite's URI parser and open (or create) a different file.
+        uri = Path(target).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=timeout_sec, check_same_thread=False)
     else:
         conn = sqlite3.connect(target, timeout=timeout_sec, check_same_thread=False)

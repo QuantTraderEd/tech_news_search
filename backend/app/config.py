@@ -198,6 +198,35 @@ def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_S
     return value
 
 
+# I5-5: monthly archive objects live under gs://<GCS_BUCKET_NAME>/<GCS_ARCHIVE_PREFIX>/YYYY-MM/part-<G>.sqlite.zst
+# (same bucket as the snapshot, G = source snapshot generation),
+# see doc/plans/DEV_PLAN_I5_5_MONTHLY_ARCHIVE_EXPORT_RESTORE_20261211.md.
+DEFAULT_GCS_ARCHIVE_PREFIX = "search_db/archive/v1"
+
+
+def _parse_archive_prefix(raw_value: str | None, snapshot_blob: str) -> str:
+    """Unset/empty -> default; strips blanks and slashes; rejects unsafe paths and any overlap with the snapshot.
+
+    The snapshot object must never sit under the archive prefix: listing and naming rules of the archive tools would
+    then see (and could act on) the snapshot.
+    """
+    value = (raw_value or "").strip().strip("/")
+    if not value:
+        value = DEFAULT_GCS_ARCHIVE_PREFIX
+    parts = value.split("/")
+    if any(not part or part in (".", "..") for part in parts) or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(
+            f"Unsupported GCS_ARCHIVE_PREFIX '{raw_value}'. Expected slash-separated names without '//', "
+            "whitespace, control characters or '.'/'..' segments."
+        )
+    blob = (snapshot_blob or "").strip().lstrip("/")
+    if blob == value or blob.startswith(value + "/"):
+        raise ValueError(
+            f"Unsupported GCS_ARCHIVE_PREFIX '{raw_value}': the snapshot object '{blob}' would be inside it."
+        )
+    return value
+
+
 # -----------------------------------------------------------------------------
 # I1-2 / I1-3: RAG retrieval re-ranking (recency decay + near-duplicate suppression)
 # Defaults were tuned on a copy of the 56,256-row production DB, see
@@ -293,6 +322,9 @@ class Settings:
     # I5-8: snapshot download decompresses the GCS byte stream straight into the restored DB file instead of first
     # saving the compressed object to /tmp (RAM on Cloud Run). False keeps the compressed temp file (method=file).
     snapshot_stream_download_enabled: bool = True
+    # I5-5: GCS prefix of the monthly archive objects (archive_cli export/upload/list/verify/restore). Cloud Run only
+    # reads it; nothing in the service path writes there.
+    gcs_archive_prefix: str = DEFAULT_GCS_ARCHIVE_PREFIX
     # I1-2: recency bonus applied to the RRF score when the question has time intent ("최근", "latest", ...).
     rag_recency_enabled: bool = True
     # Age (days before the newest candidate) at which the recency decay term halves: 1 / (1 + age / half_life).
@@ -413,6 +445,9 @@ def get_settings() -> Settings:
         ),
         snapshot_stream_download_enabled=_parse_bool(
             "SNAPSHOT_STREAM_DOWNLOAD_ENABLED", os.environ.get("SNAPSHOT_STREAM_DOWNLOAD_ENABLED"), True
+        ),
+        gcs_archive_prefix=_parse_archive_prefix(
+            os.environ.get("GCS_ARCHIVE_PREFIX"), os.environ.get("GCS_SNAPSHOT_BLOB", "search_db/news_search.db.zst")
         ),
         **_rag_rerank_settings(),
         **_rag_chunk_settings(),
