@@ -266,6 +266,13 @@ DEFAULT_RAG_FOLLOWUP_MAX_DOCS = 20  # documents of a follow-up turn's prompt (th
 RAG_FOLLOWUP_MAX_DOCS_RANGE = (12, 40)
 DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED = True
 
+# I5-6: retention roll (POST /api/v1/retention/roll) and the sync floor check,
+# see doc/plans/DEV_PLAN_I5_6_RETENTION_ROLLING_20261211.md. RETENTION_ENABLED=false turns both off (the stored floor is
+# kept). The lower bound of RETENTION_MONTHS keeps a typo (e.g. 1) from deleting eleven months.
+DEFAULT_RETENTION_ENABLED = True
+DEFAULT_RETENTION_MONTHS = 12
+RETENTION_MONTHS_RANGE = (6, 120)
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -365,6 +372,9 @@ class Settings:
     rag_followup_max_turns: int = DEFAULT_RAG_FOLLOWUP_MAX_TURNS
     rag_followup_max_docs: int = DEFAULT_RAG_FOLLOWUP_MAX_DOCS
     rag_followup_suggestions_enabled: bool = DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED
+    # I5-6: retention roll and sync floor check (false = 42b4a9a behaviour), months kept in the search DB.
+    retention_enabled: bool = DEFAULT_RETENTION_ENABLED
+    retention_months: int = DEFAULT_RETENTION_MONTHS
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -469,6 +479,7 @@ def get_settings() -> Settings:
         **_rag_chunk_settings(),
         **_rag_excerpt_settings(),
         **_rag_followup_settings(),
+        **_retention_settings(),
     )
 
 
@@ -573,4 +584,18 @@ def _rag_followup_settings() -> dict[str, bool | int]:
             env("RAG_FOLLOWUP_SUGGESTIONS_ENABLED"),
             DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED,
         ),
+    }
+
+
+def _retention_settings() -> dict[str, bool | int]:
+    """I5-6 retention knobs (see the block above Settings)."""
+    low, high = RETENTION_MONTHS_RANGE
+    months = _parse_int(os.environ.get("RETENTION_MONTHS"), DEFAULT_RETENTION_MONTHS)
+    if not low <= months <= high:
+        raise ValueError(f"Unsupported RETENTION_MONTHS '{months}'. Expected an integer in [{low}, {high}].")
+    return {
+        "retention_enabled": _parse_bool(
+            "RETENTION_ENABLED", os.environ.get("RETENTION_ENABLED"), DEFAULT_RETENTION_ENABLED
+        ),
+        "retention_months": months,
     }
