@@ -1,7 +1,7 @@
 import { Inbox, KeyRound, LoaderCircle, RotateCcw, TriangleAlert } from 'lucide-react';
 
 import type { ApiError } from '../api/client';
-import type { SearchResponse } from '../types/search';
+import type { RetentionInfo, SearchResponse } from '../types/search';
 import { formatNumber } from '../utils/format';
 import { ContentCard } from './ContentCard';
 import { Pagination } from './Pagination';
@@ -19,6 +19,14 @@ export interface SearchResultsProps {
   onResetFilters: () => void;
   onEnableSynonyms: () => void;
   onAuthHelp: () => void;
+  /** Search end date (YYYY-MM-DD or ''): with a retention floor, explains an empty result before the floor. */
+  dateTo?: string;
+  retention?: RetentionInfo | null;
+}
+
+/** True when the whole selected period ends before the retention floor (I5-6). */
+export function isBeforeRetention(dateTo: string | undefined, retention: RetentionInfo | null | undefined): boolean {
+  return Boolean(retention && dateTo && dateTo < retention.floor_date);
 }
 
 function SkeletonCard() {
@@ -50,6 +58,8 @@ export function SearchResults({
   onResetFilters,
   onEnableSynonyms,
   onAuthHelp,
+  dateTo,
+  retention,
 }: SearchResultsProps) {
   if (error) {
     return (
@@ -127,6 +137,11 @@ export function SearchResults({
             {data.total > 0 ? '이 페이지에는 결과가 없습니다.' : '조건에 맞는 콘텐츠가 없습니다.'}
           </p>
           <p className="mt-1 text-sm text-slate-500">다른 키워드를 시도하거나 출처·기간 필터를 넓혀 보세요.</p>
+          {retention && isBeforeRetention(dateTo, retention) && (
+            <p className="mt-1 text-sm text-amber-700">
+              선택한 기간은 보관 기간(최근 {retention.retention_months}개월) 밖입니다.
+            </p>
+          )}
           <div className="mt-4 flex flex-wrap justify-center gap-2">
             {data.total > 0 && (
               <button
