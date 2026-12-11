@@ -158,3 +158,35 @@ def test_export_removes_its_file_when_the_db_changes_during_the_export(
     assert env.run("export", "--db", str(env.src), "--months", "2026-11", *env.dirs) == 1
     assert not env.out.exists() or not list(env.out.rglob("*.sqlite.zst"))
     assert "내보내는 동안 DB 가 바뀌었습니다" in env.output()
+
+
+def test_export_refuses_a_value_whose_storage_class_differs_from_the_column_affinity(tmp_path: Path) -> None:
+    """A TEXT column holding an INTEGER (possible after a schema edit) becomes TEXT in the archive's table:
+    the re-hash of the closed file must catch that and leave no file behind."""
+    src = tmp_path / "src.db"
+    cfg = make_db(src, [{"url": "u:a", "date": "2026-09-01"}])
+    conn = sqlite3.connect(src)
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'contents'").fetchone()[0]
+    assert "title TEXT" in sql
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute("UPDATE sqlite_master SET sql = ? WHERE name = 'contents'", (sql.replace("title TEXT", "title ANY", 1),))
+    conn.commit()
+    conn.close()
+    conn = sqlite3.connect(src)
+    conn.execute("UPDATE contents SET title = 12345")
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute("UPDATE sqlite_master SET sql = ? WHERE name = 'contents'", (sql,))
+    conn.commit()
+    conn.close()
+    conn = sqlite3.connect(src)
+    assert conn.execute("SELECT typeof(title) FROM contents").fetchone()[0] == "integer"
+    conn.close()
+
+    dest = tmp_path / "a.sqlite"
+    conn = get_connection(src, settings=cfg, read_only=True)
+    try:
+        with pytest.raises(ArchiveVerifyError, match="contents"):
+            archive_mod.export_month(conn, "2026-09", dest, source_generation=GEN, source_blob=SNAP_BLOB)
+    finally:
+        conn.close()
+    assert not dest.exists()
