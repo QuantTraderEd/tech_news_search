@@ -37,15 +37,18 @@ export type MarkdownBlock =
 /** Same grammar as backend `_CITATION_GROUP_RE`: [1] or [1, 2, 3]. */
 export const CITATION_GROUP_RE = /\[(\d+(?:\s*,\s*\d+)*)\]/g;
 
-/** Parse valid 1-based citation numbers in first-seen order (mirrors backend extract_cited_indices). */
-export function extractCitedIndices(text: string, maxIndex: number): number[] {
+/**
+ * Parse valid 1-based citation numbers in first-seen order (mirrors backend extract_cited_indices).
+ * `allowed` (F1-1 follow-up turns) further restricts the result to the numbers of that turn's documents.
+ */
+export function extractCitedIndices(text: string, maxIndex: number, allowed?: ReadonlySet<number>): number[] {
   if (!text || maxIndex <= 0) return [];
   const seen = new Set<number>();
   const cited: number[] = [];
   for (const match of text.matchAll(CITATION_GROUP_RE)) {
     for (const raw of (match[1] ?? '').split(',')) {
       const num = Number.parseInt(raw.trim(), 10);
-      if (num >= 1 && num <= maxIndex && !seen.has(num)) {
+      if (num >= 1 && num <= maxIndex && !seen.has(num) && (!allowed || allowed.has(num))) {
         seen.add(num);
         cited.push(num);
       }

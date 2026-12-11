@@ -13,6 +13,7 @@
  */
 
 import type {
+  RagConversationEcho,
   RagReference,
   RagStreamDeltaData,
   RagStreamDoneData,
@@ -190,6 +191,48 @@ function isRagReference(value: unknown): value is RagReference {
   );
 }
 
+function isIntArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every((n) => typeof n === 'number' && Number.isInteger(n));
+}
+
+/** Maximum number of suggested follow-up questions shown under an answer. */
+export const MAX_SUGGESTIONS = 3;
+
+/**
+ * Validate the F1-1 `conversation` echo. Anything malformed yields `undefined`, which the UI treats like a backend
+ * without follow-up support (never a guess at the numbering).
+ */
+export function parseConversationEcho(value: unknown): RagConversationEcho | undefined {
+  if (!isRecord(value)) return undefined;
+  const { turn, max_turns: maxTurns, mode, requested_mode: requestedMode } = value;
+  if (typeof turn !== 'number' || !Number.isInteger(turn) || turn < 1) return undefined;
+  if (typeof maxTurns !== 'number' || !Number.isInteger(maxTurns) || maxTurns < 1) return undefined;
+  if (mode !== 'reanalyze' && mode !== 'search') return undefined;
+  const arrays = ['ref_indices', 'new_ref_indices', 'missing_ref_indices', 'dropped_ref_indices'] as const;
+  if (!arrays.every((key) => isIntArray(value[key]))) return undefined;
+  return {
+    turn,
+    mode,
+    mode_reason: typeof value.mode_reason === 'string' ? value.mode_reason : '',
+    requested_mode: requestedMode === 'reanalyze' || requestedMode === 'search' ? requestedMode : 'auto',
+    ref_indices: [...(value.ref_indices as number[])],
+    new_ref_indices: [...(value.new_ref_indices as number[])],
+    missing_ref_indices: [...(value.missing_ref_indices as number[])],
+    dropped_ref_indices: [...(value.dropped_ref_indices as number[])],
+    max_turns: maxTurns,
+    suggest: value.suggest === true,
+  };
+}
+
+/** Up to MAX_SUGGESTIONS non-empty strings, or null when `value` is not a string array. */
+export function parseSuggestionList(value: unknown): string[] | null {
+  if (!Array.isArray(value) || !value.every((q) => typeof q === 'string')) return null;
+  return (value as string[])
+    .map((q) => q.trim())
+    .filter(Boolean)
+    .slice(0, MAX_SUGGESTIONS);
+}
+
 /**
  * Convert a raw SSE message into a typed RAG stream event.
  * Returns `null` for unknown event names or malformed JSON so a single bad frame never
@@ -220,6 +263,8 @@ export function parseRagStreamEvent(message: SseMessage): RagStreamEvent | null 
           rrf_score: toNumber(ref.rrf_score),
         })),
       };
+      const conversation = parseConversationEcho(payload.conversation);
+      if (conversation) data.conversation = conversation;
       return { event: 'references', data };
     }
     case 'delta': {
@@ -241,6 +286,10 @@ export function parseRagStreamEvent(message: SseMessage): RagStreamEvent | null 
         truncated: payload.truncated === true,
       };
       return { event: 'done', data };
+    }
+    case 'suggestions': {
+      const questions = parseSuggestionList(payload.questions);
+      return questions ? { event: 'suggestions', data: { questions } } : null;
     }
     case 'error': {
       const data: RagStreamErrorData = {

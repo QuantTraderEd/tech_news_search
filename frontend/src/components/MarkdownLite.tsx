@@ -6,6 +6,11 @@ export interface MarkdownLiteProps {
   text: string;
   /** Number of available references; citations outside 1..refCount render as plain text. */
   refCount: number;
+  /**
+   * F1-1: exact set of citable numbers (a follow-up turn's documents). When given, only these become badges and
+   * `refCount` is ignored; without it every number in 1..refCount is citable (unchanged behaviour).
+   */
+  citable?: ReadonlySet<number>;
   onCite?: (index: number) => void;
   /** Tooltip text per citation index (e.g. reference title). */
   citeTitle?: (index: number) => string | undefined;
@@ -15,7 +20,7 @@ export interface MarkdownLiteProps {
 
 function renderInline(
   tokens: InlineToken[],
-  ctx: Pick<MarkdownLiteProps, 'refCount' | 'onCite' | 'citeTitle'>,
+  ctx: Pick<MarkdownLiteProps, 'refCount' | 'citable' | 'onCite' | 'citeTitle'>,
   keyPrefix: string,
 ): ReactNode[] {
   return tokens.map((token, i) => {
@@ -36,7 +41,7 @@ function renderInline(
           </code>
         );
       case 'cite': {
-        const valid = token.indices.filter((n) => n >= 1 && n <= ctx.refCount);
+        const valid = token.indices.filter((n) => (ctx.citable ? ctx.citable.has(n) : n >= 1 && n <= ctx.refCount));
         if (valid.length === 0) return <Fragment key={key}>{token.raw}</Fragment>;
         return (
           <span key={key} className="mx-0.5 inline-flex gap-0.5 align-baseline">
@@ -73,7 +78,7 @@ const languageClass = (language: string): string | undefined => {
   return safe ? `language-${safe}` : undefined;
 };
 
-function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLiteProps, 'refCount' | 'onCite' | 'citeTitle'>) {
+function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLiteProps, 'refCount' | 'citable' | 'onCite' | 'citeTitle'>) {
   const key = `b${index}`;
   switch (block.type) {
     case 'heading': {
@@ -189,9 +194,9 @@ function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLite
 }
 
 /** Safe Markdown-subset renderer (React elements only) with clickable `[n]` citation badges. */
-function MarkdownLiteImpl({ text, refCount, onCite, citeTitle, streaming = false }: MarkdownLiteProps) {
+function MarkdownLiteImpl({ text, refCount, citable, onCite, citeTitle, streaming = false }: MarkdownLiteProps) {
   const blocks = useMemo(() => parseMarkdown(text), [text]);
-  const ctx = { refCount, onCite, citeTitle };
+  const ctx = { refCount, citable, onCite, citeTitle };
   return (
     <div className="rag-report text-[15px]">
       {blocks.map((block, i) => renderBlock(block, i, ctx))}

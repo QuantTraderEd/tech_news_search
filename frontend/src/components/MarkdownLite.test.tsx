@@ -107,3 +107,17 @@ describe('MarkdownLite — XSS safety', () => {
     expect(container.querySelector('pre code')?.textContent).toBe(payload);
   });
 });
+
+describe('MarkdownLite — follow-up citable set (F1-1)', () => {
+  it('turns only the numbers of the turn into badges; other numbers stay plain text', () => {
+    const onCite = vi.fn();
+    const { container } = render(
+      <MarkdownLite text="새 문서 [13]과 이전 번호 [2] 비교" refCount={13} citable={new Set([1, 13])} onCite={onCite} />,
+    );
+    const buttons = within(container).getAllByRole('button');
+    expect(buttons.map((b) => b.textContent)).toEqual(['13']);
+    fireEvent.click(screen.getByRole('button', { name: '근거 문서 13번으로 이동' }));
+    expect(onCite).toHaveBeenCalledWith(13);
+    expect(container.textContent).toContain('[2]');
+  });
+});
