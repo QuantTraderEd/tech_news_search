@@ -12,6 +12,7 @@
 - upload 는 매번 운영 스냅샷을 임시 폴더에 새로 받아 거기서 잘라 낸다(로컬 DB 는 올리는 원본으로 쓰지 않는다).
   새 객체로만 올리고(if_generation_match=0) 다시 받아 검증한다. 어떤 객체·DB 의 글도 지우지 않는다.
 - restore 는 로컬 DB 전용이다(cloud_run_snapshot 모드·Cloud Run 에서는 거부). Gemini 호출이 없다.
+- 출력: 결과(list 의 표·JSON)는 stdout, 진행·요약·경고 로그는 stderr.
 - 종료 코드: 0 성공·미리보기·취소·할 일 없음, 1 실패, 2 인자 오류·거부.
 """
 
@@ -913,8 +914,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _attach_stdout_handler(target: logging.Logger) -> logging.Handler:
-    handler = logging.StreamHandler(sys.stdout)
+def _attach_stderr_handler(target: logging.Logger) -> logging.Handler:
+    """Logs go to stderr so that stdout carries only results (list, list --json): `list --json | jq` stays JSON."""
+    handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
     target.addHandler(handler)
     return handler
@@ -932,7 +934,7 @@ def main(
     app_logger = logging.getLogger("app")
     previous_level = app_logger.level
     app_logger.setLevel(logging.INFO)
-    handler = _attach_stdout_handler(app_logger)
+    handler = _attach_stderr_handler(app_logger)
     try:
         try:
             args = build_parser().parse_args(argv)

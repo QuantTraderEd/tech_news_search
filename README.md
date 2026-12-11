@@ -362,7 +362,7 @@ scripts/archive_db.sh restore --months 2026-09 --db data/archive_view.db -y   # 
 scripts/archive_db.sh export --months 2026-09 --db data/news_search.db       # GCS 없이 로컬 파일만 만들기
 ```
 
-`--months`는 `YYYY-MM`, `YYYY-MM..YYYY-MM`, 쉼표로 여러 개를 받습니다. 복원은 로컬 전용이며 `STORAGE_MODE=cloud_run_snapshot`에서는 거부합니다. 복원할 글이 대상 DB에 이미 있으면 먼저 분류해 보여 주고, 충돌 정책(`--on-conflict`)에 따라 씁니다.
+`--months`는 `YYYY-MM`, `YYYY-MM..YYYY-MM`, 쉼표로 여러 개를 받습니다. 진행·요약·경고 로그는 stderr로, `list`의 결과(표, `--json`)만 stdout으로 나갑니다(`list --json | jq …`). 복원은 로컬 전용이며 `STORAGE_MODE=cloud_run_snapshot`에서는 거부합니다. 복원할 글이 대상 DB에 이미 있으면 먼저 분류해 보여 주고, 충돌 정책(`--on-conflict`)에 따라 씁니다.
 
 | 분류 | 뜻 | `abort`(기본) | `skip` | `replace` |
 | --- | --- | --- | --- | --- |

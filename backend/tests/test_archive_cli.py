@@ -68,6 +68,13 @@ class CliEnv:
         return main(list(argv), storage_client=self.client, today=TODAY, settings=settings or self.cfg, confirm=confirm)
 
     def output(self) -> str:
+        """The log text of the last commands (stderr). Their stdout must be empty: only results go there."""
+        captured = self.capsys.readouterr()
+        assert captured.out == "", captured.out
+        return captured.err
+
+    def stdout(self) -> str:
+        """The results of the last commands (stdout: list table / JSON); logs are discarded."""
         return self.capsys.readouterr().out
 
     def archive_objects(self) -> list[str]:
@@ -285,17 +292,17 @@ def test_t42_cloud_run_refuses_upload_and_restore(env: CliEnv, monkeypatch: pyte
 
 def test_t43_list_and_verify(env: CliEnv) -> None:
     assert env.run("list") == 0
-    assert env.output().strip() == "보관 객체 없음"
+    assert env.stdout().strip() == "보관 객체 없음"
     assert env.run("upload", "--closed", "-y", *env.dirs) == 0
     env.output()
 
     assert env.run("list") == 0
-    out = env.output()
+    out = env.stdout()
     assert "gs://test-bucket/search_db/archive/v1/  (객체 3개)" in out
     assert all(f"part-{GEN}.sqlite.zst" in line for line in out.splitlines()[2:5])
     assert "합계: 3개 달, 객체 3개, 문서 6 · 임베딩 6 · 청크 3" in out
     assert env.run("list", "--json", "--months", "2026-10,2026-11") == 0
-    items = json.loads(env.output())
+    items = json.loads(env.stdout())
     assert [i["month"] for i in items] == ["2026-10", "2026-11"]
     assert set(items[0]) == {
         "name",
@@ -335,6 +342,31 @@ def test_t43_list_and_verify(env: CliEnv) -> None:
     assert env.run("verify", "--months", "2026-01", "--work-dir", str(env.work)) == 1
     assert env.run("verify", "--work-dir", str(env.work)) == 2
     assert list(env.work.iterdir()) == []
+
+
+def test_list_json_stdout_stays_json_when_foreign_objects_log_warnings(env: CliEnv) -> None:
+    """I5-5 F2: objects under the prefix that do not follow the naming rule log a WARNING (stderr), never stdout."""
+    assert env.run("upload", "--closed", "-y", *env.dirs) == 0
+    env.output()
+    foreign = [
+        f"{PREFIX}/2026-09/notes.txt",
+        f"{PREFIX}/2026-10/part-0.sqlite.zst",
+        f"{PREFIX}/2026-13/x",
+        f"{PREFIX}/README",
+    ]
+    for name in foreign:
+        env.bucket.put_bytes(name, b"not an archive")
+
+    assert env.run("list", "--json") == 0
+    captured = env.capsys.readouterr()
+    items = json.loads(captured.out)
+    assert [i["month"] for i in items] == CLOSED
+    assert captured.err.count("WARNING") == len(foreign) and "notes.txt" in captured.err
+
+    assert env.run("list") == 0
+    captured = env.capsys.readouterr()
+    assert "WARNING" not in captured.out and "합계: 3개 달, 객체 3개" in captured.out
+    assert captured.err.count("WARNING") == len(foreign)
 
 
 # ---------------------------------------------------------------------------------------------
