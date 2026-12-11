@@ -57,6 +57,7 @@ from app.db.archive import (
 )
 from app.db.connection import get_connection, init_db
 from app.db.pull_snapshot_cli import LOG_DATEFMT, LOG_FORMAT, find_open_handles
+from app.db.retention import MARK_ARCHIVE_RESTORE, mark_local_db
 from app.db.snapshot import SnapshotManager, read_snapshot_marker, snapshot_marker_path
 
 # `python -m` 으로 실행하면 __name__ 이 "__main__" 이 되므로 이름을 고정해 app.* 로거 계층에 둔다.
@@ -817,6 +818,8 @@ def cmd_restore(
                 init_db(target, settings=cfg)
                 conn = get_connection(target, settings=cfg)
                 plan = plan_restore(conn, archives, **plan_kwargs)
+            # I5-6: a restored DB differs from production on purpose; upload_snapshot refuses it from now on.
+            mark_local_db(conn, MARK_ARCHIVE_RESTORE, f"{plan.new_rows} new, {plan.replace_rows} replaced")
             report = apply_restore(conn, plan, fts_optimize=not args.no_fts_optimize)
         finally:
             conn.close()
