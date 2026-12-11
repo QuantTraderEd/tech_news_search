@@ -505,6 +505,159 @@ def test_telegram_title_standalone_tag_combination() -> None:
     assert extract_telegram_title("[SK증권 반도체 한동희]\n안녕하세요, SK증권 반도체 한동희입니다.") == "[SK증권 반도체 한동희]"
 
 
+def test_telegram_title_byline_stock_code_colon_appends_report_subtitle() -> None:
+    # Byline + '종목(코드):' topic: the report subtitle on the next line is appended (I3-1 follow-up).
+    assert (
+        extract_telegram_title(
+            "[메리츠증권 전기전자/IT부품 양승수] \n\n삼성전기(009150): \nCPU의 아래에는 ABF, 옆에는 MLCC\n\n"
+            "▶ 3Q26 Preview: 환율을 이기는 업황 \n\n- 3Q26 실적은 매출액 3.82조원"
+        )
+        == "[메리츠증권 전기전자/IT부품 양승수] 삼성전기(009150): CPU의 아래에는 ABF, 옆에는 MLCC"
+    )
+    # A space before the colon and overseas tickers ('5706.JP', '2327.TT') work the same way.
+    assert (
+        extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\n코리아써키트(007810) : \nSoCAMM이 틔워줄 숨통\n▶ 3Q26 Preview")
+        == "[메리츠증권 전기전자/IT부품 양승수] 코리아써키트(007810) : SoCAMM이 틔워줄 숨통"
+    )
+    assert (
+        extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\nYageo (2327.TT):\n수동부품, 계절성이 사라지다\n- 내용")
+        == "[메리츠증권 전기전자/IT부품 양승수] Yageo (2327.TT): 수동부품, 계절성이 사라지다"
+    )
+    # Without a byline, a first line that is exactly '종목(코드):' gets its subtitle too.
+    assert extract_telegram_title("해성디에스(195870): \n마지막 약점을 채우다 \n\n▶ 3Q26 Preview: 리드프레임") == (
+        "해성디에스(195870): 마지막 약점을 채우다"
+    )
+    # The appended part is still subject to the 80-char limit.
+    long_sub = extract_telegram_title(
+        "[메리츠증권 전기전자/IT부품 양승수]\nMitsui Kinzoku(5706.JP):\n‘HVLP 동박’ FY2027 판매 목표 FY2025년 조기 달성 예상\n- 내용"
+    )
+    assert long_sub == "[메리츠증권 전기전자/IT부품 양승수] Mitsui Kinzoku(5706.JP): ‘HVLP 동박’ FY2027 판매 목표 FY2025년 조…"
+
+    # Not appended: the next line is a bullet / section marker / URL, or there is no next line.
+    assert extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\n심텍(222800):\n▶ 신규시설 투자 공시") == (
+        "[메리츠증권 전기전자/IT부품 양승수] 심텍(222800):"
+    )
+    assert extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\n심텍(222800):\n- 8월 25일 심텍은 투자를 발표") == (
+        "[메리츠증권 전기전자/IT부품 양승수] 심텍(222800):"
+    )
+    assert extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\n심텍(222800):\nhttps://example.com/r.pdf") == (
+        "[메리츠증권 전기전자/IT부품 양승수] 심텍(222800):"
+    )
+    assert extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\n심텍(222800):") == (
+        "[메리츠증권 전기전자/IT부품 양승수] 심텍(222800):"
+    )
+    # Speaker / section lines ending in ':' without a byline or a ticker keep the first line (unchanged rule).
+    assert extract_telegram_title("트럼프:\n이란과 관련해 우리가 하던 일을 끝까지 마무리해야 할 수도 있다.") == "트럼프:"
+    assert extract_telegram_title("립 부 탄(인텔 CEO) : \n\n현재 AI의 가장 큰 제약은 메모리") == "립 부 탄(인텔 CEO) :"
+    assert extract_telegram_title("ASML 2025년 4분기 실적:\n• 매출: 97억 2천만 유로") == "ASML 2025년 4분기 실적:"
+    # A corner tag topic ending in ':' is not extended (only bylines are).
+    assert extract_telegram_title("[기타]\n인버터, 컨버터 등의 전력:\n루빈 파워랙 등장") == "[기타] 인버터, 컨버터 등의 전력:"
+    # A ticker line followed by a headline that already continues on the same line stays as is.
+    assert extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\n비에이치 (090460) : 2026년을 향한 성장 궤도 유지") == (
+        "[메리츠증권 전기전자/IT부품 양승수] 비에이치 (090460) : 2026년을 향한 성장 궤도 유지"
+    )
+
+
+def test_telegram_title_emoji_prefixed_byline_tag_is_joined() -> None:
+    # '📮 [byline]' is treated like a bare byline tag; the pictograph is dropped from the title.
+    assert (
+        extract_telegram_title("📮[메리츠증권 자동차 김준성]\n엔비디아 박민우, 현대차 차기 AVP 본부장 내정\nhttps://m.mk.co.kr/news/1")
+        == "[메리츠증권 자동차 김준성] 엔비디아 박민우, 현대차 차기 AVP 본부장 내정"
+    )
+    assert (
+        extract_telegram_title("🎯 [지엘리서치 공지사항]\n3분기 실적 시즌 대응 등으로 주간 정기 리포트 발간은 한 주 쉬어갑니다.")
+        == "[지엘리서치 공지사항] 3분기 실적 시즌 대응 등으로 주간 정기 리포트 발간은 한 주 쉬어갑니다."
+    )
+    # A short corner tag after a pictograph follows the corner rule (headline-like next line only).
+    assert extract_telegram_title("🎯 [KOSDAQ CONNECT 2026]\n코스닥시장 개설 30주년 기념행사 DAY 2 참석\n· 내용") == (
+        "[KOSDAQ CONNECT 2026] 코스닥시장 개설 30주년 기념행사 DAY 2 참석"
+    )
+    # Strategist byline '(투자)전략 <name>' without a broker keyword; a bare date line is skipped.
+    assert (
+        extract_telegram_title("📮 [메리츠 선진국 투자전략 황수욱]\n2025.8.28\n엔비디아 2Q25 실적발표\n(자료) https://tinyurl.com/x")
+        == "[메리츠 선진국 투자전략 황수욱] 엔비디아 2Q25 실적발표"
+    )
+    assert extract_telegram_title("📮 [메리츠 투자전략 황수욱]\n2026.8.10\n미국 S/W 실적 특이점과 수혜 산업") == (
+        "[메리츠 투자전략 황수욱] 미국 S/W 실적 특이점과 수혜 산업"
+    )
+    assert (
+        extract_telegram_title("📮[메리츠증권 이차전지/석유화학 노우호]\n2026.10.15(목)\n<LG에너지솔루션: Long Trading 구간>")
+        == "[메리츠증권 이차전지/석유화학 노우호] <LG에너지솔루션: Long Trading 구간>"
+    )
+    # The analyst's own self-introduction after a byline is skipped (whole line or leading sentence).
+    assert (
+        extract_telegram_title(
+            "📮 [메리츠증권 반도체/디스플레이 김선우]\n메리츠 김선우입니다. 메모리 산업에 찾아온 AI 수요 둔화 우려에도 견조한 수급"
+        )
+        == "[메리츠증권 반도체/디스플레이 김선우] 메모리 산업에 찾아온 AI 수요 둔화 우려에도 견조한 수급"
+    )
+    assert (
+        extract_telegram_title("[메리츠증권 전기전자/IT부품 양승수]\n안녕하세요.\n메리츠증권 양승수 연구원입니다.\n\n경쟁사 코멘트 공유드립니다.")
+        == "[메리츠증권 전기전자/IT부품 양승수] 경쟁사 코멘트 공유드립니다."
+    )
+    assert (
+        extract_telegram_title("[메리츠증권 IT 소재장비 김동관]\n메리츠증권 IT 소재장비 김동관입니다.\n금일 2027년 전망 자료를 발간했습니다.")
+        == "[메리츠증권 IT 소재장비 김동관] 금일 2027년 전망 자료를 발간했습니다."
+    )
+    # ...but a '…입니다' sentence that does not introduce the tag's analyst is the topic itself.
+    assert (
+        extract_telegram_title("[메리츠증권 IT 소재장비 김동관]\nAI 인프라 투자 확장은 여전히 강세입니다. 반도체 성장도 의심의 여지가 없습니다.")
+        == "[메리츠증권 IT 소재장비 김동관] AI 인프라 투자 확장은 여전히 강세입니다. 반도체 성장도 의심의 여지가 없습니다."
+    )
+    assert extract_telegram_title("[메리츠증권 반도체/디스플레이 김선우]\n박선우입니다. 오늘의 코멘트") == (
+        "[메리츠증권 반도체/디스플레이 김선우] 박선우입니다. 오늘의 코멘트"
+    )
+
+    # Unchanged: no topic line (URL only) keeps the original line with its pictograph.
+    assert extract_telegram_title("📮 [메리츠 투자전략 황수욱]\nhttps://tinyurl.com/x") == "📮 [메리츠 투자전략 황수욱]"
+    # Unchanged: a pictograph before a bracketed headline / long notice, or a bullet before a tag.
+    assert extract_telegram_title("📌 [투자 면책 및 이용 안내]\n본 채널은 정보 제공 목적으로 운영됩니다.") == "📌 [투자 면책 및 이용 안내]"
+    assert extract_telegram_title("🎯 [주간 증시 전망_ 8월 2주차]\n주요 경제지표 발표, 이벤트 일정 및 투자전략") == (
+        "🎯 [주간 증시 전망_ 8월 2주차]"
+    )
+    assert extract_telegram_title("* [Memory]\n피어슨 CEO 코멘트") == "* [Memory]"
+    # Unchanged: a pictograph followed by text (not a lone tag) is a headline in its own right.
+    assert extract_telegram_title("🎯 뉴욕증시\n다우 +0.5%") == "🎯 뉴욕증시"
+    # Unchanged: a bracketed headline ending in '전략' is not a strategist byline.
+    assert extract_telegram_title("[AI 추론 시대 새로운 메모리 계층 선점 전략]\n내용이 이어진다") == (
+        "[AI 추론 시대 새로운 메모리 계층 선점 전략]"
+    )
+
+
+def test_telegram_title_date_line_is_skipped_only_after_a_tag() -> None:
+    # After a standalone tag a bare date line names no topic and is skipped (corner tags too).
+    assert extract_telegram_title("[Weekly Note]\n2026.9.7\n메모리 주가 반등 시사점") == "[Weekly Note] 메모리 주가 반등 시사점"
+    assert extract_telegram_title("[메리츠 투자전략 황수욱]\n2026.10.15(목)\n급락 코멘트와 대응 전략") == (
+        "[메리츠 투자전략 황수욱] 급락 코멘트와 대응 전략"
+    )
+    # A tag followed only by a date keeps the tag.
+    assert extract_telegram_title("[메리츠 투자전략 황수욱]\n2026.9.7") == "[메리츠 투자전략 황수욱]"
+
+    # Unchanged: a first line that is a date / time stamp stays the title. Disclosure-bot forwards
+    # ('2026.12.09 07:53:51' + '기업명: …') would otherwise all collapse to '기업명: 회사(시가총액 …)' and
+    # same-day disclosures of one company would share a title (I1-3 near-duplicate suppression uses titles).
+    bot = "2026.12.09 07:53:51\n기업명: 삼성전자(시가총액: 1,088조 5,771억) A005930\n보고서명: 타법인주식및출자증권취득결정"
+    assert extract_telegram_title(bot) == "2026.12.09 07:53:51"
+    assert extract_telegram_title("2026.01.12\nLFUS (LITTELFUSE, INC) :\nNVIDIA 800V DC Power 수혜") == "2026.01.12"
+    # Unchanged: a date followed by text on the same line, and the archive header rule.
+    overnight = "Meritz Overnight Tech 2026. 12. 11 (금)"
+    assert extract_telegram_title(f"{overnight}\n내용") == overnight
+    assert extract_telegram_title("2026.7.27 (월) 장 마감 코멘트\n내용") == "2026.7.27 (월) 장 마감 코멘트"
+    assert extract_telegram_title("🗓 2026.01.13 원문\n헤드라인") == "[2026.01.13] 헤드라인"
+
+    # The real ingestion path uses the same title (body is stored unchanged).
+    raw = {
+        "id": 18378,
+        "date": "2026-08-27T22:10:00+00:00",
+        "text": "📮 [메리츠 투자전략 황수욱]\n2026.8.27\n엔비디아 2Q26 실적발표\n(자료) https://tinyurl.com/46rp85zz",
+        "url": "https://t.me/merITz_tech/18378",
+    }
+    rec = normalize_telegram_message(raw, channel_name="merITz_tech", collected_ymd="20260828")
+    assert rec is not None
+    assert rec.title == "[메리츠 투자전략 황수욱] 엔비디아 2Q26 실적발표"
+    assert rec.clean_content.startswith("📮 [메리츠 투자전략 황수욱]")
+
+
 def test_telegram_title_max_len_truncation() -> None:
     long_line = "가" * 100
     title = extract_telegram_title(long_line)

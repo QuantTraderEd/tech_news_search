@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -75,10 +76,26 @@ _TELEGRAM_GREETING_PREFIX_RE = re.compile(r"^(?:안녕하세요|안녕하십니�
 # A line made up of a single bracketed tag (e.g. '[Japan Market Comment]').
 _TELEGRAM_STANDALONE_TAG_RE = re.compile(r"^\[\s*(?P<inner>[^\[\]]+?)\s*\]$")
 # Broker/analyst byline keywords; '증권' must end a token ('메리츠증권 ') so that
-# '도쿄증권거래소' or '증권신고서' inside a bracketed headline do not match.
+# '도쿄증권거래소' or '증권신고서' inside a bracketed headline do not match. A strategist byline without a
+# broker keyword ('[메리츠 선진국 투자전략 황수욱]') must end with '(투자)전략 <name>'.
 _TELEGRAM_BYLINE_KEYWORD_RE = re.compile(
-    r"증권(?=[\s,/]|$)|리서치|연구원|애널리스트|research|securities", re.IGNORECASE
+    r"증권(?=[\s,/]|$)|리서치|연구원|애널리스트|research|securities|(?<!\S)(?:투자)?전략\s[가-힣]{2,4}$",
+    re.IGNORECASE,
 )
+# Hangul name-like tokens of a byline tag ('김선우', '양승수'), used to recognise the analyst's self-introduction.
+_TELEGRAM_TAG_NAME_TOKEN_RE = re.compile(r"(?<![가-힣])[가-힣]{2,4}(?![가-힣])")
+# A short self-introduction such as '메리츠증권 양승수 연구원입니다.' (the name must appear in the byline tag).
+_TELEGRAM_SELF_INTRO_NAME_RE = re.compile(
+    r"(?P<name>[가-힣]{2,4})\s*(?:연구원|애널리스트)?\s*입니다[\s.!~]*$"
+)
+_TELEGRAM_SELF_INTRO_MAX_LEN = 30
+# A line that is only a date or a date-time stamp ('2026.9.7', '2026.10.15(목)', '2026.12.09 07:53:51');
+# skipped only while looking for the topic after a standalone tag.
+_TELEGRAM_DATE_ONLY_RE = re.compile(
+    r"^\d{4}\s?[.\-/]\s?\d{1,2}\s?[.\-/]\s?\d{1,2}\.?(?:\s?\([월화수목금토일]\))?(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$"
+)
+# '삼성전기(009150):' — a stock name + ticker line that introduces the report subtitle on the next line.
+_TELEGRAM_STOCK_CODE_COLON_RE = re.compile(r"^[^\[\]()]{1,30}\((?:[0-9][0-9A-Z]{5}|\d{4}-?\.[A-Z]{1,2})\)\s*:$")
 _TELEGRAM_BYLINE_FORBIDDEN_CHARS = frozenset("\"'“”‘’…:")
 _TELEGRAM_CORNER_FORBIDDEN_CHARS = frozenset("\"'“”‘’…:,?!·")
 _TELEGRAM_BYLINE_MAX_LEN = 45
@@ -458,11 +475,12 @@ def _is_telegram_preamble(line: str, next_line: str | None) -> bool:
     return bool(_TELEGRAM_GREETING_RE.match(line))
 
 
-def _skip_telegram_preamble(lines: list[str], start: int, *, lenient_greeting: bool = False) -> int:
+def _skip_telegram_preamble(lines: list[str], start: int, *, after_tag: bool = False) -> int:
     """Return the index of the first non-preamble line at or after ``start``.
 
-    With ``lenient_greeting`` any greeting-led line (e.g. '안녕하세요. 삼성증권 리서치센터에서 …
-    확인 부탁드립니다.') is skipped too; used only after a standalone tag that already gives context.
+    With ``after_tag`` (looking for the topic of a standalone tag that already gives context) any
+    greeting-led line (e.g. '안녕하세요. 삼성증권 리서치센터에서 … 확인 부탁드립니다.') and a bare date line
+    ('2026.9.7', '2026.10.15(목)') are skipped too.
     """
     idx = start
     while idx < len(lines):
@@ -470,7 +488,7 @@ def _skip_telegram_preamble(lines: list[str], start: int, *, lenient_greeting: b
         next_line = lines[idx + 1] if idx + 1 < len(lines) else None
         if _is_telegram_preamble(line, next_line):
             idx += 1
-        elif lenient_greeting and _TELEGRAM_GREETING_PREFIX_RE.match(line):
+        elif after_tag and (_TELEGRAM_GREETING_PREFIX_RE.match(line) or _TELEGRAM_DATE_ONLY_RE.match(line)):
             idx += 1
         else:
             break
@@ -512,22 +530,84 @@ def _is_headline_like(line: str) -> bool:
     return len(line) <= _TELEGRAM_HEADLINE_MAX_LEN and not _TELEGRAM_NON_HEADLINE_START_RE.match(line)
 
 
+def _strip_leading_emoji(line: str) -> str:
+    """Drop pictographs (and a following space) in front of a bracket: '📮 [메리츠 …]' -> '[메리츠 …]'.
+
+    Only symbol characters (Unicode category So/Sk, variation selector, ZWJ) are removed, so bullets such as
+    '* [tag]' or '- [tag]' are kept as they are.
+    """
+    idx = 0
+    while idx < len(line) and (
+        unicodedata.category(line[idx]) in ("So", "Sk") or line[idx] in "\ufe0f\u200d"
+    ):
+        idx += 1
+    if idx == 0:
+        return line
+    rest = line[idx:].lstrip()
+    return rest if rest.startswith("[") else line
+
+
+def _tag_name_tokens(tag_line: str) -> set[str]:
+    """Hangul name-like tokens inside a standalone tag ('[메리츠증권 IT 김선우/양승수]' -> {'김선우', '양승수'})."""
+    return set(_TELEGRAM_TAG_NAME_TOKEN_RE.findall(tag_line))
+
+
+def _self_intro_name(text: str) -> str | None:
+    """Name in a short self-introduction ending the text ('메리츠증권 양승수 연구원입니다' -> '양승수')."""
+    if len(text) > _TELEGRAM_SELF_INTRO_MAX_LEN:
+        return None
+    match = _TELEGRAM_SELF_INTRO_NAME_RE.search(text)
+    return match.group("name") if match else None
+
+
+def _strip_self_intro(line: str, names: set[str]) -> str:
+    """Drop the analyst's own short self-introduction that follows a byline tag.
+
+    Returns '' when the whole line is the introduction ('메리츠증권 김선우입니다.'), the remainder when the
+    line opens with it ('메리츠 김선우입니다. 메모리 산업에 …'), or the line unchanged otherwise. The introduced
+    name must be one of the tag's names, so ordinary sentences ending in '…입니다' are never touched.
+    """
+    if not names:
+        return line
+    if _self_intro_name(line) in names:
+        return ""
+    head, sep, rest = line.partition("입니다")
+    if not sep:
+        return line
+    rest = rest.lstrip()
+    if not rest.startswith((".", "!", "~")):
+        return line
+    rest = rest.lstrip(".!~ ")
+    if _has_meaningful_char(rest) and _self_intro_name(head + sep) in names:
+        return rest
+    return line
+
+
 def _pick_telegram_headline(lines: list[str]) -> str:
     """Pick the headline from meaningful lines: skip preambles, join a standalone tag with its topic."""
     idx = _skip_telegram_preamble(lines, 0)
     if idx >= len(lines):
         return ""
     head = lines[idx]
-    tag_kind = _classify_standalone_tag(head)
+    # '📮 [메리츠증권 …]': a pictograph in front of the tag does not make it a headline.
+    tag_line = _strip_leading_emoji(head)
+    tag_kind = _classify_standalone_tag(tag_line)
     if tag_kind is None:
-        return head
+        return _append_colon_subtitle(head, lines, idx) if _TELEGRAM_STOCK_CODE_COLON_RE.match(head) else head
 
-    nxt_idx = _skip_telegram_preamble(lines, idx + 1, lenient_greeting=True)
-    while nxt_idx < len(lines) and _TELEGRAM_CONTACT_LINE_RE.match(lines[nxt_idx]):
+    names = _tag_name_tokens(tag_line) if tag_kind == "byline" else set()
+    nxt_idx = idx + 1
+    nxt = ""
+    while True:
+        nxt_idx = _skip_telegram_preamble(lines, nxt_idx, after_tag=True)
+        while nxt_idx < len(lines) and _TELEGRAM_CONTACT_LINE_RE.match(lines[nxt_idx]):
+            nxt_idx += 1
+        if nxt_idx >= len(lines):
+            return head
+        nxt = _strip_self_intro(lines[nxt_idx], names)
+        if nxt:
+            break
         nxt_idx += 1
-    if nxt_idx >= len(lines):
-        return head
-    nxt = lines[nxt_idx]
     if _URL_ANYWHERE_RE.search(nxt):
         return head
     if tag_kind == "corner" and not _is_headline_like(nxt):
@@ -538,7 +618,26 @@ def _pick_telegram_headline(lines: list[str]) -> str:
     # A corner tag may itself name the topic; a tiny fragment ('가격') would only add noise.
     if tag_kind == "corner" and len(topic.replace(" ", "")) < _TELEGRAM_CORNER_TOPIC_MIN_LEN:
         return head
-    return f"{head} {topic}"
+    joined = f"{tag_line} {topic}"
+    if tag_kind == "byline" and topic.endswith(":"):
+        return _append_colon_subtitle(joined, lines, nxt_idx)
+    return joined
+
+
+def _append_colon_subtitle(headline: str, lines: list[str], topic_idx: int) -> str:
+    """'… 삼성전기(009150):' + next line 'CPU의 아래에는 ABF, 옆에는 MLCC' -> one headline.
+
+    The next line is appended only when it reads like a headline (short, not a bullet/note, no URL).
+    """
+    if topic_idx + 1 >= len(lines):
+        return headline
+    subtitle = lines[topic_idx + 1]
+    if _URL_ANYWHERE_RE.search(subtitle) or not _is_headline_like(subtitle):
+        return headline
+    subtitle = _TELEGRAM_LEADING_DECORATION_RE.sub("", subtitle).strip()
+    if not _has_meaningful_char(subtitle):
+        return headline
+    return f"{headline} {subtitle}"
 
 
 def extract_telegram_title(text: str, *, max_len: int = 80) -> str:
@@ -551,9 +650,14 @@ def extract_telegram_title(text: str, *, max_len: int = 80) -> str:
     3. Forwarding boilerplate ('[Web발신]', '(광고)', '제목 [삼성증권]', '제목 XXX' right before
        '[Web발신]') and greeting/self-introduction lines are skipped.
     4. A first line made only of a broker byline tag ('[메리츠증권 반도체/디스플레이 김선우]') or a short
-       corner tag ('[Japan Market Comment]') is joined with the next headline line as '[tag] headline'.
+       corner tag ('[Japan Market Comment]'), optionally after a pictograph ('📮 [메리츠 투자전략 황수욱]',
+       dropped from the title), is joined with the next headline line as '[tag] headline'. Bare date lines
+       ('2026.8.10') and, after a byline, the analyst's own short self-introduction ('메리츠 김선우입니다.')
+       are skipped when looking for that headline line.
        Lines such as '[속보] 제목' (text after the closing bracket) are kept as they are.
-    5. If nothing is left, the original first non-empty line is used so the title is never empty
+    5. A byline topic ending with ':' or a first line '삼성전기(009150):' gets the next headline-like line
+       (the report subtitle) appended: '… 삼성전기(009150): CPU의 아래에는 ABF, 옆에는 MLCC'.
+    6. If nothing is left, the original first non-empty line is used so the title is never empty
        for non-blank text.
     """
     first_line = ""

@@ -179,6 +179,28 @@ def test_normalize_archive_titles_skip_emoji_lines_and_join_byline_tags() -> Non
     }
 
 
+def test_normalize_archive_titles_follow_emoji_tag_colon_and_date_line_rules() -> None:
+    """Follow-up rules (pictograph before a byline, '종목(코드):' subtitle, date line after a tag) on archive bodies."""
+    payload = [
+        _msg(1, "2026-11-06T00:00:01+00:00", "🗓 2026.07.01 원문\n📮[메리츠증권 유틸리티/건설 문경원]\n▶ 유틸리티: 연료전지"),
+        _msg(
+            2,
+            "2026-11-06T00:00:02+00:00",
+            "🗓 2026.07.01 원문\n[메리츠증권 전기전자/IT부품 양승수]\n삼성전기(009150):\n길어지는 이익의 활주로\n- 세부",
+        ),
+        _msg(3, "2026-11-06T00:00:03+00:00", "🗓 2026.07.01 원문\n📮 [메리츠 투자전략 황수욱]\n2026.7.1\n하반기 전략"),
+    ]
+    records, skipped = normalize_archive_channel_messages(
+        payload, channel_name="aethersemiconductor", collected_ymd="20261106", anchors={}
+    )
+    assert skipped == 0
+    assert {rec.external_id: rec.title for rec in records} == {
+        "1": "[메리츠증권 유틸리티/건설 문경원] 유틸리티: 연료전지",
+        "2": "[메리츠증권 전기전자/IT부품 양승수] 삼성전기(009150): 길어지는 이익의 활주로",
+        "3": "[메리츠 투자전략 황수욱] 하반기 전략",  # pictograph dropped, bare date line skipped
+    }
+
+
 def test_match_archive_anchors_uses_kst_dates_priority_and_chronological_order() -> None:
     payload = [
         _msg(1, "2026-11-06T00:00:01+00:00", "🗓 2026.07.01 원문\n\nAAAA 첫번째 리포트 본문입니다"),
