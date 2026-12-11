@@ -816,3 +816,37 @@ def test_b15_suggestion_call_config(tmp_path: Path, caplog) -> None:
     # Model default thinking -> no thinking_config.
     rag.settings = replace(cfg, gemini_rag_thinking_level=None)
     assert rag._suggest_config().thinking_config is None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# B16 / plan §14.6 defect 5 (mutation B-M29): the excerpt of a carried long document is pinned
+# ---------------------------------------------------------------------------------------------------------------------
+
+LONG_BODY = (
+    "".join(f"앞 문장 {i:02d}번의 배경 설명입니다. " for i in range(40))
+    + "DRAM 계약가격 강세가 CY28까지 이어진다는 분석이다. "
+    + "".join(f"뒤 문장 {i:02d}번의 부연 설명입니다. " for i in range(40))
+)
+# Pinned _row_to_doc excerpt (extract_snippet, window=320) of LONG_BODY around "DRAM" (B-M29: window 300 fails it).
+LONG_BODY_EXCERPT = (
+    "...32번의 배경 설명입니다. "
+    + "".join(f"앞 문장 {i:02d}번의 배경 설명입니다. " for i in range(33, 40))
+    + "DRAM 계약가격 강세가 CY28까지 이어진다는 분석이다. "
+    + "".join(f"뒤 문장 {i:02d}번의 부연 설명입니다. " for i in range(6))
+    + "뒤 문장..."
+)
+
+
+def test_b16_carried_long_document_excerpt_is_pinned(tmp_path: Path) -> None:
+    rag, calls, cfg = _service(tmp_path)
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute("UPDATE contents SET clean_content = ? WHERE id = 1", (LONG_BODY,))
+    events = _events(rag, "그중 표로 정리해줘", _conv([TURN1], LEDGER))
+    assert events[0][1]["conversation"]["mode"] == "reanalyze"
+    doc1 = next(r for r in events[0][1]["references"] if r["id"] == 1)
+    assert len(LONG_BODY) == 1633
+    assert doc1["relevant_text"] == LONG_BODY_EXCERPT
+    assert len(doc1["relevant_text"]) == 318
+    # fetch_docs (-> _row_to_doc, the path shared with retrieve()) with the same keywords gives the same excerpt.
+    fetched = rag.retriever.fetch_docs([1], ["DRAM", "디램", "가격"])
+    assert fetched[1].relevant_text == LONG_BODY_EXCERPT
