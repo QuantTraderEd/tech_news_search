@@ -702,7 +702,6 @@ def test_t43_compare_with_db_reports_differences(tmp_path: Path) -> None:
     assert diff.differ == sorted([ids[0], ids[-1]])
 
 
-
 # ---------------------------------------------------------------------------------------------
 # T20 ~ T28 GCS store (tests/fake_gcs.py)
 # ---------------------------------------------------------------------------------------------
@@ -880,7 +879,6 @@ def test_t28_no_delete_rewrite_or_compose_and_snapshot_untouched(tmp_path: Path)
     assert bucket.generation_of(SNAP_BLOB) == 1 and bucket.objects[SNAP_BLOB].data == b"snapshot bytes"
     with pytest.raises(ValueError, match="snapshot object"):
         ArchiveStore(replace(store.settings, gcs_archive_prefix="search_db"), FakeStorageClient())
-
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1161,9 +1159,7 @@ def test_t33_schema_and_model_checks(tmp_path: Path, caplog: pytest.LogCaptureFi
     assert report.new_rows == 4 and plan.warnings and "유료" in caplog.text
 
 
-def test_t34_failure_in_second_file_rolls_back_only_that_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_t34_failure_in_second_file_rolls_back_only_that_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db = tmp_path / "src.db"
     make_db(db)
     aug = export_file(db, "2026-08", tmp_path / "aug.sqlite", created_at="2026-12-11T00:00:02+00:00")

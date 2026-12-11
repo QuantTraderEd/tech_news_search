@@ -378,9 +378,7 @@ def canonical_value(value: Any) -> Any:
 
 def canonical_line(values: Sequence[Any]) -> bytes:
     """One hashed line: compact JSON array of canonical values + newline, UTF-8 (NaN raises ValueError)."""
-    text = json.dumps(
-        [canonical_value(v) for v in values], ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    )
+    text = json.dumps([canonical_value(v) for v in values], ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return (text + "\n").encode("utf-8")
 
 
@@ -987,12 +985,17 @@ class ArchiveStore:
     def prefix_uri(self) -> str:
         return self.uri(self.prefix + "/")
 
-    def _bucket(self) -> Any:
+    @property
+    def storage_client(self) -> Any:
+        """The storage client in use (created on first use), shared with SnapshotManager by the CLI."""
         if self._storage_client is None:
             from google.cloud import storage
 
             self._storage_client = storage.Client()
-        return self._storage_client.bucket(self.settings.gcs_bucket_name)
+        return self._storage_client
+
+    def _bucket(self) -> Any:
+        return self.storage_client.bucket(self.settings.gcs_bucket_name)
 
     def _remote_part(self, blob: Any, parsed: tuple[str, int]) -> RemotePart:
         return RemotePart(
@@ -1384,9 +1387,8 @@ def plan_restore(
         _check_restore_schema(conn, manifest, path.name)
         mismatches = _model_mismatches(manifest, embedding_model, embedding_dim)
         if mismatches:
-            text = (
-                f"{path.name}: 임베딩 모델·차원이 설정({embedding_model}/{embedding_dim})과 다릅니다: "
-                + ", ".join(mismatches)
+            text = f"{path.name}: 임베딩 모델·차원이 설정({embedding_model}/{embedding_dim})과 다릅니다: " + ", ".join(
+                mismatches
             )
             if not allow_model_mismatch:
                 raise RestoreConflictError(text + " — --allow-model-mismatch 로 강제할 수 있습니다")
