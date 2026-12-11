@@ -198,6 +198,35 @@ def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_S
     return value
 
 
+# I5-5: monthly archive objects live under gs://<GCS_BUCKET_NAME>/<GCS_ARCHIVE_PREFIX>/YYYY-MM/part-<G>.sqlite.zst
+# (same bucket as the snapshot, G = source snapshot generation),
+# see doc/plans/DEV_PLAN_I5_5_MONTHLY_ARCHIVE_EXPORT_RESTORE_20261211.md.
+DEFAULT_GCS_ARCHIVE_PREFIX = "search_db/archive/v1"
+
+
+def _parse_archive_prefix(raw_value: str | None, snapshot_blob: str) -> str:
+    """Unset/empty -> default; strips blanks and slashes; rejects unsafe paths and any overlap with the snapshot.
+
+    The snapshot object must never sit under the archive prefix: listing and naming rules of the archive tools would
+    then see (and could act on) the snapshot.
+    """
+    value = (raw_value or "").strip().strip("/")
+    if not value:
+        value = DEFAULT_GCS_ARCHIVE_PREFIX
+    parts = value.split("/")
+    if any(not part or part in (".", "..") for part in parts) or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(
+            f"Unsupported GCS_ARCHIVE_PREFIX '{raw_value}'. Expected slash-separated names without '//', "
+            "whitespace, control characters or '.'/'..' segments."
+        )
+    blob = (snapshot_blob or "").strip().lstrip("/")
+    if blob == value or blob.startswith(value + "/"):
+        raise ValueError(
+            f"Unsupported GCS_ARCHIVE_PREFIX '{raw_value}': the snapshot object '{blob}' would be inside it."
+        )
+    return value
+
+
 # -----------------------------------------------------------------------------
 # I1-2 / I1-3: RAG retrieval re-ranking (recency decay + near-duplicate suppression)
 # Defaults were tuned on a copy of the 56,256-row production DB, see
@@ -225,6 +254,16 @@ DEFAULT_RAG_CHUNK_SCORE_MARGIN = 0.0
 # doc/plans/DEV_PLAN_I1_FOLLOWUP_PROMPT_EXCERPT_20261209.md. Bodies that are not excerpted are unaffected.
 DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS = 550
 MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS = 1100  # the body budget: the head then always reaches the historical prefix end
+
+# F1-1: RAG multi-turn follow-up questions, see doc/plans/DEV_PLAN_F1_1_RAG_FOLLOWUP_MULTITURN_20261211.md.
+# RAG_FOLLOWUP_ENABLED=false makes the API ignore `conversation` (same as a backend without the feature). The
+# suggestion chips cost one extra generation call per answer; these constants are the single source of the defaults.
+DEFAULT_RAG_FOLLOWUP_ENABLED = True
+DEFAULT_RAG_FOLLOWUP_MAX_TURNS = 5  # first question included
+RAG_FOLLOWUP_MAX_TURNS_RANGE = (2, 8)
+DEFAULT_RAG_FOLLOWUP_MAX_DOCS = 20  # documents of a follow-up turn's prompt (the first turn keeps top_k)
+RAG_FOLLOWUP_MAX_DOCS_RANGE = (12, 40)
+DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED = True
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -293,6 +332,9 @@ class Settings:
     # I5-8: snapshot download decompresses the GCS byte stream straight into the restored DB file instead of first
     # saving the compressed object to /tmp (RAM on Cloud Run). False keeps the compressed temp file (method=file).
     snapshot_stream_download_enabled: bool = True
+    # I5-5: GCS prefix of the monthly archive objects (archive_cli export/upload/list/verify/restore). Cloud Run only
+    # reads it; nothing in the service path writes there.
+    gcs_archive_prefix: str = DEFAULT_GCS_ARCHIVE_PREFIX
     # I1-2: recency bonus applied to the RRF score when the question has time intent ("최근", "latest", ...).
     rag_recency_enabled: bool = True
     # Age (days before the newest candidate) at which the recency decay term halves: 1 / (1 + age / half_life).
@@ -317,6 +359,11 @@ class Settings:
     # I1 follow-up: extra head chars of excerpted prompt bodies (0 or disabled = fixed 1,100-char excerpt as before).
     rag_excerpt_head_extra_enabled: bool = True
     rag_excerpt_head_extra_chars: int = DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS
+    # F1-1: multi-turn follow-up questions (off = `conversation` is ignored) and the suggested-question chips.
+    rag_followup_enabled: bool = DEFAULT_RAG_FOLLOWUP_ENABLED
+    rag_followup_max_turns: int = DEFAULT_RAG_FOLLOWUP_MAX_TURNS
+    rag_followup_max_docs: int = DEFAULT_RAG_FOLLOWUP_MAX_DOCS
+    rag_followup_suggestions_enabled: bool = DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -414,9 +461,13 @@ def get_settings() -> Settings:
         snapshot_stream_download_enabled=_parse_bool(
             "SNAPSHOT_STREAM_DOWNLOAD_ENABLED", os.environ.get("SNAPSHOT_STREAM_DOWNLOAD_ENABLED"), True
         ),
+        gcs_archive_prefix=_parse_archive_prefix(
+            os.environ.get("GCS_ARCHIVE_PREFIX"), os.environ.get("GCS_SNAPSHOT_BLOB", "search_db/news_search.db.zst")
+        ),
         **_rag_rerank_settings(),
         **_rag_chunk_settings(),
         **_rag_excerpt_settings(),
+        **_rag_followup_settings(),
     )
 
 
@@ -494,4 +545,31 @@ def _rag_excerpt_settings() -> dict[str, bool | int]:
             "RAG_EXCERPT_HEAD_EXTRA_ENABLED", env("RAG_EXCERPT_HEAD_EXTRA_ENABLED"), True
         ),
         "rag_excerpt_head_extra_chars": extra,
+    }
+
+
+def _rag_followup_settings() -> dict[str, bool | int]:
+    """F1-1 follow-up question knobs (see the block above Settings)."""
+    env = os.environ.get
+    ranges = {
+        "RAG_FOLLOWUP_MAX_TURNS": (DEFAULT_RAG_FOLLOWUP_MAX_TURNS, RAG_FOLLOWUP_MAX_TURNS_RANGE),
+        "RAG_FOLLOWUP_MAX_DOCS": (DEFAULT_RAG_FOLLOWUP_MAX_DOCS, RAG_FOLLOWUP_MAX_DOCS_RANGE),
+    }
+    values: dict[str, int] = {}
+    for name, (default, (low, high)) in ranges.items():
+        value = _parse_int(env(name), default)
+        if not low <= value <= high:
+            raise ValueError(f"Unsupported {name} '{value}'. Expected an integer in [{low}, {high}].")
+        values[name] = value
+    return {
+        "rag_followup_enabled": _parse_bool(
+            "RAG_FOLLOWUP_ENABLED", env("RAG_FOLLOWUP_ENABLED"), DEFAULT_RAG_FOLLOWUP_ENABLED
+        ),
+        "rag_followup_max_turns": values["RAG_FOLLOWUP_MAX_TURNS"],
+        "rag_followup_max_docs": values["RAG_FOLLOWUP_MAX_DOCS"],
+        "rag_followup_suggestions_enabled": _parse_bool(
+            "RAG_FOLLOWUP_SUGGESTIONS_ENABLED",
+            env("RAG_FOLLOWUP_SUGGESTIONS_ENABLED"),
+            DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED,
+        ),
     }

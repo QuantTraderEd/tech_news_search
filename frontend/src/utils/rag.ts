@@ -1,6 +1,7 @@
-/** Pure helpers for RAG citation ordering and answer-completeness reporting. */
+/** Pure helpers for RAG citation ordering, answer-completeness reporting and F1-1 follow-up conversations. */
 
-import type { RagReference, RagStreamDoneData } from '../types/search';
+import type { RagSession, RagTurn } from '../hooks/useRagStream';
+import type { RagConversationInput, RagFollowupMode, RagReference, RagStreamDoneData } from '../types/search';
 import { extractCitedIndices } from './markdown';
 
 /**
@@ -32,12 +33,18 @@ export function describeIncompleteAnswer(reason: RagIncompleteReason, finishReas
 /**
  * Citation order for display: indices parsed live from the (possibly partial) answer in
  * first-seen order, followed by any extra indices reported by the final `done` event.
+ * `allowed` (F1-1 follow-up turns) keeps only the numbers of that turn's documents.
  */
-export function mergeCitedOrder(answer: string, doneIndices: readonly number[], refCount: number): number[] {
-  const order = extractCitedIndices(answer, refCount);
+export function mergeCitedOrder(
+  answer: string,
+  doneIndices: readonly number[],
+  refCount: number,
+  allowed?: ReadonlySet<number>,
+): number[] {
+  const order = extractCitedIndices(answer, refCount, allowed);
   const seen = new Set(order);
   for (const n of doneIndices) {
-    if (Number.isInteger(n) && n >= 1 && n <= refCount && !seen.has(n)) {
+    if (Number.isInteger(n) && n >= 1 && n <= refCount && !seen.has(n) && (!allowed || allowed.has(n))) {
       seen.add(n);
       order.push(n);
     }
@@ -56,3 +63,88 @@ export function orderReferences(
   const others = references.filter((r) => !citedSet.has(r.ref_index)).sort((a, b) => a.ref_index - b.ref_index);
   return { cited, others };
 }
+
+// ---------------------------------------------------------------------------------------------
+// F1-1 follow-up conversations
+// ---------------------------------------------------------------------------------------------
+
+/** Head of an earlier answer sent back as context (the server uses at most 1,500 chars of it). */
+export const FOLLOWUP_ANSWER_CHARS = 2000;
+/** Turn limit assumed until the backend's echo says otherwise. */
+export const DEFAULT_MAX_TURNS = 5;
+
+/** `conversation` of a conversation's first request: tells the backend this client understands follow-ups. */
+export function firstTurnConversation(): RagConversationInput {
+  return { turns: [], references: [], mode: 'auto', suggest: true };
+}
+
+export function lastTurn(session: RagSession | null | undefined): RagTurn | null {
+  return session && session.turns.length > 0 ? session.turns[session.turns.length - 1]! : null;
+}
+
+export function isTurnRunning(turn: RagTurn | null | undefined): boolean {
+  return turn?.status === 'retrieving' || turn?.status === 'streaming';
+}
+
+/** Turns that count toward the turn limit and are sent as history (`done`, including cut-off answers). */
+export function doneTurns(session: RagSession): RagTurn[] {
+  return session.turns.filter((t) => t.status === 'done');
+}
+
+/** True once the next follow-up would exceed the backend's turn limit. */
+export function followupLimitReached(session: RagSession): boolean {
+  return doneTurns(session).length + 1 > session.maxTurns;
+}
+
+/** Whether a follow-up question can be asked now (feature detected, not stale, idle, below the turn limit). */
+export function canAskFollowup(session: RagSession | null | undefined, stale: boolean): boolean {
+  if (!session || stale || session.followupSupported !== true) return false;
+  if (isTurnRunning(lastTurn(session))) return false;
+  return doneTurns(session).length > 0 && !followupLimitReached(session);
+}
+
+/**
+ * Request `conversation` for the next follow-up: only `done` turns (errors, aborted and running turns are left out,
+ * cut-off answers are kept), answer heads, cited ⊆ shown numbers, and the whole reference table in number order.
+ */
+export function buildConversationInput(session: RagSession, mode: RagFollowupMode): RagConversationInput {
+  const turns = doneTurns(session).map((turn) => {
+    const shown = new Set(turn.refIndices);
+    return {
+      question: turn.question,
+      answer: turn.answer.slice(0, FOLLOWUP_ANSWER_CHARS),
+      ref_indices: [...turn.refIndices],
+      cited: turn.citedIndices.filter((n) => shown.has(n)),
+    };
+  });
+  const references = Object.values(session.references)
+    .map((ref) => ({ ref_index: ref.ref_index, id: ref.id }))
+    .sort((a, b) => a.ref_index - b.ref_index);
+  return { turns, references, mode, suggest: true };
+}
+
+/** Add a turn's references to the conversation's reference table (same number = same document). */
+export function mergeLedger(
+  ledger: Readonly<Record<number, RagReference>>,
+  references: readonly RagReference[],
+): Record<number, RagReference> {
+  const next: Record<number, RagReference> = { ...ledger };
+  for (const ref of references) next[ref.ref_index] = ref;
+  return next;
+}
+
+/** Reference table without the numbers that only the given (removed) turn showed. */
+export function pruneLedgerForTurn(session: RagSession, turnId: string): Record<number, RagReference> {
+  const keep = new Set<number>();
+  for (const turn of session.turns) {
+    if (turn.id !== turnId) turn.refIndices.forEach((n) => keep.add(n));
+  }
+  const removed = session.turns.find((t) => t.id === turnId);
+  const next: Record<number, RagReference> = {};
+  for (const [key, ref] of Object.entries(session.references)) {
+    const n = Number(key);
+    if (keep.has(n) || !removed?.refIndices.includes(n)) next[n] = ref;
+  }
+  return next;
+}
+

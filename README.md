@@ -344,6 +344,38 @@ scripts/optimize_db.sh --force     # 이미 최적화된 DB도 다시 재작성
 - DB를 열고 있는 프로세스가 있으면 종료 코드 `3`으로 중단합니다. 로컬 API를 먼저 멈추세요. 작업 중 DB 크기만큼의 여유 디스크가 추가로 필요합니다.
 - 운영 스냅샷은 다음 업로드 때 자동으로 목표 `page_size`로 재작성됩니다 (`SnapshotManager.upload_snapshot(compact_page_size=None)`, 운영 DB 본체는 건드리지 않음).
 
+### 4.8 월 단위 보관 파일 (`scripts/archive_db.sh`)
+
+게시일(`published_date`) 한 달의 글 전체(`id` 포함)와 그 글들의 임베딩(`content_embeddings`)·장문 청크(`content_chunks`)를 SQLite 파일 하나에 담아 zstd로 압축한 **보관 파일**을 만들고, 운영 스냅샷과 같은 버킷의 `gs://$GCS_BUCKET_NAME/$GCS_ARCHIVE_PREFIX/YYYY-MM/part-<스냅샷 generation>.sqlite.zst`(기본 접두사 `search_db/archive/v1`)에 **새 객체로만** 올립니다. FTS 색인·`synced_files`·`sync_history`는 담지 않고, 복원할 때 트리거가 FTS를 다시 만듭니다. 복원은 Gemini를 호출하지 않습니다. 어떤 DB에서도 글을 지우지 않습니다 (`python -m app.db.archive_cli`).
+
+- **끝난 달**: UTC 오늘이 그 달 다음 달 1일 + 유예 5일(`--grace-days`) 이상인 달입니다(예: 2026-11은 2026-12-06 UTC부터). X·텔레그램의 게시일은 UTC 날짜라 UTC로 판정합니다. 끝나지 않은 달은 올리지 않습니다.
+- **올리기 원본**: `upload`는 매번 운영 스냅샷을 임시 폴더에 새로 받아(약 1GB, 올리기 전에 지움) 거기서 잘라 냅니다. 로컬 DB는 올리는 원본으로 쓰지 않습니다. 이미 보관된 달은 건너뛰고(`--include-archived`로 다시 만들기), 같은 이름의 객체가 다른 내용으로 있으면 어떤 달도 올리지 않고 실패합니다. 올린 객체는 다시 내려받아 크기·crc32c·건수·내용 해시(`content_sha256`)를 확인합니다. 로컬 사본은 `data/archive/YYYY-MM/`에 남습니다.
+- **동일성**: 파일 바이트는 SQLite 버전·생성 시각에 따라 달라지므로, 행 단위 해시 `content_sha256`(목록·메타데이터에 표시)으로 같은 내용인지 판단합니다.
+
+```bash
+scripts/archive_db.sh upload --closed -n                 # 운영 스냅샷을 받아 끝난 달 계획·로컬 사본까지 (GCS 쓰기 없음)
+scripts/archive_db.sh upload --closed -y                 # 새 객체로 올리고 다시 받아 검증
+scripts/archive_db.sh list                               # 보관 객체 목록 (--json, --months SPEC)
+scripts/archive_db.sh verify --months 2025-11..2026-11   # 객체를 다시 받아 검증 (--against-db PATH 로 같은 달 대조)
+scripts/archive_db.sh restore --months 2026-09 --db data/archive_view.db -n   # 분류만 (DB 변경 없음)
+scripts/archive_db.sh restore --months 2026-09 --db data/archive_view.db -y   # 로컬 DB 에 넣기
+scripts/archive_db.sh export --months 2026-09 --db data/news_search.db       # GCS 없이 로컬 파일만 만들기
+```
+
+`--months`는 `YYYY-MM`, `YYYY-MM..YYYY-MM`, 쉼표로 여러 개를 받습니다. 진행·요약·경고 로그는 stderr로, `list`의 결과(표, `--json`)만 stdout으로 나갑니다(`list --json | jq …`). 복원은 로컬 전용이며 `STORAGE_MODE=cloud_run_snapshot`에서는 거부합니다. 복원할 글이 대상 DB에 이미 있으면 먼저 분류해 보여 주고, 충돌 정책(`--on-conflict`)에 따라 씁니다.
+
+| 분류 | 뜻 | `abort`(기본) | `skip` | `replace` |
+| --- | --- | --- | --- | --- |
+| 새 글 | 같은 `id`·같은 URL이 대상에 없음 | 넣음 | 넣음 | 넣음 |
+| 같음 | 글·임베딩·청크가 모두 같음 | 그대로 | 그대로 | 그대로 |
+| 다름 | 같은 글(`id`·URL 같음)의 내용·임베딩·청크가 다름 | **전체 중단** | 대상 유지 | 보관본으로 덮음 |
+| id 충돌 · url 다른 id | 같은 `id`에 다른 URL, 또는 같은 URL이 다른 `id`로 있음 | **전체 중단** | 건너뜀 | 건너뜀 |
+
+- 같은 달의 보관 파일이 여러 개면 새 파일(스냅샷 generation이 큰 것)부터 적용하고, 같은 글은 가장 새 파일의 것을 씁니다.
+- 과거 자료를 볼 때는 새 빈 DB(`--db data/archive_view.db`)나 방금 받은 운영 사본에 복원하세요. 로컬에서 동기화한 DB는 `id`가 운영과 달라 `id 충돌`이 생길 수 있습니다.
+- 대상 DB가 WAL 모드가 아니면 `restore`가 연결하는 것만으로(충돌로 막히거나 취소되어도) WAL 모드로 바뀝니다. 행은 바뀌지 않습니다. 운영 스냅샷 사본과 앱이 만든 DB는 이미 WAL입니다.
+- **주의**: (1) 복원한 DB를 `scripts/pull_prod_db.sh`로 다시 받으면 복원한 글은 사라집니다(파일이 바뀌어 운영 스냅샷으로 교체됨). (2) 복원한 로컬 DB를 운영 스냅샷으로 올리지 마세요. (3) 이 도구는 보관 객체를 지우거나 덮어쓰지 않습니다. 잘못 올린 객체는 사람이 `gcloud storage rm`으로 지우고, 버킷 소프트 삭제 기간(7일) 안에는 `gcloud storage restore`로 되살릴 수 있습니다.
+
 ---
 
 ## 5. REST API 요약
@@ -392,6 +424,8 @@ curl -X POST localhost:8080/api/v1/sync -H 'Content-Type: application/json' \
 ```
 
 `POST /api/v1/rag/ask` 요청 필드: `question`(1~500자), 검색과 같은 출처·기간 필터, `top_k`(1~25, 기본 12), `stream`. 비스트리밍 응답은 `answer`, `references[]`(`ref_index`, `cited`, `title`, `url`, `source_label`, `published_date`, `relevant_text` …), `expanded_keywords`, `model`, `elapsed_ms`를 반환합니다. Gemini 키가 없으면 `503`(SSE는 `error` 이벤트)을 반환합니다.
+
+**후속 질문(멀티턴)**: 요청에 `conversation`을 붙이면 앞 답변의 근거 번호를 이어 쓰는 후속 질문이 됩니다. 서버는 대화를 저장하지 않으므로 클라이언트가 매번 `turns[]`(앞 턴의 `question`, `answer` 앞부분, 그 턴에 보인 `ref_indices`, 인용한 `cited`), 번호표 `references[]`(`{"ref_index", "id"}`, 지금까지 화면에 나간 번호 → 문서 ID), `mode`(`auto`·`reanalyze`·`search`), `suggest`를 보냅니다. 첫 질문은 `{"turns": []}`로 보냅니다. 한 번 나간 번호는 대화 끝까지 같은 문서를 가리키고, 새로 찾은 문서는 번호표 최대값 다음 번호를 받습니다. 제목·URL·발췌는 항상 서버 DB 값입니다. 응답은 `references` 이벤트(JSON 응답은 본문)에 `conversation` 메아리(`turn`, 실제 `mode`·`mode_reason`, 이번 턴 `ref_indices`, `new_ref_indices`, `missing_ref_indices`, `dropped_ref_indices`, `max_turns`, `suggest`)를 싣고, `done` 뒤에 추천 후속 질문 `suggestions` 이벤트(`{"questions": [...]}`, 최대 3개, JSON은 `suggested_questions`)를 보냅니다. `conversation`이 없는 요청은 이전과 똑같이 동작합니다. 설정: `RAG_FOLLOWUP_ENABLED`(기본 `true`, `false`면 `conversation`을 무시), `RAG_FOLLOWUP_MAX_TURNS`(첫 질문 포함 턴 한도, 기본 5, 2~8), `RAG_FOLLOWUP_MAX_DOCS`(후속 턴 근거 문서 상한, 기본 20, 12~40), `RAG_FOLLOWUP_SUGGESTIONS_ENABLED`(추천 질문 생성, 기본 `true`, 켜면 `conversation`이 있는 답변마다 작은 생성 호출 1회가 더해짐).
 
 ---
 

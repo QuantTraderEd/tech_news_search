@@ -1041,37 +1041,11 @@ class HybridRetriever:
             row = rows_by_id.get(doc_id)
             if row is None:
                 continue
-            chunk = chunk_matches.get(doc_id)
-            if chunk is not None:
-                # The passage that matched the question, not the document head.
-                snippet = extract_snippet(
-                    (row["clean_content"] or "")[chunk.char_start : chunk.char_end], terms=terms_tuple, window=320
-                )
-                relevant_text = snippet if snippet.startswith("...") else f"...{snippet}"
-            else:
-                relevant_text = extract_snippet(
-                    row["clean_content"],
-                    original_text=row["original_text"],
-                    summary=row["summary"],
-                    terms=terms_tuple,
-                    window=320,
-                )
             docs.append(
-                RetrievedDoc(
-                    id=doc_id,
-                    source_type=row["source_type"],
-                    source=row["source"],
-                    source_label=row["source_label"],
-                    published_date=row["published_date"],
-                    published_at=row["published_at"],
-                    title=row["title"],
-                    url=row["url"],
-                    summary=row["summary"],
-                    clean_content=row["clean_content"],
-                    original_text=row["original_text"],
-                    relevant_text=relevant_text,
-                    categories=_parse_json_list(row["categories"]),
-                    metadata=_parse_json_dict(row["metadata"]),
+                _row_to_doc(
+                    row,
+                    terms_tuple,
+                    chunk_matches.get(doc_id),
                     rrf_score=round(rrf_scores[doc_id], 6),
                     vector_score=(
                         round(vec_score_map[doc_id], 4) if doc_id in vec_score_map else None
@@ -1080,8 +1054,70 @@ class HybridRetriever:
                     vector_rank=vec_rank_map.get(doc_id),
                     recency_factor=(round(factors[doc_id], 4) if doc_id in factors else None),
                     duplicate_of=duplicate_of.get(doc_id),
-                    matched_chunk=chunk,
                 )
             )
 
         return docs, expanded_keywords
+
+    def fetch_docs(self, ids: Sequence[int], keywords: Sequence[str]) -> dict[int, RetrievedDoc]:
+        """Load documents by id (F1-1 follow-up turns: the conversation's earlier references), one query.
+
+        Ids that no longer exist in ``contents`` are simply absent from the result. ``relevant_text`` is the snippet
+        around ``keywords``; score fields stay at their defaults. An empty id list does not open the DB.
+        """
+        unique_ids = list(dict.fromkeys(int(doc_id) for doc_id in ids))
+        if not unique_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in unique_ids)
+        with db_session(self.db_path, settings=self.settings) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    {_DOC_COLUMNS}
+                FROM contents
+                WHERE id IN ({placeholders})
+                """,
+                unique_ids,
+            ).fetchall()
+        terms = tuple(keywords)
+        return {int(row["id"]): _row_to_doc(row, terms, None) for row in rows}
+
+
+_DOC_COLUMNS = (
+    "id, source_type, source, source_label, published_date, published_at, "
+    "title, url, summary, clean_content, original_text, categories, metadata"
+)
+
+
+def _row_to_doc(row: Any, terms: tuple[str, ...], chunk: ChunkMatch | None, **scores: Any) -> RetrievedDoc:
+    """Build a RetrievedDoc from a ``contents`` row; ``relevant_text`` shows the matched chunk when there is one."""
+    if chunk is not None:
+        # The passage that matched the question, not the document head.
+        snippet = extract_snippet((row["clean_content"] or "")[chunk.char_start : chunk.char_end], terms=terms, window=320)
+        relevant_text = snippet if snippet.startswith("...") else f"...{snippet}"
+    else:
+        relevant_text = extract_snippet(
+            row["clean_content"],
+            original_text=row["original_text"],
+            summary=row["summary"],
+            terms=terms,
+            window=320,
+        )
+    return RetrievedDoc(
+        id=int(row["id"]),
+        source_type=row["source_type"],
+        source=row["source"],
+        source_label=row["source_label"],
+        published_date=row["published_date"],
+        published_at=row["published_at"],
+        title=row["title"],
+        url=row["url"],
+        summary=row["summary"],
+        clean_content=row["clean_content"],
+        original_text=row["original_text"],
+        relevant_text=relevant_text,
+        categories=_parse_json_list(row["categories"]),
+        metadata=_parse_json_dict(row["metadata"]),
+        matched_chunk=chunk,
+        **scores,
+    )

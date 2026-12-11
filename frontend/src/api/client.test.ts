@@ -270,6 +270,90 @@ describe('streamRagAnswer', () => {
     expect(result.done?.cited_indices).toEqual([1]);
   });
 
+  it('sends conversation as-is and dispatches suggestions after done (F1-1)', async () => {
+    const echo = {
+      turn: 2,
+      mode: 'reanalyze',
+      mode_reason: 'reanalyze_cue',
+      requested_mode: 'auto',
+      ref_indices: [1],
+      new_ref_indices: [],
+      missing_ref_indices: [],
+      dropped_ref_indices: [],
+      max_turns: 5,
+      suggest: true,
+    };
+    const conversation = {
+      turns: [{ question: 'DRAM 가격', answer: '상승 [1]', ref_indices: [1], cited: [1] }],
+      references: [{ ref_index: 1, id: 512 }],
+      mode: 'auto' as const,
+      suggest: true,
+    };
+    fetchMock.mockResolvedValueOnce(
+      sseResponse(
+        `event: references\ndata: ${JSON.stringify({ question: 'q', expanded_keywords: [], retrieved_count: 1, references, conversation: echo })}\n\n` +
+          `event: delta\ndata: {"text":"표 [1]"}\n\n` +
+          `event: done\ndata: {"cited_indices":[1],"cited_count":1,"model":"m","elapsed_ms":1}\n\n` +
+          `event: suggestions\ndata: {"questions":["마이크론만 보면?"]}\n\n`,
+      ),
+    );
+    const calls: string[] = [];
+    let refs: RagStreamReferencesData | null = null;
+    const result = await streamRagAnswer(
+      { question: '그중 표로', top_k: 8, conversation },
+      {
+        onReferences: (d) => {
+          calls.push('references');
+          refs = d;
+        },
+        onDone: () => calls.push('done'),
+        onSuggestions: (d) => calls.push(`suggestions:${d.questions.join('|')}`),
+      },
+    );
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({ question: '그중 표로', top_k: 8, conversation, stream: true });
+    expect(calls).toEqual(['references', 'done', 'suggestions:마이크론만 보면?']);
+    expect(refs!.conversation).toEqual(echo);
+    expect(result.suggestions).toEqual(['마이크론만 보면?']);
+  });
+
+  it('passes the echo and suggested_questions through the JSON fallback (F1-1)', async () => {
+    const echo = {
+      turn: 1,
+      mode: 'search',
+      mode_reason: 'first_turn',
+      requested_mode: 'auto',
+      ref_indices: [1],
+      new_ref_indices: [1],
+      missing_ref_indices: [],
+      dropped_ref_indices: [],
+      max_turns: 5,
+      suggest: true,
+    };
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        question: 'q',
+        answer: '답변 [1]',
+        references,
+        expanded_keywords: [],
+        retrieved_count: 1,
+        cited_count: 1,
+        model: 'm',
+        elapsed_ms: 5,
+        conversation: echo,
+        suggested_questions: ['칩 1', '칩 2'],
+      }),
+    );
+    const suggestions: string[][] = [];
+    const result = await streamRagAnswer(
+      { question: 'q', conversation: { turns: [], references: [], mode: 'auto', suggest: true } },
+      { onSuggestions: (d) => suggestions.push(d.questions) },
+    );
+    expect(result.references?.conversation).toEqual(echo);
+    expect(result.suggestions).toEqual(['칩 1', '칩 2']);
+    expect(suggestions).toEqual([['칩 1', '칩 2']]);
+  });
+
   it('honours AbortController cancellation', async () => {
     const controller = new AbortController();
     fetchMock.mockImplementationOnce((_input, init) => {
