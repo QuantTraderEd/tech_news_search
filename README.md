@@ -300,6 +300,7 @@ scripts/sync_prod.sh 2026-11-01 2026-11-30 -s telegram -c 3 -m 3000 -y
 - 임베딩은 구간과 무관하게 **DB 전체의 미임베딩 문서를 최신순**으로 처리합니다. 마지막 호출이 `--max-embed`를 다 채웠으면 남은 건이 없을 때까지 임베딩 호출을 반복합니다. 이 호출은 `TO` 하루를 강제 적재 없이 다시 보내므로 파일은 건너뜁니다.
 - 서버에 `RAG_CHUNK_EMBED_ON_SYNC=true`가 설정돼 있으면 문서 임베딩이 끝난 뒤 **장문 청크**(`content_chunks`)도 임베딩합니다(호출당 청크 `--max-embed`개). 호출마다 청크 임베딩 수와 청크 임베딩을 기다리는 장문 수를 출력하고, 기다리는 장문이 남아 있으면 0건이 될 때까지 임베딩 호출을 반복합니다. 한 호출에서 진행이 전혀 없으면(임베딩 API 오류 등) 반복을 멈추고 남은 건수를 경고로 알립니다.
 - 다른 동기화가 진행 중이면(`409`) 30초 간격으로 최대 10회 재시도합니다. 시작 전·완료 후 `/api/v1/health` 색인·임베딩 건수를 함께 출력합니다.
+- 보관 기간 하한일(4.9)이 있으면 호출마다와 완료 요약에 `보관 기간 밖 제외 N건 (하한일 YYYY-MM-01)` 줄이 더해집니다. 하한일 이전에 게시된 **새** 글은 넣지 않고 세기만 합니다(이미 있는 글의 갱신은 그대로 반영). 하한일이 없으면 이 줄은 나오지 않습니다.
 - 환경변수 `PROD_API_URL`, `PROD_APP_ACCESS_TOKEN`, `PROD_SYNC_API_TOKEN`, `GCP_PROJECT`로 조회 대상을 바꿀 수 있습니다 (`-h` 참고).
 
 ### 4.6 운영 DB·임베딩을 로컬로 받기 (`scripts/pull_prod_db.sh`)
@@ -374,7 +375,35 @@ scripts/archive_db.sh export --months 2026-09 --db data/news_search.db       # G
 - 같은 달의 보관 파일이 여러 개면 새 파일(스냅샷 generation이 큰 것)부터 적용하고, 같은 글은 가장 새 파일의 것을 씁니다.
 - 과거 자료를 볼 때는 새 빈 DB(`--db data/archive_view.db`)나 방금 받은 운영 사본에 복원하세요. 로컬에서 동기화한 DB는 `id`가 운영과 달라 `id 충돌`이 생길 수 있습니다.
 - 대상 DB가 WAL 모드가 아니면 `restore`가 연결하는 것만으로(충돌로 막히거나 취소되어도) WAL 모드로 바뀝니다. 행은 바뀌지 않습니다. 운영 스냅샷 사본과 앱이 만든 DB는 이미 WAL입니다.
-- **주의**: (1) 복원한 DB를 `scripts/pull_prod_db.sh`로 다시 받으면 복원한 글은 사라집니다(파일이 바뀌어 운영 스냅샷으로 교체됨). (2) 복원한 로컬 DB를 운영 스냅샷으로 올리지 마세요. (3) 이 도구는 보관 객체를 지우거나 덮어쓰지 않습니다. 잘못 올린 객체는 사람이 `gcloud storage rm`으로 지우고, 버킷 소프트 삭제 기간(7일) 안에는 `gcloud storage restore`로 되살릴 수 있습니다.
+- **주의**: (1) 복원한 DB를 `scripts/pull_prod_db.sh`로 다시 받으면 복원한 글은 사라집니다(파일이 바뀌어 운영 스냅샷으로 교체됨). (2) 복원한 로컬 DB는 운영 스냅샷으로 올라가지 않습니다: `restore`가 대상 DB의 `local_db_marks` 표에 `archive_restore` 행을 남기고, 스냅샷 업로드는 이 표에 행이 있는 DB를 거부합니다(`LocalOnlyDatabaseError`, `force`여도). (3) 이 도구는 보관 객체를 지우거나 덮어쓰지 않습니다. 잘못 올린 객체는 사람이 `gcloud storage rm`으로 지우고, 버킷 소프트 삭제 기간(7일) 안에는 `gcloud storage restore`로 되살릴 수 있습니다.
+- 보관 기간 롤링(4.9)은 같은 이름 규칙·같은 형식의 객체를 근거로 씁니다. 이미 `upload`로 올린 달은 롤링이 다시 받아 검증만 하고, 내용이 달라졌으면 롤링이 그 시점 스냅샷 generation 이름으로 새 객체를 올립니다. 매달 `upload --closed`는 선택이고, 롤링만으로도 지울 달은 모두 보관됩니다.
+
+### 4.9 보관 기간 롤링 (`scripts/retention_prod.sh`)
+
+운영 검색 DB에는 최근 `RETENTION_MONTHS`개월(기본 12, 6~120)의 글만 둡니다. 하한일은 UTC 오늘이 속한 달의 1일에서 `RETENTION_MONTHS`개월을 뺀 날입니다(2026-12-11 → `2025-12-01`). 롤링은 하한일보다 이른 달마다 그 달의 지금 글을 담은 4.8절 보관 객체를 찾거나(같은 `content_sha256`) 새로 올리고, **다시 내려받아 검증한 뒤에만** 한 달씩 한 트랜잭션으로 지웁니다(임베딩·청크·FTS 색인도 함께). 지운 글은 모두 검증된 보관 객체에 있고, 객체는 지우거나 덮어쓰지 않습니다. 하한일은 올라가기만 하며 `retention_state` 표에 남고, 그 뒤 동기화는 하한일 이전에 게시된 새 글을 넣지 않습니다(4.5절).
+
+```bash
+scripts/retention_prod.sh -n                       # 미리보기만 (운영 API 를 읽기 전용으로 부름: 토큰 조회·API 호출 있음)
+scripts/retention_prod.sh                          # 미리보기 → 확인 질문 → 실행
+scripts/retention_prod.sh --floor 2025-12-01 -y    # 하한일 직접 지정(계산값 이하, 단계적 롤링)
+scripts/retention_prod.sh --max-months 3           # 실행 호출 한 번에 3개월씩
+scripts/retention_prod.sh --upload-snapshot        # 지난 롤링의 스냅샷 업로드가 실패했을 때 다시 올리기
+```
+
+- 스크립트는 `sync_prod.sh`와 같은 방식으로 URL·토큰을 얻고 `POST /api/v1/retention/roll`을 부릅니다. 늘 미리보기를 먼저 받아 달별 건수·처리(기존 객체 검증 / 새 객체 올림)·객체 이름을 보여 주고, 실행 요청에는 미리보기의 `expected_floor`·`expected_rows`를 보냅니다. 그 사이 계획이 바뀌면 서버가 `409 plan_changed`로 거부합니다. 한 호출에 다 못 하면(`has_more_months`) 미리보기를 다시 받아 이어 갑니다. 달 처리 중 멈추면(`stopped`) 종료 코드 `1`입니다(앞서 처리한 달은 유지).
+- 다시 실행하면 지울 것이 없어 쓰기·업로드가 없습니다(`noop`). 지울 글이 0건이어도 하한일이 올라가면 하한일만 올리고 스냅샷을 올립니다.
+- 끄기: `RETENTION_ENABLED=false`면 롤링 API가 `503`이고 동기화도 하한일을 보지 않습니다(이전 동작). 표와 하한일 값은 남습니다. `RETENTION_MONTHS`를 늘려도 이미 지운 달은 돌아오지 않습니다(4.8절 `restore`로 별도 DB에서 보거나, 운영 복원 절차가 필요).
+- 웹 화면: 하한일이 있으면 바닥글이 `검색 기간 … · 최근 N개월 보관 (… 이전 글은 월별 보관 파일에 있습니다)`로 바뀌고, 기간이 하한일 이전인 검색의 빈 결과에 안내가 붙습니다. `[데이터 동기화]` 결과에 `보관 기간 밖 제외` 칸이 보입니다.
+
+**로컬 CLI** (`python -m app.db.retention_cli`, 개발·검증용): 같은 계획·실행 코드를 로컬 DB와 **로컬 폴더 보관소**(GCS와 같은 객체 이름, 옆에 메타데이터 JSON)로 돌립니다. GCS 클라이언트를 만들지 않고 스냅샷을 올리지 않으며, `STORAGE_MODE=cloud_run_snapshot`·Cloud Run에서는 거부합니다. `roll`을 실행한 DB에는 `local_db_marks`의 `retention_local_roll` 행이 남아 운영 스냅샷으로 올라가지 않습니다. 로컬 하한일은 운영 하한일과 별개입니다(`pull_prod_db.sh`로 받은 DB는 운영 하한일을 가짐).
+
+```bash
+cd backend
+../.venv/bin/python -m app.db.retention_cli status --db ../data/news_search.db                 # 하한일·하한일 아래 달별 건수 (읽기 전용)
+../.venv/bin/python -m app.db.retention_cli seed --archive-dir /tmp/tns_archive --from ../data/archive   # 4.8절 로컬 사본을 보관소 폴더로
+../.venv/bin/python -m app.db.retention_cli roll --db /tmp/copy.db --archive-dir /tmp/tns_archive -n    # 계획만
+../.venv/bin/python -m app.db.retention_cli roll --db /tmp/copy.db --archive-dir /tmp/tns_archive -y    # 실행 (--today, --floor, --months, --json)
+```
 
 ---
 
@@ -387,12 +416,13 @@ Base URL: 로컬 `http://localhost:8080`, 배포 `https://<firebase-domain>` (Sw
 | `GET` | `/api/v1/health` | 상태, 저장소 모드, 유형별 색인·임베딩 건수, 마지막 동기화 시각 | 없음 |
 | `GET` | `/api/v1/search` | 통합·뉴스·X·텔레그램 키워드 검색 + 패싯 집계 | `X-Access-Token` |
 | `GET` | `/api/v1/contents/{id}` | 단건 상세 (뉴스 전문 / 번역+영문 원문+이미지 / 텔레그램 전문+조회수) | `X-Access-Token` |
-| `GET` | `/api/v1/stats` | 유형별 총계, 매체·X 사용자·텔레그램 채널·섹션별 건수, 날짜 범위 | `X-Access-Token` |
+| `GET` | `/api/v1/stats` | 유형별 총계, 매체·X 사용자·텔레그램 채널·섹션별 건수, 날짜 범위, 보관 기간(`retention`: 하한일·개월 수·마지막 롤링, 없으면 `null`) | `X-Access-Token` |
 | `POST` | `/api/v1/rag/ask` | 하이브리드 RAG 분석 답변 + 근거 발췌 + 실제 원문 URL (`stream: true` 시 SSE) | `X-Access-Token` |
-| `POST` | `/api/v1/sync` | 로컬/GCS 증분 동기화(+임베딩·스냅샷 업로드) | `X-Access-Token` + `X-Sync-Token` |
+| `POST` | `/api/v1/sync` | 로컬/GCS 증분 동기화(+임베딩·스냅샷 업로드). 응답 `skipped_retention`·`retention_floor` | `X-Access-Token` + `X-Sync-Token` |
+| `POST` | `/api/v1/retention/roll` | 보관 기간 롤링(4.9절). `dry_run` 기본 `true`, 실행은 `expected_floor`·`expected_rows` 필수. `cloud_run_snapshot` 모드 전용 | `X-Access-Token` + `X-Sync-Token` |
 
 - `APP_ACCESS_TOKEN`이 설정되면 `/health`를 제외한 모든 API에 `X-Access-Token`(또는 `Authorization: Bearer <token>`)이 필요합니다.
-- `SYNC_API_TOKEN`이 설정되면 `/sync`에 `X-Sync-Token`이 추가로 필요합니다. 둘 다 비어 있으면 인증을 하지 않습니다.
+- `SYNC_API_TOKEN`이 설정되면 `/sync`·`/retention/roll`에 `X-Sync-Token`이 추가로 필요합니다. 둘 다 비어 있으면 인증을 하지 않습니다.
 
 **검색 주요 파라미터** (`GET /api/v1/search`)
 
