@@ -494,6 +494,26 @@ def _month_ids_sql(with_ids: bool) -> str:
     return sql
 
 
+def month_digest(
+    conn: sqlite3.Connection, month: str, content_ids: Iterable[int] | None = None
+) -> tuple[str, dict[str, int], list[int]]:
+    """(content_sha256, row counts per table, ascending ids) of ``month`` in ``conn`` as export_month would hash it.
+
+    Uses the DB's own columns and the same month (and optional id) selection as export_month, so the value equals
+    the manifest content_sha256 of an export of the same rows. Runs in the caller's transaction (I5-6: the roll's
+    read plan and its delete transaction re-hash the month with it); nothing is written.
+    """
+    month = parse_month(month)
+    ids_filter = None if content_ids is None else sorted({int(i) for i in content_ids})
+    ids_sql = _month_ids_sql(ids_filter is not None)
+    params: tuple[Any, ...] = (month,) if ids_filter is None else (month, json.dumps(ids_filter))
+    columns = {t: table_columns(conn, t) for t in ARCHIVE_TABLES}
+    table_hashes = compute_hashes(conn, columns, content_ids_sql=ids_sql, params=params)
+    ids = [int(row[0]) for row in conn.execute(f"{ids_sql} ORDER BY id", params)]
+    counts = {t: table_hashes[t][0] for t in ARCHIVE_TABLES}
+    return combine_content_sha256(table_hashes), counts, ids
+
+
 def _end_read(conn: sqlite3.Connection) -> None:
     """End the read transaction this module began (explicit ROLLBACK: works whatever the autocommit mode is)."""
     if conn.in_transaction:
