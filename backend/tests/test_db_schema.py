@@ -132,6 +132,11 @@ def test_source_resolution_helpers() -> None:
     assert resolve_telegram_source("@valjuman") == ("valjuman", "지엘리서치 (@valjuman)", "valjuman")
     assert resolve_telegram_source("ahnttena") == ("ahnttena", "안테나 (@ahnttena)", "ahnttena")
     assert resolve_telegram_source("@AhnTtena") == ("ahnttena", "안테나 (@ahnttena)", "ahnttena")
+    # Mixed-case handle: lowercase key/source, the real handle in the label and t.me links.
+    meritz = ("meritz_tech", "메리츠 Tech (@merITz_tech)", "merITz_tech")
+    assert resolve_telegram_source("merITz_tech") == meritz
+    assert resolve_telegram_source("meritz_tech") == meritz
+    assert resolve_telegram_source("@merITz_tech") == meritz
 
 
 def test_telegram_channel_meta_keys_match_lowercase_handles() -> None:

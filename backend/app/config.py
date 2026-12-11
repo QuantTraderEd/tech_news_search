@@ -86,6 +86,7 @@ TELEGRAM_CHANNEL_META: dict[str, tuple[str, str]] = {
     "samsungpe": ("samsungpe", "삼성 일본주식 (@samsungpe)"),
     "ss_global_aerospace": ("ss_global_aerospace", "삼성 글로벌 우주항공 (@ss_global_aerospace)"),
     "s_esthermobility": ("s_esthermobility", "삼성 자동차/모빌리티 (@s_esthermobility)"),
+    "meritz_tech": ("merITz_tech", "메리츠 Tech (@merITz_tech)"),
     "growth_semi": ("growth_semi", "그로스리서치 반도체 (@growth_semi)"),
     "aethersemiconductor": ("aethersemiconductor", "Aether Semiconductor (@aethersemiconductor)"),
     "ahnttena": ("ahnttena", "안테나 (@ahnttena)"),

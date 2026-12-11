@@ -255,6 +255,95 @@ def test_telegram_ahnttena_channel_label_and_digest_title() -> None:
     )
 
 
+def test_telegram_meritz_tech_mixed_case_channel_label_and_titles() -> None:
+    # The collector file name keeps the mixed-case handle; the channel name is taken as is.
+    classified = classify_data_filename("telegram_merITz_tech_20261210.json", default_ymd="20261210")
+    assert classified is not None
+    assert classified[0] == "telegram"
+    assert classified[3] == "20261210"
+    assert classified[6] == "merITz_tech"
+
+    def _msg(msg_id: int, text: str, **extra) -> dict:
+        return {
+            "id": msg_id,
+            "date": "2026-12-10T22:05:55+00:00",
+            "text": text,
+            "views": 9991,
+            "forwards": 38,
+            "url": f"https://t.me/merITz_tech/{msg_id}",
+            "has_media": False,
+            "media_type": None,
+            "message_ids": [msg_id],
+            "photo_urls": [],
+            **extra,
+        }
+
+    # Broker byline tag on its own line + '▶ topic' (shape of https://t.me/merITz_tech/19881).
+    byline_post = normalize_telegram_message(
+        _msg(
+            19881,
+            "[메리츠증권 전기전자/IT부품 양승수, 김지오]\n\n"
+            "▶ 11월 대만 AP/ASIC 업체 MediaTek 매출액 발표\n\n"
+            "- AI ASIC의 본격적인 양산 출하에 힘입어 월간 매출액 기준 사상 최고치를 경신",
+        ),
+        channel_name="merITz_tech",
+        collected_ymd="20261210",
+    )
+    assert byline_post is not None
+    # Lowercase source / canonical URL (dedup key), real handle in the label, author and t.me link.
+    assert byline_post.source == "meritz_tech"
+    assert byline_post.source_label == "메리츠 Tech (@merITz_tech)"
+    assert byline_post.author == "@merITz_tech"
+    assert byline_post.canonical_url == "https://t.me/meritz_tech/19881"
+    assert byline_post.url == "https://t.me/merITz_tech/19881"
+    assert byline_post.external_id == "19881"
+    assert byline_post.title == "[메리츠증권 전기전자/IT부품 양승수, 김지오] 11월 대만 AP/ASIC 업체 MediaTek 매출액 발표"
+    assert byline_post.published_date == "2026-12-10"
+
+    # A lowercase channel name (e.g. an older file name) resolves to the same document key and display values.
+    lower = normalize_telegram_message(
+        _msg(19881, byline_post.clean_content), channel_name="meritz_tech", collected_ymd="20261210"
+    )
+    assert lower is not None
+    assert (lower.canonical_url, lower.url, lower.source_label, lower.author) == (
+        byline_post.canonical_url,
+        byline_post.url,
+        byline_post.source_label,
+        byline_post.author,
+    )
+
+    # Daily morning note: the first line is the title, the byline below it is body text.
+    overnight = normalize_telegram_message(
+        _msg(
+            19884,
+            "Meritz Overnight Tech 2026. 12. 11 (금)\n\n[메리츠증권 반도체/디스플레이 김선우]\n\n★ 메모리 스팟가격",
+        ),
+        channel_name="merITz_tech",
+        collected_ymd="20261210",
+    )
+    assert overnight is not None
+    assert overnight.title == "Meritz Overnight Tech 2026. 12. 11 (금)"
+
+    # A bracketed headline that is not a byline stays the whole title.
+    buyback = normalize_telegram_message(
+        _msg(19885, "[SK하이닉스 자사주 매매 현황]\n\n-전일(12/10) SK하이닉스의 자사주 매매 체결내역입니다."),
+        channel_name="merITz_tech",
+        collected_ymd="20261210",
+    )
+    assert buyback is not None
+    assert buyback.title == "[SK하이닉스 자사주 매매 현황]"
+
+    # The chart album posted right after a text post has no text and is not indexed.
+    assert (
+        normalize_telegram_message(
+            _msg(19882, "", has_media=True, media_type="photo", message_ids=[19882, 19883]),
+            channel_name="merITz_tech",
+            collected_ymd="20261210",
+        )
+        is None
+    )
+
+
 def test_telegram_title_skips_emoji_only_lines_and_falls_back() -> None:
     # Emoji-only first line (breaking-news marker) is skipped; the next line is the headline.
     assert (
