@@ -372,3 +372,58 @@ def test_b13_access_token_and_missing_key(tmp_path: Path) -> None:
     assert [n for n, _ in events] == ["references", "error"]
     assert "GEMINI_API_KEY" in events[-1][1]["detail"]
     assert events[0][1]["conversation"]["turn"] == 2
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Fixes after the independent check (plan §14.6 defects 2 and 3)
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def test_reference_id_beyond_sqlite_integer_range_is_422_before_any_stream(tmp_path: Path) -> None:
+    app, prompts, suggest_calls = _app(tmp_path)
+    turn = {"question": DRAM_Q, "answer": "a", "ref_indices": [1], "cited": [1]}
+    with TestClient(app) as client:
+        for stream in (False, True):
+            body = {
+                "question": "그중 표로 정리해줘",
+                "stream": stream,
+                "conversation": {"turns": [turn], "references": [{"ref_index": 1, "id": 2**63}]},
+            }
+            res = client.post("/api/v1/rag/ask", json=body)
+            assert res.status_code == 422, stream
+            assert res.headers["content-type"].startswith("application/json")
+            assert isinstance(res.json()["detail"], list)
+            assert "OverflowError" not in res.text
+        # The largest SQLite INTEGER is accepted: an unknown id is just a missing document.
+        body["conversation"]["references"] = [{"ref_index": 1, "id": 2**63 - 1}]  # type: ignore[index]
+        body["stream"] = False
+        ok = client.post("/api/v1/rag/ask", json=body)
+    assert ok.status_code == 200
+    assert ok.json()["conversation"]["missing_ref_indices"] == [1]
+    assert len(prompts) == 1 and len(suggest_calls) == 1
+
+
+def test_route_follows_the_service_setting_when_route_and_service_settings_differ(tmp_path: Path) -> None:
+    route_cfg = _seed_rag_db(tmp_path)  # follow-ups on
+    service_cfg = replace(route_cfg, rag_followup_enabled=False)
+    embedder = GeminiEmbedder(settings=service_cfg, embed_fn=_topic_embed_fn)
+    embedder.embed_pending()
+    suggest_calls: list[str] = []
+    rag = RagService(
+        settings=service_cfg,
+        embedder=embedder,
+        generate_fn=lambda system, user: "답변 [1]",
+        stream_fn=lambda system, user: iter(["답변 [1]"]),
+        suggest_fn=lambda system, prompt: suggest_calls.append(prompt) or "[]",
+    )
+    body = _followup_body("그중 표로 정리해줘", stream=False)
+    with TestClient(create_app(settings=route_cfg, embedder=embedder, rag_service=rag)) as client:
+        conv = client.post("/api/v1/rag/ask", json=body)
+        plain = client.post("/api/v1/rag/ask", json={"question": body["question"], "top_k": 2})
+        conv_sse = client.post("/api/v1/rag/ask", json={**body, "stream": True})
+        plain_sse = client.post("/api/v1/rag/ask", json={"question": body["question"], "top_k": 2, "stream": True})
+    assert conv.status_code == 200
+    assert set(conv.json()) == PLAIN_JSON_KEYS
+    assert _drop_elapsed(conv.json()) == _drop_elapsed(plain.json())
+    assert _drop_elapsed(_sse(conv_sse.text)) == _drop_elapsed(_sse(plain_sse.text))
+    assert suggest_calls == []

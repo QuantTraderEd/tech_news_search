@@ -27,7 +27,7 @@ from app.config import Settings
 from app.db.snapshot import SnapshotConflictError
 from app.ingestion.sync_service import SyncService
 from app.rag.followup import ConversationError, validate_conversation
-from app.rag.service import RagNotConfiguredError, RagService
+from app.rag.service import RagConversationAnswer, RagNotConfiguredError, RagService
 from app.search.repository import SearchFilters, SearchRepository
 
 router = APIRouter(prefix="/api/v1", tags=["search"])
@@ -249,10 +249,12 @@ async def ask_rag(
     )
 
     conversation_kwargs: dict[str, object] = {}
-    if payload.conversation is not None and settings.rag_followup_enabled:
+    # The service decides whether follow-ups are on (it is the one that answers them): one source of truth.
+    followup_settings = getattr(rag_service, "settings", settings)
+    if payload.conversation is not None and followup_settings.rag_followup_enabled:
         try:
             conversation_kwargs["conversation"] = validate_conversation(
-                payload.conversation, max_turns=settings.rag_followup_max_turns
+                payload.conversation, max_turns=followup_settings.rag_followup_max_turns
             )
         except ConversationError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
@@ -305,7 +307,7 @@ async def ask_rag(
             detail=f"RAG 응답 생성 중 오류가 발생했습니다: {exc}",
         ) from exc
 
-    if conversation_kwargs:
+    if isinstance(answer, RagConversationAnswer):
         # Explicit response so requests without `conversation` keep the exact RagAskResponse bytes (no null keys).
         return JSONResponse(RagAskConversationResponse(**answer.to_dict()).model_dump(mode="json"))
     return RagAskResponse(**answer.to_dict())

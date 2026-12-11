@@ -203,7 +203,7 @@ class RagConversationRef(BaseModel):
     """One entry of the conversation's reference table: citation number -> contents.id (client-held)."""
 
     ref_index: int = Field(..., ge=1, le=200)
-    id: int = Field(..., ge=1)
+    id: int = Field(..., ge=1, le=2**63 - 1)  # SQLite INTEGER range: larger ids would overflow the IN query
 
 
 class RagConversationTurn(BaseModel):
