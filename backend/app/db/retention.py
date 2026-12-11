@@ -85,6 +85,26 @@ class RetentionChangedError(RetentionError):
     """The DB month differs from the planned / verified content_sha256 (R2): that month is not deleted."""
 
 
+class RetentionRequestError(ValueError):
+    """An execution request without the preview values (expected_floor, expected_rows): HTTP 422."""
+
+
+class RetentionBusyError(RetentionError):
+    """An unfinalized paged sync session holds the DB (HTTP 409): roll after it is finalized."""
+
+
+class RetentionMonthError(RetentionError):
+    """The first month failed before anything was committed (API: 502 storage, 409 content, 500 otherwise)."""
+
+    def __init__(self, report: RollReport) -> None:
+        self.report = report
+        stopped = report.stopped or {}
+        super().__init__(
+            f"{stopped.get('month') or '-'} ({stopped.get('step')}) 에서 멈췄습니다: {stopped.get('error')} "
+            "— 아무것도 지우지 않았습니다"
+        )
+
+
 # ---------------------------------------------------------------------------------------------
 # Floor
 # ---------------------------------------------------------------------------------------------
@@ -885,3 +905,212 @@ def month_rows(plan: RollPlan, report: RollReport | None = None) -> list[dict[st
             }
         )
     return rows
+
+
+# ---------------------------------------------------------------------------------------------
+# API orchestration (steps 0 ~ 8 of plan 5.5; the route maps the exceptions to status codes)
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass
+class RollRequest:
+    dry_run: bool = True
+    floor: str | None = None
+    expected_floor: str | None = None
+    expected_rows: int | None = None
+    max_months: int = DEFAULT_MAX_MONTHS
+    time_budget_sec: float = DEFAULT_TIME_BUDGET_SEC
+    force_snapshot_upload: bool = False
+
+
+def _check_service(settings: Any) -> None:
+    if not settings.retention_enabled:
+        raise RetentionDisabledError("RETENTION_ENABLED=false 입니다: 보관 기간 롤링을 하지 않습니다")
+    if not settings.is_cloud_run_snapshot_mode:
+        raise RetentionUnavailableError(
+            "보관 기간 롤링 API 는 STORAGE_MODE=cloud_run_snapshot 에서만 씁니다 (로컬 DB 는 retention_cli)"
+        )
+    if not str(settings.gcs_bucket_name or "").strip():
+        raise RetentionUnavailableError("GCS_BUCKET_NAME 이 설정되지 않았습니다")
+
+
+def is_content_failure(exc: BaseException | None) -> bool:
+    from app.db.archive import ArchiveObjectConflictError
+
+    return isinstance(exc, (RetentionChangedError, ArchiveObjectConflictError, ArchiveVerifyError))
+
+
+def run_roll_request(
+    settings: Any,
+    storage_client: Any,
+    req: RollRequest,
+    *,
+    plan_store: Any | None = None,
+    release_db_handles: Callable[[], None] | None = None,
+    on_commit: Callable[[], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """POST /api/v1/retention/roll body, run under sync_lock in a worker thread.
+
+    Preview (dry_run): no init_db, no snapshot reload, a read-only connection; a stale instance DB is reported
+    (``snapshot_reload_pending``) and the plan comes from the current DB. Execution: reload a newer snapshot
+    first (step 1), init_db, plan, compare with the preview values (409 plan_changed), roll, upload the snapshot.
+    ``on_commit`` runs after the first commit (the route invalidates its caches then, even if a later step fails).
+    """
+    from app.db.connection import get_connection, init_db
+    from app.db.snapshot import SnapshotManager
+
+    started = time.perf_counter()
+    _check_service(settings)
+    db_path = Path(settings.db_path)
+    db_key = str(db_path.resolve())
+    if plan_store is not None and plan_store.has_unfinalized(db_key):
+        raise RetentionBusyError(
+            "마무리하지 않은 쪽 나눔 동기화 세션이 있습니다: 동기화를 마무리(finalize)한 뒤 롤링하세요"
+        )
+    if not req.dry_run and (req.expected_floor is None or req.expected_rows is None):
+        raise RetentionRequestError("실행 요청(dry_run=false)에는 미리보기의 expected_floor·expected_rows 가 필요합니다")
+    store = ArchiveStore(settings, storage_client)
+    manager = SnapshotManager(settings, storage_client=storage_client)
+    today = utc_today()
+    warnings: list[str] = []
+
+    # Step 1: the snapshot base. Object names (part-<G>) and the plan depend on it, so no guessing.
+    try:
+        local_gen = manager.local_generation()
+        remote_gen = manager.remote_generation()
+    except Exception as exc:
+        raise RetentionUnavailableError(f"스냅샷 generation 을 확인하지 못했습니다: {type(exc).__name__}: {exc}") from exc
+    before = local_gen
+    reload_text: str | None = None
+    reload_pending = False
+    stale = local_gen != remote_gen or not db_path.is_file()
+    if req.dry_run:
+        if not db_path.is_file():
+            raise RetentionUnavailableError(f"DB 파일이 없습니다: {db_path}")
+        if stale:
+            reload_pending = True
+            reload_text = f"{local_gen}->{remote_gen}"
+            warnings.append(
+                f"인스턴스 DB 의 스냅샷 generation({local_gen})이 GCS({remote_gen})와 다릅니다: 실행하면 먼저 새 "
+                "스냅샷을 받으므로 지울 글 수가 달라질 수 있습니다 (지금 계획은 인스턴스 DB 기준)"
+            )
+        generation = remote_gen if stale else local_gen
+    else:
+        if stale:
+            if release_db_handles is not None:
+                release_db_handles()
+            try:
+                status = manager.refresh_if_stale()
+            except Exception as exc:
+                raise RetentionUnavailableError(f"새 스냅샷을 받지 못했습니다: {type(exc).__name__}: {exc}") from exc
+            if status.action == "reloaded":
+                if release_db_handles is not None:
+                    release_db_handles()
+                reload_text = f"{status.previous_generation}->{status.generation}"
+            if plan_store is not None:
+                plan_store.invalidate_db(db_key)
+            try:
+                local_gen, remote_gen = manager.local_generation(), manager.remote_generation()
+            except Exception as exc:
+                raise RetentionUnavailableError(f"스냅샷 generation 을 확인하지 못했습니다: {exc}") from exc
+            if local_gen != remote_gen or not db_path.is_file():
+                raise RetentionUnavailableError(
+                    f"스냅샷을 맞추지 못했습니다 (인스턴스 {local_gen}, GCS {remote_gen})"
+                )
+        generation = local_gen
+    if not _positive_generation(generation):
+        raise RetentionUnavailableError(f"스냅샷 generation 이 양의 정수가 아닙니다: {generation!r}")
+
+    plan_kwargs = {
+        "today": today,
+        "retention_months": settings.retention_months,
+        "source_generation": generation,
+        "floor": req.floor,
+    }
+    report: RollReport | None = None
+    if req.dry_run:
+        conn = get_connection(db_path, settings=settings, read_only=True)
+        try:
+            plan = plan_roll(conn, store, **plan_kwargs)
+        finally:
+            conn.close()
+    else:
+        init_db(db_path, settings=settings)  # step 2: the new tables (first time only)
+        conn = get_connection(db_path, settings=settings)
+        try:
+            plan = plan_roll(conn, store, **plan_kwargs)
+            check_expected(plan, req.expected_floor, req.expected_rows)
+            report = execute_roll(
+                conn,
+                store,
+                plan,
+                work_parent=db_path.parent,
+                source_blob=settings.gcs_snapshot_blob,
+                max_months=req.max_months,
+                time_budget_sec=req.time_budget_sec,
+                clock=clock,
+                upload_snapshot=lambda: manager.upload_snapshot(run_optimize=False),
+                force_snapshot_upload=req.force_snapshot_upload,
+                on_commit=on_commit,
+            )
+        finally:
+            conn.close()
+        if report.stopped is not None and not report.committed and report.snapshot_action is None:
+            raise RetentionMonthError(report)
+    return roll_response(
+        plan,
+        report,
+        dry_run=req.dry_run,
+        snapshot_generation_before=before,
+        snapshot_reload=reload_text,
+        snapshot_reload_pending=reload_pending,
+        warnings=warnings,
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1),
+    )
+
+
+def roll_response(
+    plan: RollPlan,
+    report: RollReport | None,
+    *,
+    dry_run: bool,
+    snapshot_generation_before: int | None,
+    snapshot_reload: str | None,
+    snapshot_reload_pending: bool,
+    warnings: list[str],
+    elapsed_ms: float,
+) -> dict[str, Any]:
+    """RetentionRollResponse fields (preview and execution share the shape)."""
+    if report is None:
+        status = "noop" if plan.is_noop else "preview"
+    else:
+        status = report.status
+    return {
+        "dry_run": dry_run,
+        "status": status,
+        "roll_id": None if report is None else report.roll_id,
+        "today_utc": plan.today.isoformat(),
+        "retention_months": plan.retention_months,
+        "stored_floor": plan.stored_floor,
+        "computed_floor": plan.computed_floor,
+        "target_floor": plan.target_floor,
+        "floor_after": plan.floor_after if report is None else report.floor_after,
+        "snapshot_generation_before": snapshot_generation_before,
+        "snapshot_reload": snapshot_reload,
+        "snapshot_reload_pending": snapshot_reload_pending,
+        "months": month_rows(plan, report),
+        "total_rows": plan.total_rows,
+        "deleted_count": 0 if report is None else report.deleted_count,
+        "uploaded_objects": 0 if report is None else report.uploaded_objects,
+        "verified_objects": 0 if report is None else report.verified_objects,
+        "has_more_months": False if report is None else report.has_more_months,
+        "remaining_months": [] if report is None else report.remaining_months,
+        "stopped": None if report is None else report.stopped,
+        "fts_optimized": False if report is None else report.fts_optimized,
+        "snapshot_action": None if report is None else report.snapshot_action,
+        "snapshot_generation": (plan.source_generation if report is None else report.snapshot_generation),
+        "malformed_dates": plan.malformed_dates,
+        "warnings": warnings + list(plan.warnings if report is None else report.warnings),
+        "elapsed_ms": elapsed_ms,
+    }
