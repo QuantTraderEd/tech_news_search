@@ -15,6 +15,14 @@ Download fault injection (bucket attributes, for the streamed snapshot restore t
 - ``download_error``: raised after every chunk was written (mimics the library's ``DataCorruption``);
 - ``during_download(name)``: called after the first chunk was written (download_to_filename: after the file is
   written), so tests can look at the temp files that exist mid-download.
+
+Object metadata and upload fault injection (I5-5 archive objects; defaults keep the behaviour above):
+- ``blob.metadata`` set on a handle before ``upload_from_filename`` is stored with the object and returned by
+  ``get_blob`` / ``list_blobs``; ``content_type`` passed to the upload is stored too (``blob.content_type``);
+- ``upload_requests``: every upload as a dict (name, content_type, if_generation_match, metadata);
+- ``upload_error``: raised at the start of an upload, before anything is stored;
+- ``fail_upload_after_store``: the next upload stores the object and then raises ``PreconditionFailed`` (what the
+  real client reports when its response was lost and the retried request met ``ifGenerationMatch=0``); resets itself.
 """
 
 from __future__ import annotations
@@ -50,6 +58,8 @@ class _Version:
     updated: dt.datetime
     crc32c: str | None = None
     downloads: int = 0
+    metadata: dict[str, str] | None = None
+    content_type: str | None = None
 
 
 class FakeGcsBlob:
@@ -57,6 +67,8 @@ class FakeGcsBlob:
         self._bucket = bucket
         self.name = name
         self._version = version
+        self._local_metadata: dict[str, str] | None = None
+        self._metadata_set = False
 
     # -- metadata (None on a bare bucket.blob() handle, like the real client before reload) --
     @property
@@ -82,6 +94,23 @@ class FakeGcsBlob:
     @property
     def updated(self) -> dt.datetime | None:
         return None if self._version is None else self._version.updated
+
+    @property
+    def metadata(self) -> dict[str, str] | None:
+        if self._metadata_set:
+            return self._local_metadata
+        if self._version is None or self._version.metadata is None:
+            return None
+        return dict(self._version.metadata)
+
+    @metadata.setter
+    def metadata(self, value: dict[str, str] | None) -> None:
+        self._local_metadata = None if value is None else dict(value)
+        self._metadata_set = True
+
+    @property
+    def content_type(self) -> str | None:
+        return None if self._version is None else self._version.content_type
 
     @property
     def downloads(self) -> int:
@@ -126,10 +155,23 @@ class FakeGcsBlob:
         if bucket.download_error is not None:
             raise bucket.download_error
 
-    def upload_from_filename(self, filename: str, *, if_generation_match: int | None = None) -> None:
-        self._bucket.upload_calls.append((self.name, if_generation_match))
-        if self._bucket.before_upload is not None:
-            self._bucket.before_upload(self.name)
+    def upload_from_filename(
+        self, filename: str, *, content_type: str | None = None, if_generation_match: int | None = None
+    ) -> None:
+        bucket = self._bucket
+        bucket.upload_calls.append((self.name, if_generation_match))
+        bucket.upload_requests.append(
+            {
+                "name": self.name,
+                "content_type": content_type,
+                "if_generation_match": if_generation_match,
+                "metadata": self.metadata,
+            }
+        )
+        if bucket.before_upload is not None:
+            bucket.before_upload(self.name)
+        if bucket.upload_error is not None:
+            raise bucket.upload_error
         if if_generation_match is not None:
             current = self._bucket.objects.get(self.name)
             live = 0 if current is None else current.generation
@@ -137,7 +179,14 @@ class FakeGcsBlob:
                 raise PreconditionFailed(
                     f"412 conditionNotMet: {self.name} generation {live} != {if_generation_match}"
                 )
-        self._version = self._bucket._write(self.name, Path(filename).read_bytes())
+        metadata = self._local_metadata if self._metadata_set else None
+        self._version = bucket._write(
+            self.name, Path(filename).read_bytes(), metadata=metadata, content_type=content_type
+        )
+        self._metadata_set = False
+        if bucket.fail_upload_after_store:
+            bucket.fail_upload_after_store = False
+            raise PreconditionFailed(f"412 conditionNotMet: {self.name} (retry after a lost response)")
 
 
 class FakeGcsBucket:
@@ -154,8 +203,20 @@ class FakeGcsBucket:
         self.download_error: BaseException | None = None
         self.during_download: Callable[[str], None] | None = None
         self.download_to_file_calls: list[tuple[str, object, dict[str, object]]] = []
+        # Upload observation / fault injection (see module docstring).
+        self.upload_requests: list[dict[str, object]] = []
+        self.upload_error: BaseException | None = None
+        self.fail_upload_after_store = False
 
-    def _write(self, name: str, data: bytes, md5_hash: str | None = None) -> _Version:
+    def _write(
+        self,
+        name: str,
+        data: bytes,
+        md5_hash: str | None = None,
+        *,
+        metadata: dict[str, str] | None = None,
+        content_type: str | None = None,
+    ) -> _Version:
         generation = self._last_generation.get(name, 0) + 1
         self._last_generation[name] = generation
         version = _Version(
@@ -164,13 +225,17 @@ class FakeGcsBucket:
             md5_hash=md5_hash or hashlib.md5(data).hexdigest(),
             updated=dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=generation),
             crc32c=crc32c_b64(data),
+            metadata=None if metadata is None else dict(metadata),
+            content_type=content_type,
         )
         self.objects[name] = version
         return version
 
     # -- test helpers (external writers) --
-    def put_bytes(self, name: str, data: bytes, md5_hash: str | None = None) -> FakeGcsBlob:
-        return FakeGcsBlob(self, name, self._write(name, data, md5_hash))
+    def put_bytes(
+        self, name: str, data: bytes, md5_hash: str | None = None, *, metadata: dict[str, str] | None = None
+    ) -> FakeGcsBlob:
+        return FakeGcsBlob(self, name, self._write(name, data, md5_hash, metadata=metadata))
 
     def put_json(self, name: str, payload: object, md5_hash: str | None = None) -> FakeGcsBlob:
         return self.put_bytes(name, json.dumps(payload, ensure_ascii=False).encode("utf-8"), md5_hash)

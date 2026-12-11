@@ -24,6 +24,8 @@ from app.db.archive import (
     ARCHIVE_TABLES,
     ArchiveError,
     ArchiveManifest,
+    ArchiveObjectConflictError,
+    ArchiveStore,
     ArchiveVerifyError,
     canonical_line,
     compress_archive,
@@ -35,13 +37,18 @@ from app.db.archive import (
     manifest_hashes,
     month_counts,
     next_month,
+    object_name,
     parse_month,
     parse_month_spec,
+    parse_object_name,
     verify_archive_file,
 )
 from app.db.connection import get_connection, init_db
+from tests.fake_gcs import FakeStorageClient, crc32c_b64
 
 SNAP_BLOB = "search_db/news_search.db.zst"
+PREFIX = "search_db/archive/v1"
+GEN = 1796950263206035
 CREATED_AT = "2026-12-11T05:10:12+00:00"
 CREATED_BY = {"app": "tech_news_search", "build": "test", "python": "3", "sqlite": "3", "zstandard": "0"}
 MODEL = "gemini-embedding-001"
@@ -689,3 +696,183 @@ def test_t43_compare_with_db_reports_differences(tmp_path: Path) -> None:
     assert not diff.same
     assert diff.only_archive == [ids[1]] and diff.only_db == [new_id]
     assert diff.differ == sorted([ids[0], ids[-1]])
+
+
+
+# ---------------------------------------------------------------------------------------------
+# T20 ~ T28 GCS store (tests/fake_gcs.py)
+# ---------------------------------------------------------------------------------------------
+
+
+def test_t20_object_names() -> None:
+    name = object_name(PREFIX, "2026-09", GEN)
+    assert name == f"{PREFIX}/2026-09/part-{GEN}.sqlite.zst"
+    assert parse_object_name(PREFIX, name) == ("2026-09", GEN)
+    assert parse_object_name(PREFIX + "/", name) == ("2026-09", GEN)
+    for bad in (
+        f"{PREFIX}/2026-09/part-0.sqlite.zst",
+        f"{PREFIX}/2026-09/part-012.sqlite.zst",
+        f"{PREFIX}/2026-09/part-abc.sqlite.zst",
+        f"{PREFIX}/2026-13/part-5.sqlite.zst",
+        f"{PREFIX}/2026-09/part-local-abc.sqlite.zst",
+        f"{PREFIX}/2026-09/part-5.sqlite",
+        f"{PREFIX}/2026-09/part-5.sqlite.zst\n",
+        "other/2026-09/part-5.sqlite.zst",
+        f"{PREFIX}/x/2026-09/part-5.sqlite.zst",
+        SNAP_BLOB,
+    ):
+        assert parse_object_name(PREFIX, bad) is None, bad
+    for bad_generation in (0, -1, None, True):
+        with pytest.raises(ArchiveError):
+            object_name(PREFIX, "2026-09", bad_generation)  # type: ignore[arg-type]
+
+
+def _store_setup(tmp_path: Path, month: str = "2026-09") -> tuple[ArchiveStore, Any, Path, ArchiveManifest]:
+    db = tmp_path / "src.db"
+    cfg = make_db(db) if not db.exists() else archive_settings(db)
+    raw = tmp_path / f"{month}.sqlite"
+    manifest = export_file(db, month, raw)
+    zst = tmp_path / f"{month}.sqlite.zst"
+    compress_archive(raw, zst)
+    client = FakeStorageClient()
+    return ArchiveStore(cfg, client), client.bucket("test-bucket"), zst, manifest
+
+
+def test_t21_upload_creates_new_object_with_metadata(tmp_path: Path) -> None:
+    store, bucket, zst, manifest = _store_setup(tmp_path)
+    outcome = store.upload_part(zst, manifest)
+    name = object_name(PREFIX, "2026-09", GEN)
+    assert (outcome.action, outcome.name, outcome.object_generation) == ("uploaded", name, 1)
+    assert outcome.crc32c == crc32c_b64(zst.read_bytes()) and outcome.size == zst.stat().st_size
+    stored = bucket.get_blob(name)
+    raw_size = (tmp_path / "2026-09.sqlite").stat().st_size
+    assert stored.metadata == manifest.object_metadata(raw_size)
+    assert stored.metadata["content-sha256"] == manifest.content_sha256
+    assert stored.metadata["raw-bytes"] == str(raw_size)
+    assert stored.metadata["tns-archive-format"] == "tns-month-archive/1"
+    assert stored.content_type == "application/octet-stream"
+    assert bucket.upload_requests[-1]["if_generation_match"] == 0
+    assert bucket.upload_calls == [(name, 0)]
+    assert len(json.dumps(stored.metadata)) < 1024
+
+
+def test_t22_same_content_already_present_is_not_overwritten(tmp_path: Path) -> None:
+    store, bucket, zst, manifest = _store_setup(tmp_path)
+    store.upload_part(zst, manifest)
+    name = object_name(PREFIX, "2026-09", GEN)
+    data = bucket.objects[name].data
+    outcome = store.upload_part(zst, manifest)
+    assert (outcome.action, outcome.object_generation) == ("already_present", 1)
+    assert bucket.generation_of(name) == 1 and bucket.objects[name].data == data
+    assert [c[1] for c in bucket.upload_calls] == [0, 0]
+
+
+def test_t23_different_content_conflict_keeps_existing_object(tmp_path: Path) -> None:
+    store, bucket, zst, manifest = _store_setup(tmp_path)
+    name = object_name(PREFIX, "2026-09", GEN)
+    bucket.put_bytes(name, b"other", metadata={"content-sha256": "0" * 64})
+    with pytest.raises(ArchiveObjectConflictError) as excinfo:
+        store.upload_part(zst, manifest)
+    assert excinfo.value.remote_sha256 == "0" * 64
+    assert bucket.objects[name].data == b"other" and bucket.generation_of(name) == 1
+
+
+def test_t24_lost_response_412_is_already_present(tmp_path: Path) -> None:
+    store, bucket, zst, manifest = _store_setup(tmp_path)
+    bucket.fail_upload_after_store = True
+    outcome = store.upload_part(zst, manifest)
+    assert outcome.action == "already_present"
+    assert bucket.generation_of(object_name(PREFIX, "2026-09", GEN)) == 1
+    # A non-412 upload error propagates.
+    bucket.upload_error = RuntimeError("network down")
+    with pytest.raises(RuntimeError, match="network"):
+        store.upload_part(zst, replace(manifest, month="2026-10"))
+
+
+def test_t25_no_source_generation_never_uploads(tmp_path: Path) -> None:
+    store, bucket, zst, manifest = _store_setup(tmp_path)
+    for bad in (None, 0):
+        with pytest.raises(ArchiveError, match="source_generation"):
+            store.upload_part(zst, replace(manifest, source_generation=bad))
+    assert bucket.upload_requests == [] and bucket.objects == {}
+
+
+@pytest.mark.parametrize("case", ["ok", "bytes", "crc32c", "metadata", "name_generation", "expected", "missing"])
+def test_t26_verify_part(tmp_path: Path, case: str) -> None:
+    store, bucket, zst, manifest = _store_setup(tmp_path)
+    store.upload_part(zst, manifest)
+    name = object_name(PREFIX, "2026-09", GEN)
+    version = bucket.objects[name]
+    expected = manifest
+    if case == "bytes":  # a different (valid) archive with matching crc32c: caught by the manifest/metadata checks
+        db = tmp_path / "src.db"
+        other = export_file(db, "2026-10", tmp_path / "oct.sqlite")
+        compress_archive(tmp_path / "oct.sqlite", tmp_path / "oct.zst")
+        version.data = (tmp_path / "oct.zst").read_bytes()
+        version.crc32c = crc32c_b64(version.data)
+        assert other.month == "2026-10"
+    elif case == "crc32c":
+        version.crc32c = crc32c_b64(b"something else")
+    elif case == "metadata":
+        version.metadata = dict(version.metadata or {}, contents="999")
+    elif case == "name_generation":
+        name = object_name(PREFIX, "2026-09", GEN + 1)
+        bucket.put_bytes(name, version.data, metadata=version.metadata)
+    elif case == "expected":
+        expected = replace(manifest, hashes=dict(manifest.hashes, content_sha256="f" * 64))
+    elif case == "missing":
+        name = object_name(PREFIX, "2026-08", GEN)
+    work = tmp_path / "work"
+    work.mkdir()
+    if case == "ok":
+        seen: list[str] = []
+        verified = store.verify_part(name, work, expected=expected, inspect=lambda p, m: seen.append(m.month))
+        assert verified.manifest.content_sha256 == manifest.content_sha256 and seen == ["2026-09"]
+        assert verified.raw_bytes == (tmp_path / "2026-09.sqlite").stat().st_size
+    else:
+        with pytest.raises(ArchiveVerifyError):
+            store.verify_part(name, work, expected=expected)
+    assert list(work.iterdir()) == []
+
+
+def test_t27_list_parts(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    store, bucket, _, _ = _store_setup(tmp_path)
+    names = [
+        object_name(PREFIX, "2026-10", 7),
+        object_name(PREFIX, "2026-09", 9),
+        object_name(PREFIX, "2026-09", 8),
+        object_name(PREFIX, "2025-11", 8),
+    ]
+    for n in names:
+        bucket.put_bytes(n, b"x", metadata={"month": n.split("/")[-2]})
+    bucket.put_bytes(f"{PREFIX}/2026-09/notes.txt", b"x")
+    bucket.put_bytes(f"{PREFIX}-old/2026-09/part-1.sqlite.zst", b"x")
+    bucket.put_bytes(SNAP_BLOB, b"snapshot")
+    with caplog.at_level("WARNING", logger="app.db.archive"):
+        parts = store.list_parts()
+    assert [(p.month, p.source_generation) for p in parts] == [
+        ("2025-11", 8),
+        ("2026-09", 8),
+        ("2026-09", 9),
+        ("2026-10", 7),
+    ]
+    assert parts[0].metadata == {"month": "2025-11"} and parts[0].size == 1 and parts[0].object_generation == 1
+    assert "notes.txt" in caplog.text and "-old" not in caplog.text
+    assert [p.month for p in store.list_parts(months=["2026-09", "2026-12"])] == ["2026-09", "2026-09"]
+    assert store.list_parts(months=[]) == []
+
+
+def test_t28_no_delete_rewrite_or_compose_and_snapshot_untouched(tmp_path: Path) -> None:
+    for module in ("archive.py", "archive_cli.py"):
+        path = Path(archive_mod.__file__).with_name(module)
+        if not path.exists():
+            continue
+        source = path.read_text(encoding="utf-8")
+        for needle in (".delete(", "rewrite(", "compose("):
+            assert needle not in source, (module, needle)
+    store, bucket, zst, manifest = _store_setup(tmp_path)
+    bucket.put_bytes(SNAP_BLOB, b"snapshot bytes")
+    store.upload_part(zst, manifest)
+    assert bucket.generation_of(SNAP_BLOB) == 1 and bucket.objects[SNAP_BLOB].data == b"snapshot bytes"
+    with pytest.raises(ValueError, match="snapshot object"):
+        ArchiveStore(replace(store.settings, gcs_archive_prefix="search_db"), FakeStorageClient())

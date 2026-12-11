@@ -30,15 +30,23 @@ import platform
 import re
 import sqlite3
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
+import google_crc32c
 import zstandard as zstd
 
-from app.config import PROJECT_ROOT
-from app.db.snapshot import SnapshotDownloadError, _DecompressingSink, _verify_restored_sqlite_file
+from app.config import PROJECT_ROOT, Settings, _parse_archive_prefix
+from app.db.snapshot import (
+    SnapshotDownloadError,
+    _check_streamed_download,
+    _DecompressingSink,
+    _is_precondition_failed,
+    _verify_restored_sqlite_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -873,3 +881,276 @@ def compare_with_db(conn: sqlite3.Connection, archive_path: Path, manifest: Arch
     only_db = sorted(set(db_rows) - set(arc_rows))
     differ = sorted(k for k in set(arc_rows) & set(db_rows) if arc_rows[k] != db_rows[k])
     return MonthComparison(manifest.month, False, db_counts, only_archive, only_db, differ)
+
+
+# ---------------------------------------------------------------------------------------------
+# GCS objects: gs://<bucket>/<prefix>/YYYY-MM/part-<G>.sqlite.zst, new objects only
+# ---------------------------------------------------------------------------------------------
+
+
+def object_name(prefix: str, month: str, generation: int) -> str:
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+        raise ArchiveError(f"객체 이름에는 양의 정수 generation 이 필요합니다: {generation!r}")
+    return f"{prefix.strip('/')}/{parse_month(month)}/part-{generation}{ARCHIVE_OBJECT_SUFFIX}"
+
+
+def parse_object_name(prefix: str, name: str) -> tuple[str, int] | None:
+    """(month, source generation) of an archive object name under ``prefix``, or None for any other name."""
+    suffix = re.escape(ARCHIVE_OBJECT_SUFFIX)
+    pattern = rf"^{re.escape(prefix.strip('/'))}/(\d{{4}}-(?:0[1-9]|1[0-2]))/part-([1-9]\d*){suffix}$"
+    match = re.fullmatch(pattern, name)
+    if match is None:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+def crc32c_of_file(path: Path) -> str:
+    """crc32c of a file in GCS metadata encoding (base64 of the big-endian 4 bytes)."""
+    checksum = google_crc32c.Checksum()
+    for chunk in _iter_file(path):
+        checksum.update(chunk)
+    return base64.b64encode(checksum.digest()).decode("ascii")
+
+
+@dataclass(frozen=True)
+class RemotePart:
+    """One archive object as listed (metadata only, nothing downloaded)."""
+
+    name: str
+    month: str
+    source_generation: int
+    size: int | None
+    crc32c: str | None
+    object_generation: int | None
+    updated: dt.datetime | None
+    metadata: dict[str, str]
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "month": self.month,
+            "source_generation": self.source_generation,
+            "object_generation": self.object_generation,
+            "size": self.size,
+            "crc32c": self.crc32c,
+            "updated": self.updated.isoformat() if isinstance(self.updated, dt.datetime) else self.updated,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class UploadOutcome:
+    action: str  # uploaded | already_present
+    name: str
+    object_generation: int | None
+    size: int | None
+    crc32c: str | None
+
+
+@dataclass(frozen=True)
+class VerifiedPart:
+    name: str
+    manifest: ArchiveManifest
+    size: int | None
+    crc32c: str | None
+    object_generation: int | None
+    raw_bytes: int
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class ArchiveStore:
+    """Archive objects in the snapshot bucket: list, upload (new objects only), download and verify.
+
+    There is deliberately no code path that overwrites, rewrites or removes an object: uploads always use
+    ``if_generation_match=0``, and a failed verification leaves the object for a human to inspect.
+    """
+
+    def __init__(self, settings: Settings, storage_client: Any | None = None) -> None:
+        self.settings = settings
+        # Re-validated here because tests and callers build Settings with dataclasses.replace().
+        self.prefix = _parse_archive_prefix(settings.gcs_archive_prefix, settings.gcs_snapshot_blob)
+        self._storage_client = storage_client
+
+    def uri(self, name: str = "") -> str:
+        return f"gs://{self.settings.gcs_bucket_name}/{name}"
+
+    @property
+    def prefix_uri(self) -> str:
+        return self.uri(self.prefix + "/")
+
+    def _bucket(self) -> Any:
+        if self._storage_client is None:
+            from google.cloud import storage
+
+            self._storage_client = storage.Client()
+        return self._storage_client.bucket(self.settings.gcs_bucket_name)
+
+    def _remote_part(self, blob: Any, parsed: tuple[str, int]) -> RemotePart:
+        return RemotePart(
+            name=blob.name,
+            month=parsed[0],
+            source_generation=parsed[1],
+            size=_as_int(getattr(blob, "size", None)),
+            crc32c=getattr(blob, "crc32c", None),
+            object_generation=_as_int(getattr(blob, "generation", None)),
+            updated=getattr(blob, "updated", None),
+            metadata=dict(getattr(blob, "metadata", None) or {}),
+        )
+
+    def list_parts(self, months: Iterable[str] | None = None) -> list[RemotePart]:
+        """Archive objects (metadata only), sorted by (month, source generation). Other names are logged and skipped."""
+        wanted = None if months is None else {parse_month(m) for m in months}
+        parts: list[RemotePart] = []
+        for blob in self._bucket().list_blobs(prefix=self.prefix + "/"):
+            parsed = parse_object_name(self.prefix, blob.name)
+            if parsed is None:
+                logger.warning("Unknown object under the archive prefix (ignored): %s", self.uri(blob.name))
+                continue
+            if wanted is not None and parsed[0] not in wanted:
+                continue
+            parts.append(self._remote_part(blob, parsed))
+        return sorted(parts, key=lambda p: (p.month, p.source_generation, p.name))
+
+    def upload_part(self, local_zst: Path, manifest: ArchiveManifest) -> UploadOutcome:
+        """Create ``<prefix>/<month>/part-<G>.sqlite.zst`` as a new object (``if_generation_match=0``).
+
+        HTTP 412 means the object exists: either someone else created it, or this upload succeeded and only the
+        response was lost (the library retried and met the precondition). The object's ``content-sha256`` metadata
+        tells the two apart: same content -> ``already_present``; otherwise ArchiveObjectConflictError.
+        """
+        generation = manifest.source_generation
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+            raise ArchiveError("source_generation 이 없는 보관 파일은 올리지 않습니다")
+        raw_bytes = zst_content_size(local_zst)
+        if raw_bytes is None:
+            raise ArchiveError(f"{local_zst.name}: zstd 프레임에 원본 크기가 없습니다")
+        name = object_name(self.prefix, manifest.month, generation)
+        bucket = self._bucket()
+        blob = bucket.blob(name)
+        blob.metadata = manifest.object_metadata(raw_bytes)
+        try:
+            blob.upload_from_filename(str(local_zst), content_type="application/octet-stream", if_generation_match=0)
+        except Exception as exc:
+            if not _is_precondition_failed(exc):
+                raise
+            existing = bucket.get_blob(name)
+            if existing is None:
+                raise ArchiveError(f"{name}: 412 였지만 객체가 없습니다") from exc
+            remote_sha = (getattr(existing, "metadata", None) or {}).get("content-sha256")
+            if remote_sha != manifest.content_sha256:
+                raise ArchiveObjectConflictError(name, remote_sha, manifest.content_sha256) from exc
+            logger.info("Archive %s already present with the same content_sha256", self.uri(name))
+            return UploadOutcome(
+                action="already_present",
+                name=name,
+                object_generation=_as_int(getattr(existing, "generation", None)),
+                size=_as_int(getattr(existing, "size", None)),
+                crc32c=getattr(existing, "crc32c", None),
+            )
+        local_crc = crc32c_of_file(local_zst)
+        if blob.crc32c is not None and blob.crc32c != local_crc:
+            raise ArchiveVerifyError(f"{name}: 올린 객체의 crc32c({blob.crc32c})가 로컬 파일({local_crc})과 다릅니다")
+        logger.info("Uploaded archive %s (generation %s)", self.uri(name), blob.generation)
+        return UploadOutcome(
+            action="uploaded",
+            name=name,
+            object_generation=_as_int(blob.generation),
+            size=_as_int(getattr(blob, "size", None)),
+            crc32c=blob.crc32c,
+        )
+
+    def download_part(self, name: str, dest_sqlite: Path) -> RemotePart:
+        """Stream-decompress one object into ``dest_sqlite`` with the I5-8 checks (size, crc32c, frame end, header).
+
+        The expected size / crc32c / generation / metadata are captured before downloading (the library rewrites
+        blob attributes from the response headers). On failure ``dest_sqlite`` is removed.
+        """
+        parsed = parse_object_name(self.prefix, name)
+        if parsed is None:
+            raise ArchiveVerifyError(f"보관 객체 이름 규칙에 맞지 않습니다: {name}")
+        blob = self._bucket().get_blob(name)
+        if blob is None:
+            raise ArchiveVerifyError(f"보관 객체가 없습니다: {self.uri(name)}")
+        part = self._remote_part(blob, parsed)
+        try:
+            with Path(dest_sqlite).open("wb") as fh:
+                sink = _DecompressingSink(fh, "zstd")
+                blob.download_to_file(sink)
+                _check_streamed_download(sink, part.size, part.crc32c, self.uri(name))
+                sink.finish()
+            _verify_restored_sqlite_file(Path(dest_sqlite))
+        except SnapshotDownloadError as exc:
+            Path(dest_sqlite).unlink(missing_ok=True)
+            raise ArchiveVerifyError(f"{name}: {exc}") from exc
+        except BaseException:
+            Path(dest_sqlite).unlink(missing_ok=True)
+            raise
+        return part
+
+    def fetch_part(self, name: str, dest_sqlite: Path) -> tuple[RemotePart, ArchiveManifest]:
+        """download_part + verify_archive_file + name and object metadata against the manifest (file kept)."""
+        part = self.download_part(name, dest_sqlite)
+        try:
+            manifest = verify_archive_file(dest_sqlite)
+            if (manifest.month, manifest.source_generation) != (part.month, part.source_generation):
+                raise ArchiveVerifyError(
+                    f"{name}: 이름의 (달, generation) ({part.month}, {part.source_generation}) 가 명세 "
+                    f"({manifest.month}, {manifest.source_generation}) 와 다릅니다"
+                )
+            expected = manifest.object_metadata(Path(dest_sqlite).stat().st_size)
+            differ = sorted(k for k, v in expected.items() if part.metadata.get(k) != v)
+            if differ:
+                raise ArchiveVerifyError(f"{name}: 객체 메타데이터가 명세와 다릅니다: {', '.join(differ)}")
+        except BaseException:
+            Path(dest_sqlite).unlink(missing_ok=True)
+            raise
+        return part, manifest
+
+    def verify_part(
+        self,
+        name: str,
+        work_dir: Path,
+        *,
+        expected: ArchiveManifest | None = None,
+        inspect: Callable[[Path, ArchiveManifest], None] | None = None,
+    ) -> VerifiedPart:
+        """Download the object again into a temp file under ``work_dir`` and verify it; the temp file never stays.
+
+        ``expected`` (the manifest just uploaded) must match content_sha256 and the three row counts.
+        ``inspect(path, manifest)`` runs on the verified temp file before it is removed (verify --against-db).
+        """
+        fd, tmp_name = tempfile.mkstemp(dir=work_dir, prefix=".tns_archive_verify_", suffix=".sqlite")
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            part, manifest = self.fetch_part(name, tmp)
+            if expected is not None:
+                for key in ARCHIVE_TABLES:
+                    if manifest.counts[key] != expected.counts[key]:
+                        raise ArchiveVerifyError(
+                            f"{name}: {key} 건수 {manifest.counts[key]} != 올린 파일 {expected.counts[key]}"
+                        )
+                if manifest.content_sha256 != expected.content_sha256:
+                    raise ArchiveVerifyError(f"{name}: content_sha256 이 올린 파일과 다릅니다")
+            raw_bytes = tmp.stat().st_size
+            if inspect is not None:
+                inspect(tmp, manifest)
+        finally:
+            tmp.unlink(missing_ok=True)
+        logger.info("Verified archive %s", self.uri(name))
+        return VerifiedPart(
+            name=name,
+            manifest=manifest,
+            size=part.size,
+            crc32c=part.crc32c,
+            object_generation=part.object_generation,
+            raw_bytes=raw_bytes,
+        )
