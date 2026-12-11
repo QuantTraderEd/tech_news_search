@@ -36,7 +36,15 @@ import { NEWS_MEDIA_OPTIONS } from './utils/sources';
 export default function App() {
   const { state, update, replaceAll } = useSearchState();
   const backend = useBackendStatus();
-  const { session, isRunning, start: startRag, stop: stopRag, restore: restoreRag } = useRagStream();
+  const {
+    session,
+    isRunning,
+    start: startRag,
+    askFollowup,
+    retryTurn,
+    stop: stopRag,
+    restore: restoreRag,
+  } = useRagStream();
 
   const [refreshToken, setRefreshToken] = useState(0);
   const [detail, setDetail] = useState<DetailTarget | null>(null);
@@ -259,6 +267,8 @@ export default function App() {
               onRun={handleRunRag}
               onStop={stopRag}
               onAsk={handleAsk}
+              onFollowup={askFollowup}
+              onRetryTurn={retryTurn}
               onOpenDetail={openRagDetail}
               onAuthHelp={openTokenSettings}
             />

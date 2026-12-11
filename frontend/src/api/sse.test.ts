@@ -184,3 +184,60 @@ describe('parseRagStreamEvent', () => {
     }
   });
 });
+
+describe('parseRagStreamEvent — F1-1 follow-up fields', () => {
+  const echo = {
+    turn: 2,
+    mode: 'search',
+    mode_reason: 'new_keywords',
+    requested_mode: 'auto',
+    ref_indices: [1, 3, 5, 13],
+    new_ref_indices: [13],
+    missing_ref_indices: [7],
+    dropped_ref_indices: [2],
+    max_turns: 5,
+    suggest: true,
+  };
+  const refs = (conversation: unknown) =>
+    parseRagStreamEvent({
+      event: 'references',
+      data: JSON.stringify({ question: 'q', expanded_keywords: [], retrieved_count: 0, references: [], conversation }),
+      id: null,
+    });
+
+  it('keeps a valid conversation echo on the references event', () => {
+    const event = refs(echo);
+    expect(event?.event === 'references' && event.data.conversation).toEqual(echo);
+  });
+
+  it('drops a malformed echo (the screen then behaves like an old backend)', () => {
+    for (const bad of [
+      [echo],
+      'turn 2',
+      { ...echo, ref_indices: ['1', '3'] },
+      { ...echo, new_ref_indices: 13 },
+      { ...echo, turn: 1.5 },
+      { ...echo, max_turns: '5' },
+      { ...echo, mode: 'auto' },
+    ]) {
+      const event = refs(bad);
+      expect(event?.event).toBe('references');
+      expect(event?.event === 'references' && 'conversation' in event.data).toBe(false);
+    }
+    const old = parseRagStreamEvent({
+      event: 'references',
+      data: '{"question":"q","expanded_keywords":[],"retrieved_count":0,"references":[]}',
+      id: null,
+    });
+    expect(old?.event === 'references' && old.data.conversation).toBeUndefined();
+  });
+
+  it('decodes suggestions events (max 3, trimmed, empty dropped) and rejects invalid shapes', () => {
+    expect(
+      parseRagStreamEvent({ event: 'suggestions', data: '{"questions":[" 칩 1 ","","칩 2","칩 3","칩 4"]}', id: null }),
+    ).toEqual({ event: 'suggestions', data: { questions: ['칩 1', '칩 2', '칩 3'] } });
+    expect(parseRagStreamEvent({ event: 'suggestions', data: '{"questions":"칩"}', id: null })).toBeNull();
+    expect(parseRagStreamEvent({ event: 'suggestions', data: '{"questions":[1,2]}', id: null })).toBeNull();
+    expect(parseRagStreamEvent({ event: 'summary', data: '{"questions":[]}', id: null })).toBeNull();
+  });
+});

@@ -293,6 +293,47 @@ export interface RagAskRequest {
   /** 1 ≤ top_k ≤ 25 (default 12) */
   top_k?: number;
   stream?: boolean;
+  /** F1-1 follow-up context. `{turns: []}` marks the first turn of a conversation; absent = single question. */
+  conversation?: RagConversationInput;
+}
+
+/** F1-1: how a follow-up retrieves its documents (`auto` = server rule). */
+export type RagFollowupMode = 'auto' | 'reanalyze' | 'search';
+
+/** One entry of the conversation's reference table (citation number → contents.id). */
+export interface RagConversationRef {
+  ref_index: number;
+  id: number;
+}
+
+/** A finished earlier turn as the client saw it (`answer` = head of the answer, context only). */
+export interface RagConversationTurnInput {
+  question: string;
+  answer: string;
+  ref_indices: number[];
+  cited: number[];
+}
+
+/** schemas.RagConversation */
+export interface RagConversationInput {
+  turns: RagConversationTurnInput[];
+  references: RagConversationRef[];
+  mode: RagFollowupMode;
+  suggest: boolean;
+}
+
+/** `conversation` echo of the `references` event / JSON response (only backends with F1-1 send it). */
+export interface RagConversationEcho {
+  turn: number;
+  mode: 'reanalyze' | 'search';
+  mode_reason: string;
+  requested_mode: RagFollowupMode;
+  ref_indices: number[];
+  new_ref_indices: number[];
+  missing_ref_indices: number[];
+  dropped_ref_indices: number[];
+  max_turns: number;
+  suggest: boolean;
 }
 
 /** schemas.RagReference */
@@ -328,6 +369,9 @@ export interface RagAskResponse {
   finish_reason?: string | null;
   /** True when generation ended abnormally and the answer may be cut off. */
   truncated?: boolean;
+  /** F1-1: present only for requests that carried `conversation` (new backends). */
+  conversation?: RagConversationEcho;
+  suggested_questions?: string[];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -340,6 +384,13 @@ export interface RagStreamReferencesData {
   expanded_keywords: string[];
   retrieved_count: number;
   references: RagReference[];
+  /** F1-1 echo; undefined = the backend does not support follow-up questions. */
+  conversation?: RagConversationEcho;
+}
+
+/** `event: suggestions` — up to 3 suggested follow-up questions, sent after `done` (F1-1). */
+export interface RagStreamSuggestionsData {
+  questions: string[];
 }
 
 /** `event: delta` — incremental answer text chunk. */
@@ -368,6 +419,7 @@ export type RagStreamEvent =
   | { event: 'references'; data: RagStreamReferencesData }
   | { event: 'delta'; data: RagStreamDeltaData }
   | { event: 'done'; data: RagStreamDoneData }
+  | { event: 'suggestions'; data: RagStreamSuggestionsData }
   | { event: 'error'; data: RagStreamErrorData };
 
 // ---------------------------------------------------------------------------------------------

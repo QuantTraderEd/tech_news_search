@@ -1,0 +1,224 @@
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { RagSession, RagTurn } from '../hooks/useRagStream';
+import type { RagReference } from '../types/search';
+import { mergeLedger } from '../utils/rag';
+import { RagAnswerPanel, type RagAnswerPanelProps } from './RagAnswerPanel';
+
+function ref(n: number, id: number): RagReference {
+  return {
+    ref_index: n,
+    id,
+    cited: false,
+    source_type: 'news',
+    source: 'thelec',
+    source_label: '디일렉',
+    published_date: '2026-12-01',
+    published_at: '2026-12-01T09:00:00',
+    title: `문서 ${id}`,
+    relevant_text: `발췌 ${id}`,
+    url: `https://news.example/${id}`,
+    categories: [],
+    metadata: {},
+    vector_score: null,
+    rrf_score: 0.1,
+  };
+}
+
+function turn(id: string, question: string, refs: RagReference[], patch: Partial<RagTurn> = {}): RagTurn {
+  return {
+    id,
+    question,
+    requestedMode: 'auto',
+    status: 'done',
+    answer: `${question} 답변`,
+    references: refs,
+    refIndices: refs.map((r) => r.ref_index).sort((a, b) => a - b),
+    newRefIndices: [],
+    missingRefIndices: [],
+    mode: 'search',
+    modeReason: 'first_turn',
+    expandedKeywords: [],
+    retrievedCount: refs.length,
+    citedIndices: [],
+    model: 'gemini-3.8-flash',
+    elapsedMs: 1500,
+    finishReason: 'STOP',
+    incomplete: null,
+    error: null,
+    authError: false,
+    suggestions: [],
+    suggestionsPending: false,
+    startedAt: 0,
+    ...patch,
+  };
+}
+
+function session(turns: RagTurn[], patch: Partial<RagSession> = {}): RagSession {
+  let references: Record<number, RagReference> = {};
+  for (const t of turns) references = mergeLedger(references, t.references);
+  return { key: 'k', baseRequest: { question: turns[0]!.question }, turns, references, followupSupported: true, maxTurns: 5, ...patch };
+}
+
+const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+const T1 = range(1, 4).map((n) => ref(n, 100 + n));
+/** Plan §5.3: re-found 103 keeps [3], new document 200 gets [13]. */
+const T2 = [ref(1, 101), ref(3, 103), ref(13, 200)];
+
+function renderPanel(s: RagSession | null, props: Partial<RagAnswerPanelProps> = {}) {
+  const handlers = {
+    onRun: vi.fn(),
+    onStop: vi.fn(),
+    onAsk: vi.fn(),
+    onFollowup: vi.fn(),
+    onRetryTurn: vi.fn(),
+    onOpenDetail: vi.fn(),
+    onAuthHelp: vi.fn(),
+  };
+  const view = render(<RagAnswerPanel session={s} stale={false} question="HBM 수급" {...handlers} {...props} />);
+  return { ...view, ...handlers };
+}
+
+const followupInput = () => screen.queryByRole('textbox', { name: '후속 질문' });
+
+describe('RagAnswerPanel — follow-up composer (F6)', () => {
+  const scrollSpy = vi.fn();
+  beforeEach(() => {
+    scrollSpy.mockReset();
+    Element.prototype.scrollIntoView = scrollSpy;
+  });
+  afterEach(() => {
+    // jsdom has no scrollIntoView; remove the stub again.
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
+  });
+
+  it('shows the input only when follow-ups are possible', () => {
+    const { rerender, onFollowup, ...h } = renderPanel(session([turn('a', 'HBM 수급', T1)]));
+    expect(followupInput()).not.toBeNull();
+    expect(screen.getByRole('radiogroup', { name: '검색 방식' })).toBeTruthy();
+
+    const props = { stale: false, question: 'HBM 수급', onFollowup, ...h };
+    rerender(<RagAnswerPanel session={session([turn('a', 'HBM 수급', T1, { status: 'error', error: 'x' })])} {...props} />);
+    expect(followupInput()).toBeNull();
+    rerender(<RagAnswerPanel session={session([turn('a', 'HBM 수급', T1)], { followupSupported: null })} {...props} />);
+    expect(followupInput()).toBeNull();
+  });
+
+  it('keeps the single-question screen for a backend without follow-ups', () => {
+    const { container } = renderPanel(
+      session([turn('a', 'HBM 수급', T1, { mode: null, modeReason: null, suggestions: [] })], { followupSupported: false }),
+    );
+    expect(followupInput()).toBeNull();
+    expect(screen.queryByRole('radiogroup')).toBeNull();
+    expect(screen.queryByText('추천 질문')).toBeNull();
+    expect(screen.queryByText(/후속 질문/)).toBeNull();
+    expect(screen.getByRole('heading', { name: /AI 종합 분석 리포트/ })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /근거 텍스트 및 원문 링크/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /다시 분석/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /처음부터 다시 분석/ })).toBeNull();
+    expect(container.querySelectorAll('details')).toHaveLength(0);
+  });
+
+  it('chip click asks the chip as an auto follow-up', () => {
+    const { onFollowup } = renderPanel(session([turn('a', 'HBM 수급', T1, { suggestions: ['마이크론만 보면?', '삼성전자 시사점은?'] })]));
+    fireEvent.click(screen.getByRole('button', { name: '삼성전자 시사점은?' }));
+    expect(onFollowup).toHaveBeenCalledWith('삼성전자 시사점은?', 'auto');
+  });
+
+  it('shows skeleton chips while suggestions are pending', () => {
+    renderPanel(session([turn('a', 'HBM 수급', T1, { suggestionsPending: true })]));
+    expect(screen.getAllByTestId('suggestion-skeleton')).toHaveLength(3);
+  });
+
+  it('submits on Enter but not while an IME is composing', () => {
+    const { onFollowup } = renderPanel(session([turn('a', 'HBM 수급', T1)]));
+    const input = followupInput()!;
+    fireEvent.change(input, { target: { value: '그중 마이크론만 표로' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(onFollowup).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onFollowup).toHaveBeenCalledWith('그중 마이크론만 표로', 'auto');
+    expect((input as HTMLInputElement).value).toBe('');
+  });
+
+  it('passes the selected mode', () => {
+    const { onFollowup } = renderPanel(session([turn('a', 'HBM 수급', T1)]));
+    fireEvent.click(screen.getByRole('radio', { name: '추가 검색' }));
+    fireEvent.change(followupInput()!, { target: { value: 'SK하이닉스는 어때?' } });
+    fireEvent.click(screen.getByRole('button', { name: /질문하기/ }));
+    expect(onFollowup).toHaveBeenCalledWith('SK하이닉스는 어때?', 'search');
+    fireEvent.click(screen.getByRole('radio', { name: '근거 안에서' }));
+    fireEvent.change(followupInput()!, { target: { value: '수치만' } });
+    fireEvent.click(screen.getByRole('button', { name: /질문하기/ }));
+    expect(onFollowup).toHaveBeenLastCalledWith('수치만', 'reanalyze');
+  });
+
+  it('hides the input and chips when the conversation is stale', () => {
+    renderPanel(session([turn('a', 'HBM 수급', T1, { suggestions: ['마이크론만 보면?'] })]), { stale: true });
+    expect(followupInput()).toBeNull();
+    expect(screen.queryByRole('button', { name: '마이크론만 보면?' })).toBeNull();
+  });
+
+  it('disables the composer while a turn is running', () => {
+    renderPanel(session([turn('a', 'HBM 수급', T1), turn('b', '그중', [], { status: 'retrieving', mode: null })]));
+    expect((followupInput() as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it('shows the turn limit notice instead of the input', () => {
+    renderPanel(session([turn('a', 'HBM 수급', T1), turn('b', '그중', T2)], { maxTurns: 2 }));
+    expect(followupInput()).toBeNull();
+    expect(screen.getByText('후속 질문은 첫 질문을 포함해 최대 2턴까지입니다. 새 분석을 시작해 주세요.')).toBeTruthy();
+  });
+
+  it('gives every reference card a unique id per turn and marks new documents', () => {
+    const { container } = renderPanel(
+      session([
+        turn('a', 'HBM 수급', T1, { citedIndices: [3, 1] }),
+        turn('b', 'SK하이닉스는 어때?', T2, { newRefIndices: [13], citedIndices: [13], answer: '새 문서 [13]과 [3]' }),
+      ]),
+    );
+    // Turn 1's list is folded: open it so both turns' cards are in the document.
+    const details = container.querySelector('details')!;
+    fireEvent.click(details.querySelector('summary')!);
+    details.open = true;
+    fireEvent(details, new Event('toggle'));
+
+    const ids = Array.from(container.querySelectorAll('li[id^="rag-ref-"]')).map((el) => el.id);
+    expect(ids).toContain('rag-ref-t1-3');
+    expect(ids).toContain('rag-ref-t2-3');
+    expect(ids).toContain('rag-ref-t2-13');
+    expect(new Set(ids).size).toBe(ids.length);
+    const newCard = container.querySelector('#rag-ref-t2-13')!;
+    expect(within(newCard as HTMLElement).getByText('새 문서')).toBeTruthy();
+    expect(within(container.querySelector('#rag-ref-t2-3') as HTMLElement).queryByText('새 문서')).toBeNull();
+    expect(screen.getByText('추가 검색 · 새 문서 1건')).toBeTruthy();
+  });
+
+  it('scrolls a follow-up citation to that turn\'s card', () => {
+    const { container } = renderPanel(
+      session([
+        turn('a', 'HBM 수급', T1),
+        turn('b', 'SK하이닉스는 어때?', T2, { newRefIndices: [13], citedIndices: [13], answer: '새 문서 [13], 범위 밖 [2]' }),
+      ]),
+    );
+    const turn2 = container.querySelector('#rag-turn-t2') as HTMLElement;
+    // [2] is not a document of turn 2 → plain text, not a badge.
+    expect(within(turn2).queryByRole('button', { name: '근거 문서 2번으로 이동' })).toBeNull();
+    scrollSpy.mockClear();
+    fireEvent.click(within(turn2).getByRole('button', { name: '근거 문서 13번으로 이동' }));
+    expect(scrollSpy).toHaveBeenCalled();
+    expect(scrollSpy.mock.contexts.at(-1)).toBe(container.querySelector('#rag-ref-t2-13'));
+  });
+
+  it('offers retry on a failed follow-up and a restart button on the first turn', () => {
+    const { onRetryTurn, onRun } = renderPanel(
+      session([turn('a', 'HBM 수급', T1), turn('b', '그중', [], { status: 'error', error: '실패', mode: null })]),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /다시 시도/ }));
+    expect(onRetryTurn).toHaveBeenCalledWith('b');
+    fireEvent.click(screen.getByRole('button', { name: /처음부터 다시 분석/ }));
+    expect(onRun).toHaveBeenCalled();
+  });
+});

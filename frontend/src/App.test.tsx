@@ -52,6 +52,18 @@ describe('App mode tabs', () => {
     expect(api.streamRagAnswer).not.toHaveBeenCalled();
   });
 
+  it('starts an AI analysis with an empty follow-up conversation (F1-1)', () => {
+    window.history.replaceState(null, '', '/?mode=rag');
+    render(<App />);
+    submitQuery('HBM 수급 전망');
+
+    expect(api.streamRagAnswer).toHaveBeenCalledTimes(1);
+    expect(api.streamRagAnswer.mock.calls[0]![0]).toMatchObject({
+      question: 'HBM 수급 전망',
+      conversation: { turns: [], references: [], mode: 'auto', suggest: true },
+    });
+  });
+
   it('clears the search box when moving from AI analysis to keyword search', () => {
     window.history.replaceState(null, '', '/?mode=rag&q=DRAM+%EA%B0%80%EA%B2%A9+%EC%A0%84%EB%A7%9D');
     render(<App />);

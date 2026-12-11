@@ -34,6 +34,12 @@ describe('extractCitedIndices (mirrors backend)', () => {
     expect(extractCitedIndices('[1]', 0)).toEqual([]);
     expect(extractCitedIndices('[0] [abc] [1,]', 3)).toEqual([]);
   });
+
+  it('keeps only the allowed numbers of a follow-up turn (F1-1, plan N7)', () => {
+    expect(extractCitedIndices('[13][2]', 13, new Set([13]))).toEqual([13]);
+    expect(extractCitedIndices('A [3][4][13]', 13, new Set([1, 3, 5, 13]))).toEqual([3, 13]);
+    expect(extractCitedIndices('[3, 4, 13]', 13, new Set<number>())).toEqual([]);
+  });
 });
 
 describe('parseInline', () => {

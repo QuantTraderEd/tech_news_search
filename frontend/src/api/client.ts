@@ -19,13 +19,14 @@ import type {
   RagStreamDoneData,
   RagStreamErrorData,
   RagStreamReferencesData,
+  RagStreamSuggestionsData,
   SearchParams,
   SearchResponse,
   StatsResponse,
   SyncRequest,
   SyncResponse,
 } from '../types/search';
-import { parseRagStreamEvent, readSseStream } from './sse';
+import { parseConversationEcho, parseRagStreamEvent, parseSuggestionList, readSseStream } from './sse';
 
 export const API_PREFIX = '/api/v1';
 
@@ -278,6 +279,8 @@ export interface RagStreamHandlers {
   onReferences?: (data: RagStreamReferencesData) => void;
   onDelta?: (data: RagStreamDeltaData, fullText: string) => void;
   onDone?: (data: RagStreamDoneData) => void;
+  /** F1-1: suggested follow-up questions, after `done` (only when the request carried `conversation`). */
+  onSuggestions?: (data: RagStreamSuggestionsData) => void;
   onError?: (data: RagStreamErrorData) => void;
 }
 
@@ -286,10 +289,12 @@ export interface RagStreamResult {
   references: RagStreamReferencesData | null;
   done: RagStreamDoneData | null;
   error: RagStreamErrorData | null;
+  /** F1-1: suggested follow-up questions (absent / null when none were sent). */
+  suggestions?: string[] | null;
 }
 
 /**
- * POST /api/v1/rag/ask with `stream: true` and dispatch `references` → `delta`* → `done` | `error`
+ * POST /api/v1/rag/ask with `stream: true` and dispatch `references` → `delta`* → `done` (→ `suggestions`) | `error`
  * events in real time. Resolves with the accumulated result once the stream closes.
  * HTTP-level failures (401/422/503 before streaming starts) reject with `ApiError`; aborting the
  * signal rejects with an `AbortError`.
@@ -325,6 +330,8 @@ export async function streamRagAnswer(
       retrieved_count: json.retrieved_count,
       references: json.references,
     };
+    const conversation = parseConversationEcho(json.conversation);
+    if (conversation) result.references.conversation = conversation;
     handlers.onReferences?.(result.references);
     result.answer = json.answer;
     handlers.onDelta?.({ text: json.answer }, result.answer);
@@ -337,6 +344,11 @@ export async function streamRagAnswer(
       truncated: json.truncated === true,
     };
     handlers.onDone?.(result.done);
+    const suggestions = parseSuggestionList(json.suggested_questions);
+    if (suggestions && suggestions.length > 0) {
+      result.suggestions = suggestions;
+      handlers.onSuggestions?.({ questions: suggestions });
+    }
     return result;
   }
 
@@ -355,6 +367,10 @@ export async function streamRagAnswer(
       case 'done':
         result.done = event.data;
         handlers.onDone?.(event.data);
+        break;
+      case 'suggestions':
+        result.suggestions = event.data.questions;
+        handlers.onSuggestions?.(event.data);
         break;
       case 'error':
         result.error = event.data;
