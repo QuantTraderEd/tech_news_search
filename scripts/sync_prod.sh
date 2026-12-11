@@ -320,6 +320,7 @@ call_sync() {
 
 TOTAL_SCANNED=0 TOTAL_PROCESSED=0 TOTAL_INSERTED=0 TOTAL_UPDATED=0 TOTAL_EMBEDDED=0 TOTAL_ERRORS=0
 TOTAL_CHUNKS=0
+TOTAL_SKIPPED_RETENTION=0 RETENTION_FLOOR=""   # I5-6: 보관 기간 하한일 이전이라 넣지 않은 새 글
 LAST_EMBEDDED=0
 LAST_CHUNKS=0             # 마지막 호출에서 임베딩한 장문 청크 수
 REMAINING_CHUNK_DOCS=0    # 마지막 호출 기준 청크 임베딩을 기다리는 장문 수 (서버 응답)
@@ -335,6 +336,14 @@ report_response() {
     jq -r '"  파일 \(.scanned_files)개 (처리 \(.processed_files) · 변경없음 \(.skipped_files)) · 신규 \(.inserted_count) · 갱신 \(.updated_count) · 임베딩 \(.embedded_count) · 스냅샷 \(.snapshot_action // "-") · \(.elapsed_ms / 1000 | floor)초"' "${RESP_FILE}"
     if [[ ${chunks} -gt 0 || ${chunk_docs_left} -gt 0 ]]; then
         echo "  장문 청크 임베딩 ${chunks}개 · 청크 대기 장문 ${chunk_docs_left}건"
+    fi
+    # 하한일 필드는 I5-6 이후 서버가 하한일이 있을 때만 채운다 (없거나 구버전이면 줄을 출력하지 않음).
+    local floor skipped_retention
+    IFS=$'\t' read -r skipped_retention floor < <(jq -r '[(.skipped_retention // 0), (.retention_floor // "")] | @tsv' "${RESP_FILE}")
+    if [[ -n "${floor}" ]]; then
+        echo "  보관 기간 밖 제외 ${skipped_retention}건 (하한일 ${floor})"
+        RETENTION_FLOOR="${floor}"
+        TOTAL_SKIPPED_RETENTION=$((TOTAL_SKIPPED_RETENTION + skipped_retention))
     fi
     if [[ ${n_err} -gt 0 ]]; then
         jq -r '.errors[]' "${RESP_FILE}" | sed 's/^/  ! /' >&2
@@ -416,6 +425,9 @@ echo "== 완료 ($((elapsed / 60))분 $((elapsed % 60))초) =="
 echo "  파일 ${TOTAL_SCANNED}개 스캔 · ${TOTAL_PROCESSED}개 처리 · 신규 ${TOTAL_INSERTED} · 갱신 ${TOTAL_UPDATED} · 임베딩 ${TOTAL_EMBEDDED}"
 if [[ ${TOTAL_CHUNKS} -gt 0 || ${REMAINING_CHUNK_DOCS} -gt 0 ]]; then
     echo "  장문 청크 임베딩 ${TOTAL_CHUNKS}개 · 청크 대기 장문 ${REMAINING_CHUNK_DOCS}건"
+fi
+if [[ -n "${RETENTION_FLOOR}" ]]; then
+    echo "  보관 기간 밖 제외 ${TOTAL_SKIPPED_RETENTION}건 (하한일 ${RETENTION_FLOOR})"
 fi
 echo "  시작 전: $(health_line <<<"${health_before}")"
 [[ -n "${health_after}" ]] && echo "  완료 후: $(health_line <<<"${health_after}")"
