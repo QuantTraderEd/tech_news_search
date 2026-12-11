@@ -40,6 +40,7 @@ import google_crc32c
 import zstandard as zstd
 
 from app.config import PROJECT_ROOT, Settings, _parse_archive_prefix
+from app.db.connection import checkpoint_truncate, optimize_fts
 from app.db.snapshot import (
     SnapshotDownloadError,
     _check_streamed_download,
@@ -1154,3 +1155,397 @@ class ArchiveStore:
             object_generation=part.object_generation,
             raw_bytes=raw_bytes,
         )
+
+
+# ---------------------------------------------------------------------------------------------
+# Local restore: classify every archive row first, then write with explicit INSERT / UPDATE only
+# ---------------------------------------------------------------------------------------------
+
+RESTORE_POLICIES = ("abort", "skip", "replace")
+RESTORE_CLASSES = ("new", "identical", "changed", "id_taken", "url_elsewhere", "superseded")
+BLOCKING_CLASSES = ("changed", "id_taken", "url_elsewhere")
+_ATTACH_NAME = "tns_restore_arc"
+
+
+@dataclass
+class RestoreFilePlan:
+    """Classification of one archive file against the target DB (ids per class, ascending)."""
+
+    path: Path
+    manifest: ArchiveManifest
+    label: str
+    policy: str
+    rows: dict[str, list[int]]
+
+    @property
+    def counts(self) -> dict[str, int]:
+        return {cls: len(self.rows[cls]) for cls in RESTORE_CLASSES}
+
+    @property
+    def new_ids(self) -> list[int]:
+        return self.rows["new"]
+
+    @property
+    def replace_ids(self) -> list[int]:
+        return self.rows["changed"] if self.policy == "replace" else []
+
+    @property
+    def written_ids(self) -> list[int]:
+        return sorted(self.new_ids + self.replace_ids)
+
+    @property
+    def skipped(self) -> int:
+        return sum(len(self.rows[c]) for c in ("identical", "changed", "id_taken", "url_elsewhere")) - len(
+            self.replace_ids
+        )
+
+    @property
+    def hash_checkable(self) -> bool:
+        """After the restore every row of this file is in the DB exactly as archived (so its hashes must match)."""
+        if self.rows["id_taken"] or self.rows["url_elsewhere"] or self.rows["superseded"]:
+            return False
+        return not self.rows["changed"] or self.policy == "replace"
+
+
+@dataclass
+class RestorePlan:
+    policy: str
+    files: list[RestoreFilePlan]
+    warnings: list[str]
+
+    def total(self, cls: str) -> int:
+        return sum(len(f.rows[cls]) for f in self.files)
+
+    @property
+    def blocking_rows(self) -> int:
+        return sum(self.total(cls) for cls in BLOCKING_CLASSES)
+
+    @property
+    def blocked(self) -> bool:
+        return self.policy == "abort" and self.blocking_rows > 0
+
+    @property
+    def new_rows(self) -> int:
+        return self.total("new")
+
+    @property
+    def replace_rows(self) -> int:
+        return sum(len(f.replace_ids) for f in self.files)
+
+    @property
+    def write_rows(self) -> int:
+        return self.new_rows + self.replace_rows
+
+
+@dataclass
+class RestoreReport:
+    files: list[dict[str, Any]]
+    written_rows: int
+    new_rows: int
+    replaced_rows: int
+    seconds: float
+    fts_optimize_seconds: float | None
+    hash_checked: list[str]
+    hash_not_checked: list[str]
+
+
+def _target_columns(conn: sqlite3.Connection, table: str) -> list[tuple[str, bool, bool]]:
+    """(name, required, has_default) of a target table: required = NOT NULL without default and not the rowid key."""
+    out = []
+    for _cid, name, _type, notnull, default, pk in conn.execute(f"PRAGMA main.table_info({_q(table)})").fetchall():
+        out.append((str(name), bool(notnull) and default is None and not pk, default is not None))
+    return out
+
+
+def _check_restore_schema(conn: sqlite3.Connection, manifest: ArchiveManifest, label: str) -> None:
+    for table in ARCHIVE_TABLES:
+        target = _target_columns(conn, table)
+        if not target:
+            raise RestoreConflictError(f"대상 DB 에 표가 없습니다: {table} — 앱을 한 번 실행해 스키마를 만드세요")
+        names = {name for name, _, _ in target}
+        missing = [c for c in manifest.columns[table] if c not in names]
+        if missing:
+            raise RestoreConflictError(
+                f"{label}: 대상 DB 에 열이 없습니다: {', '.join(f'{table}.{c}' for c in missing)} — 앱을 한 번 실행해 "
+                "스키마를 올리거나 다른 DB 에 복원하세요"
+            )
+        required = [name for name, req, _ in target if req and name not in manifest.columns[table]]
+        if required:
+            raise RestoreConflictError(
+                f"{label}: 대상 DB 에만 있는 NOT NULL 열에 기본값이 없습니다: "
+                + ", ".join(f"{table}.{c}" for c in required)
+            )
+
+
+def _model_mismatches(manifest: ArchiveManifest, model: str, dim: int) -> list[str]:
+    return [
+        f"{g.get('table')} {g.get('model')}/{g.get('dimensions')} ({g.get('rows')}행)"
+        for g in manifest.embedding_models
+        if (g.get("model"), g.get("dimensions")) != (model, dim)
+    ]
+
+
+def _restore_sort_key(item: tuple[Path, ArchiveManifest]) -> tuple[int, str, str]:
+    path, manifest = item
+    return (manifest.source_generation or 0, manifest.created_at, path.name)
+
+
+def _classify(
+    conn: sqlite3.Connection, manifest: ArchiveManifest, claimed_ids: set[int], claimed_urls: set[str]
+) -> tuple[dict[str, list[int]], dict[int, str]]:
+    """Classify every row of the attached archive against main (see the plan's restore table)."""
+    arc = _q(_ATTACH_NAME)
+    cc = manifest.columns["contents"]
+    ec = _qcols(manifest.columns["content_embeddings"])
+    kc = _qcols(manifest.columns["content_chunks"])
+    row_equal = " AND ".join(f"t.{_q(c)} IS a.{_q(c)}" for c in cc)
+
+    def side(table: str, cols: str, first: str, second: str) -> str:
+        return (
+            f"(SELECT COUNT(*) FROM (SELECT {cols} FROM {first}.{table} WHERE content_id = a.id "
+            f"EXCEPT SELECT {cols} FROM {second}.{table} WHERE content_id = a.id))"
+        )
+
+    side_diff = " + ".join(
+        (
+            side("content_embeddings", ec, arc, "main"),
+            side("content_embeddings", ec, "main", arc),
+            side("content_chunks", kc, arc, "main"),
+            side("content_chunks", kc, "main", arc),
+        )
+    )
+    rows = conn.execute(
+        f"""
+        SELECT a.id, a.canonical_url,
+               t.id IS NOT NULL AS id_exists,
+               t.canonical_url IS a.canonical_url AS same_url,
+               (SELECT u.id FROM main.contents u WHERE u.canonical_url = a.canonical_url) AS url_owner,
+               CASE WHEN t.id IS NULL THEN 0 ELSE ({row_equal}) END AS row_equal,
+               CASE WHEN t.id IS NULL THEN 0 ELSE ({side_diff}) END AS side_diff
+        FROM {arc}.contents a LEFT JOIN main.contents t ON t.id = a.id
+        ORDER BY a.id
+        """
+    ).fetchall()
+    out: dict[str, list[int]] = {cls: [] for cls in RESTORE_CLASSES}
+    urls: dict[int, str] = {}
+    for doc_id, url, id_exists, same_url, url_owner, equal, diff in rows:
+        doc_id = int(doc_id)
+        if doc_id in claimed_ids or url in claimed_urls:
+            out["superseded"].append(doc_id)
+            continue
+        urls[doc_id] = url
+        if not id_exists:
+            if url_owner is None:
+                out["new"].append(doc_id)
+            elif int(url_owner) in claimed_ids:
+                out["superseded"].append(doc_id)
+                urls.pop(doc_id)
+            else:
+                out["url_elsewhere"].append(doc_id)
+        elif not same_url:
+            out["id_taken"].append(doc_id)
+        elif equal and not diff:
+            out["identical"].append(doc_id)
+        else:
+            out["changed"].append(doc_id)
+    return out, urls
+
+
+def _attach(conn: sqlite3.Connection, path: Path) -> None:
+    """Attach a private (temp) archive file. A plain path, not a URI: URI names need SQLITE_OPEN_URI on conn."""
+    conn.execute(f"ATTACH DATABASE ? AS {_q(_ATTACH_NAME)}", (str(Path(path).resolve()),))
+
+
+def _detach(conn: sqlite3.Connection) -> None:
+    conn.execute(f"DETACH DATABASE {_q(_ATTACH_NAME)}")
+
+
+def plan_restore(
+    conn: sqlite3.Connection,
+    archives: Sequence[tuple[Path, ArchiveManifest]],
+    *,
+    embedding_model: str,
+    embedding_dim: int,
+    policy: str = "abort",
+    allow_model_mismatch: bool = False,
+) -> RestorePlan:
+    """Classify every row of every (already verified) archive file against the DB of ``conn``; nothing is written.
+
+    Files are applied newest first (source_generation, created_at, file name; descending). A row whose id or
+    canonical_url is claimed by a newer file of this session is ``superseded``: the newest file wins.
+    Raises RestoreConflictError for a schema mismatch, or an embedding model mismatch without allow_model_mismatch.
+    """
+    if policy not in RESTORE_POLICIES:
+        raise ValueError(f"policy must be one of {RESTORE_POLICIES}: {policy!r}")
+    if conn.in_transaction:
+        raise ArchiveError("대상 연결이 트랜잭션 안에 있습니다")
+    warnings: list[str] = []
+    for path, manifest in archives:
+        _check_restore_schema(conn, manifest, path.name)
+        mismatches = _model_mismatches(manifest, embedding_model, embedding_dim)
+        if mismatches:
+            text = (
+                f"{path.name}: 임베딩 모델·차원이 설정({embedding_model}/{embedding_dim})과 다릅니다: "
+                + ", ".join(mismatches)
+            )
+            if not allow_model_mismatch:
+                raise RestoreConflictError(text + " — --allow-model-mismatch 로 강제할 수 있습니다")
+            warning = text + " — 다음 임베딩 실행이 이 글들을 다시 임베딩합니다(유료 Gemini 호출)"
+            logger.warning("%s", warning)
+            warnings.append(warning)
+
+    files: list[RestoreFilePlan] = []
+    claimed_ids: set[int] = set()
+    claimed_urls: set[str] = set()
+    for path, manifest in sorted(archives, key=_restore_sort_key, reverse=True):
+        _attach(conn, path)
+        try:
+            rows, urls = _classify(conn, manifest, claimed_ids, claimed_urls)
+        finally:
+            _detach(conn)
+        # Every row this file keeps (written or not) claims its id and URL against older files.
+        claimed_ids.update(urls)
+        claimed_urls.update(urls.values())
+        files.append(RestoreFilePlan(path=path, manifest=manifest, label=path.name, policy=policy, rows=rows))
+    return RestorePlan(policy=policy, files=files, warnings=warnings)
+
+
+def _before_restore_step(label: str, step: str) -> None:
+    """Test seam: called inside each file's write transaction before each step (contents, update, embeddings...)."""
+
+
+def _apply_file(conn: sqlite3.Connection, item: RestoreFilePlan) -> None:
+    arc = _q(_ATTACH_NAME)
+    cols = {t: item.manifest.columns[t] for t in ARCHIVE_TABLES}
+    new_json = json.dumps(item.new_ids)
+    replace_json = json.dumps(item.replace_ids)
+    written_json = json.dumps(item.written_ids)
+    in_ids = "IN (SELECT value FROM json_each(?))"
+    _attach(conn, item.path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _before_restore_step(item.label, "contents")
+            if item.new_ids:
+                # contents first (foreign keys); trg_contents_ai indexes both FTS tables.
+                conn.execute(
+                    f"INSERT INTO main.contents ({_qcols(cols['contents'])}) "
+                    f"SELECT {_qcols(cols['contents'])} FROM {arc}.contents WHERE id {in_ids} ORDER BY id",
+                    (new_json,),
+                )
+            if item.replace_ids:
+                _before_restore_step(item.label, "update")
+                # Same document (same id and canonical_url): UPDATE fires trg_contents_au (FTS) and, when the body
+                # changed, trg_contents_chunks_au; the embedding and chunk rows are then reloaded from the archive.
+                assignments = ", ".join(f"{_q(c)} = a.{_q(c)}" for c in cols["contents"] if c != "id")
+                conn.execute(
+                    f"UPDATE main.contents AS t SET {assignments} FROM {arc}.contents AS a "
+                    f"WHERE a.id = t.id AND t.id {in_ids}",
+                    (replace_json,),
+                )
+                conn.execute(f"DELETE FROM main.content_embeddings WHERE content_id {in_ids}", (replace_json,))
+                conn.execute(f"DELETE FROM main.content_chunks WHERE content_id {in_ids}", (replace_json,))
+            _before_restore_step(item.label, "embeddings")
+            for table in _EMBEDDING_TABLES:
+                order = ", ".join(_q(c) for c in ARCHIVE_ORDER_BY[table])
+                conn.execute(
+                    f"INSERT INTO main.{table} ({_qcols(cols[table])}) SELECT {_qcols(cols[table])} "
+                    f"FROM {arc}.{table} WHERE content_id {in_ids} ORDER BY {order}",
+                    (written_json,),
+                )
+            _before_restore_step(item.label, "check")
+            for table in ARCHIVE_TABLES:
+                key = _q(_id_column(table))
+                select = f"SELECT {_qcols(cols[table])} FROM {{schema}}.{table} WHERE {key} {in_ids}"
+                for first, second in ((arc, "main"), ("main", arc)):
+                    diff = conn.execute(
+                        f"SELECT COUNT(*) FROM ({select.format(schema=first)} EXCEPT {select.format(schema=second)})",
+                        (written_json, written_json),
+                    ).fetchone()[0]
+                    if diff:
+                        raise ArchiveVerifyError(f"{item.label}: 쓴 행 대조 불일치 ({table} {first} 쪽에만 {diff}행)")
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        _detach(conn)
+
+
+def apply_restore(conn: sqlite3.Connection, plan: RestorePlan, *, fts_optimize: bool = True) -> RestoreReport:
+    """Write the planned rows: one transaction per archive file (ATTACH -> BEGIN IMMEDIATE -> write -> compare
+    written rows with the archive -> COMMIT -> DETACH), then re-hash fully restored files, then FTS optimize.
+
+    Only explicit INSERT / UPDATE statements are used on contents (no conflict-resolution clause: a replacing
+    insert would leave stale rows in the external-content FTS indexes and cascade-delete embeddings).
+    A failure rolls back the current file; earlier files stay committed, and re-running classifies them identical.
+    """
+    if plan.blocked:
+        raise RestoreConflictError(
+            f"충돌 {plan.blocking_rows}건(다름 {plan.total('changed')} · id 충돌 {plan.total('id_taken')} · "
+            f"url 다른 id {plan.total('url_elsewhere')})이 있어 아무것도 쓰지 않았습니다 "
+            "— --on-conflict skip|replace 로 다시 실행하세요"
+        )
+    if conn.in_transaction:
+        raise ArchiveError("대상 연결이 트랜잭션 안에 있습니다")
+    started = time.perf_counter()
+    file_reports: list[dict[str, Any]] = []
+    for item in plan.files:
+        file_started = time.perf_counter()
+        if item.written_ids:
+            _apply_file(conn, item)
+        seconds = time.perf_counter() - file_started
+        report = {
+            "label": item.label,
+            "month": item.manifest.month,
+            "new": len(item.new_ids),
+            "replaced": len(item.replace_ids),
+            "skipped": item.skipped,
+            "superseded": len(item.rows["superseded"]),
+            "seconds": round(seconds, 3),
+        }
+        file_reports.append(report)
+        logger.info(
+            "Restored archive %s: new=%d, replaced=%d, skipped=%d, superseded=%d (%.2fs)",
+            item.label,
+            report["new"],
+            report["replaced"],
+            report["skipped"],
+            report["superseded"],
+            seconds,
+        )
+
+    checked: list[str] = []
+    not_checked: list[str] = []
+    for item in plan.files:
+        if not item.hash_checkable:
+            not_checked.append(item.label)
+            continue
+        ids = sorted(i for cls in ("new", "identical", "changed") for i in item.rows[cls])
+        table_hashes = compute_hashes(
+            conn, item.manifest.columns, content_ids_sql="SELECT value FROM json_each(?)", params=(json.dumps(ids),)
+        )
+        if manifest_hashes(table_hashes) != item.manifest.hashes:
+            raise ArchiveVerifyError(f"{item.label}: 복원 뒤 대상 DB 의 해시가 명세와 다릅니다")
+        checked.append(item.label)
+
+    written = plan.write_rows
+    fts_seconds: float | None = None
+    if written:
+        if fts_optimize:
+            fts_started = time.perf_counter()
+            optimize_fts(conn)
+            conn.commit()
+            fts_seconds = time.perf_counter() - fts_started
+        checkpoint_truncate(conn)
+    return RestoreReport(
+        files=file_reports,
+        written_rows=written,
+        new_rows=plan.new_rows,
+        replaced_rows=plan.replace_rows,
+        seconds=time.perf_counter() - started,
+        fts_optimize_seconds=fts_seconds,
+        hash_checked=checked,
+        hash_not_checked=not_checked,
+    )

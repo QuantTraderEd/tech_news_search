@@ -27,6 +27,8 @@ from app.db.archive import (
     ArchiveObjectConflictError,
     ArchiveStore,
     ArchiveVerifyError,
+    RestoreConflictError,
+    apply_restore,
     canonical_line,
     compress_archive,
     compute_hashes,
@@ -41,9 +43,11 @@ from app.db.archive import (
     parse_month,
     parse_month_spec,
     parse_object_name,
+    plan_restore,
     verify_archive_file,
 )
-from app.db.connection import get_connection, init_db
+from app.db.connection import SCHEMA_PATH, get_connection, init_db
+from app.db.pull_snapshot_cli import RemoteSnapshot, is_unchanged, write_marker
 from tests.fake_gcs import FakeStorageClient, crc32c_b64
 
 SNAP_BLOB = "search_db/news_search.db.zst"
@@ -876,3 +880,317 @@ def test_t28_no_delete_rewrite_or_compose_and_snapshot_untouched(tmp_path: Path)
     assert bucket.generation_of(SNAP_BLOB) == 1 and bucket.objects[SNAP_BLOB].data == b"snapshot bytes"
     with pytest.raises(ValueError, match="snapshot object"):
         ArchiveStore(replace(store.settings, gcs_archive_prefix="search_db"), FakeStorageClient())
+
+
+
+# ---------------------------------------------------------------------------------------------
+# T29 ~ T35 restore
+# ---------------------------------------------------------------------------------------------
+
+
+def restore(
+    target: Path, archives: list[tuple[Path, ArchiveManifest]], *, policy: str = "abort", **kwargs: Any
+) -> tuple[Any, Any]:
+    """plan_restore + apply_restore on an app connection to target (returns plan, report or raises)."""
+    cfg = archive_settings(target)
+    if not target.exists():
+        init_db(target, settings=cfg)
+    conn = get_connection(target, settings=cfg)
+    try:
+        plan = plan_restore(
+            conn,
+            archives,
+            embedding_model=kwargs.pop("embedding_model", MODEL),
+            embedding_dim=kwargs.pop("embedding_dim", 768),
+            policy=policy,
+            allow_model_mismatch=kwargs.pop("allow_model_mismatch", False),
+        )
+        report = apply_restore(conn, plan, **kwargs)
+        return plan, report
+    finally:
+        conn.close()
+
+
+def fts_ids(db: Path, query: str) -> tuple[list[int], list[int]]:
+    conn = sqlite3.connect(db)
+    try:
+        tri = [
+            r[0] for r in conn.execute("SELECT rowid FROM contents_fts WHERE contents_fts MATCH ? ORDER BY 1", (query,))
+        ]
+        word = [
+            r[0]
+            for r in conn.execute(
+                "SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ? ORDER BY 1", (query,)
+            )
+        ]
+        return tri, word
+    finally:
+        conn.close()
+
+
+def fts_integrity(db: Path) -> None:
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("INSERT INTO contents_fts(contents_fts) VALUES ('integrity-check')")
+        conn.execute("INSERT INTO contents_fts_word(contents_fts_word) VALUES ('integrity-check')")
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+
+
+def month_hash(db: Path, manifest: ArchiveManifest) -> str:
+    conn = sqlite3.connect(db)
+    try:
+        ids_sql = "SELECT id FROM main.contents WHERE substr(published_date, 1, 7) = ?"
+        hashes = compute_hashes(conn, manifest.columns, content_ids_sql=ids_sql, params=(manifest.month,))
+        return manifest_hashes(hashes)["content_sha256"]
+    finally:
+        conn.close()
+
+
+def _source_with_archive(
+    tmp_path: Path, month: str = "2026-09", docs: list[dict[str, Any]] | None = None
+) -> tuple[Path, Path, ArchiveManifest]:
+    db = tmp_path / "src.db"
+    make_db(db, docs)
+    raw = tmp_path / f"{month}.sqlite"
+    return db, raw, export_file(db, month, raw)
+
+
+def test_t29_restore_into_empty_db(tmp_path: Path) -> None:
+    _, raw, manifest = _source_with_archive(tmp_path)
+    target = tmp_path / "view.db"
+    plan, report = restore(target, [(raw, manifest)])
+    assert plan.files[0].counts == {
+        "new": 4,
+        "identical": 0,
+        "changed": 0,
+        "id_taken": 0,
+        "url_elsewhere": 0,
+        "superseded": 0,
+    }
+    assert (report.written_rows, report.new_rows, report.replaced_rows) == (4, 4, 0)
+    assert report.hash_checked == [raw.name] and report.fts_optimize_seconds is not None
+    assert month_hash(target, manifest) == manifest.content_sha256
+    hbm_id = _ids(raw, "SELECT id FROM contents WHERE title = 'HBM 공급'")
+    assert fts_ids(target, "HBM") == (hbm_id, hbm_id)
+    assert len(fts_ids(target, "가나다라")[0]) == 4
+    fts_integrity(target)
+    conn = sqlite3.connect(target)
+    try:
+        assert conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'contents'").fetchone()[0] == max(
+            manifest.id_range
+        )
+    finally:
+        conn.close()
+
+
+def test_t30_restoring_again_writes_nothing_and_keeps_marker(tmp_path: Path) -> None:
+    _, raw, manifest = _source_with_archive(tmp_path)
+    target = tmp_path / "view.db"
+    restore(target, [(raw, manifest)])
+    remote = RemoteSnapshot(gcs_uri="gs://test-bucket/" + SNAP_BLOB, generation=7, size=1, updated=None)
+    write_marker(target, remote)
+    assert is_unchanged(target, remote)
+    before = (target.stat().st_size, target.stat().st_mtime_ns, file_sha256(target))
+    plan, report = restore(target, [(raw, manifest)])
+    assert plan.files[0].counts["identical"] == 4 and plan.write_rows == 0
+    assert report.written_rows == 0 and report.fts_optimize_seconds is None
+    assert report.hash_checked == [raw.name]
+    assert (target.stat().st_size, target.stat().st_mtime_ns, file_sha256(target)) == before
+    assert is_unchanged(target, remote)
+
+
+def _conflict_db(tmp_path: Path) -> tuple[Path, Path, ArchiveManifest, dict[str, int]]:
+    """§4.4 conflicts: changed x2 (body edit dropping chunks via trigger, title edit), id_taken, url_elsewhere, new."""
+    db, raw, manifest = _source_with_archive(tmp_path, docs=STANDARD_DOCS + [{"url": "u:extra", "date": "2026-09-25"}])
+    target = tmp_path / "target.db"
+    restore(target, [(raw, manifest)])
+    ids = _ids(raw, "SELECT id FROM contents ORDER BY id")
+    body_id = _ids(raw, "SELECT content_id FROM content_chunks GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1")[0]
+    rest = [i for i in ids if i != body_id]
+    title_id, taken_id, moved_id = rest[0], rest[1], rest[2]
+    conn = get_connection(target, settings=archive_settings(target))
+    try:
+        conn.execute("UPDATE contents SET clean_content = clean_content || ' 수정본문' WHERE id = ?", (body_id,))
+        conn.execute("UPDATE contents SET title = '수정제목' WHERE id = ?", (title_id,))
+        conn.execute("UPDATE contents SET canonical_url = 'https://other/taken' WHERE id = ?", (taken_id,))
+        url = conn.execute("SELECT canonical_url FROM contents WHERE id = ?", (moved_id,)).fetchone()[0]
+        conn.execute("DELETE FROM contents WHERE id = ?", (moved_id,))
+        moved_new = add_doc(conn, url=url, date="2026-09-02", doc_id=9000)
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM content_chunks WHERE content_id = ?", (body_id,)).fetchone()[0] == 0
+    finally:
+        conn.close()
+    roles = {"body": body_id, "title": title_id, "taken": taken_id, "moved": moved_id, "moved_new": moved_new}
+    return target, raw, manifest, roles
+
+
+def test_t31_conflicts_abort_skip_replace(tmp_path: Path) -> None:
+    target, raw, manifest, roles = _conflict_db(tmp_path)
+    before = file_sha256(target)
+
+    with pytest.raises(RestoreConflictError, match="충돌 4건"):
+        restore(target, [(raw, manifest)])
+    assert file_sha256(target) == before
+
+    cfg = archive_settings(target)
+    conn = get_connection(target, settings=cfg, read_only=True)
+    try:
+        plan = plan_restore(conn, [(raw, manifest)], embedding_model=MODEL, embedding_dim=768)
+    finally:
+        conn.close()
+    rows = plan.files[0].rows
+    assert rows["changed"] == sorted([roles["body"], roles["title"]])
+    assert rows["id_taken"] == [roles["taken"]] and rows["url_elsewhere"] == [roles["moved"]]
+    assert rows["new"] == [] and plan.blocked and plan.blocking_rows == 4
+
+    # skip: nothing to write here (no new rows); the DB stays as it is.
+    plan, report = restore(target, [(raw, manifest)], policy="skip")
+    assert not plan.blocked and report.written_rows == 0 and report.hash_not_checked == [raw.name]
+    assert file_sha256(target) == before
+
+    # replace: the two changed documents come back from the archive, the other two conflicts stay.
+    plan, report = restore(target, [(raw, manifest)], policy="replace")
+    assert (report.replaced_rows, report.new_rows) == (2, 0)
+    conn = sqlite3.connect(target)
+    try:
+        title = conn.execute("SELECT title FROM contents WHERE id = ?", (roles["title"],)).fetchone()[0]
+        chunks = conn.execute("SELECT COUNT(*) FROM content_chunks WHERE content_id = ?", (roles["body"],)).fetchone()
+        taken = conn.execute("SELECT canonical_url FROM contents WHERE id = ?", (roles["taken"],)).fetchone()[0]
+        moved = conn.execute("SELECT COUNT(*) FROM contents WHERE id IN (?, ?)", (roles["moved"], roles["moved_new"]))
+        moved_count = moved.fetchone()[0]
+    finally:
+        conn.close()
+    assert title != "수정제목" and chunks[0] == 3
+    assert taken == "https://other/taken" and moved_count == 1
+    assert fts_ids(target, "수정본문") == ([], []) and fts_ids(target, "수정제목") == ([], [])
+    fts_integrity(target)
+
+
+def test_t31_skip_writes_only_new_rows(tmp_path: Path) -> None:
+    target, raw, manifest, roles = _conflict_db(tmp_path)
+    conn = get_connection(target, settings=archive_settings(target))
+    gone = [i for i in _ids(raw, "SELECT id FROM contents") if i not in roles.values()][0]
+    conn.execute("DELETE FROM contents WHERE id = ?", (gone,))
+    conn.commit()
+    conn.close()
+    plan, report = restore(target, [(raw, manifest)], policy="skip")
+    assert plan.files[0].rows["new"] == [gone] and report.new_rows == 1 and report.replaced_rows == 0
+    conn = sqlite3.connect(target)
+    try:
+        assert conn.execute("SELECT title FROM contents WHERE id = ?", (roles["title"],)).fetchone()[0] == "수정제목"
+        assert conn.execute("SELECT COUNT(*) FROM content_embeddings WHERE content_id = ?", (gone,)).fetchone()[0] == 1
+    finally:
+        conn.close()
+    fts_integrity(target)
+
+
+def test_t32_two_files_of_the_same_month_newest_wins(tmp_path: Path) -> None:
+    src = tmp_path / "src.db"
+    cfg = make_db(
+        src,
+        [
+            {"url": "u:A", "date": "2026-09-01", "doc_id": 10},
+            {"url": "u:B", "date": "2026-09-02", "doc_id": 11, "chunks": 1},
+            {"url": "u:C", "date": "2026-09-03", "doc_id": 12},
+            {"url": "u:E", "date": "2026-09-04", "doc_id": 50},
+        ],
+    )
+    g1 = export_file(src, "2026-09", tmp_path / "g1.sqlite", source_generation=100)
+    conn = get_connection(src, settings=cfg)
+    conn.execute("UPDATE contents SET title = 'G2 제목' WHERE id = 11")
+    conn.execute("DELETE FROM contents WHERE id IN (12, 50)")
+    add_doc(conn, url="u:D", date="2026-09-05", doc_id=60)
+    add_doc(conn, url="u:E", date="2026-09-04", doc_id=51)  # same URL, new id (re-collected)
+    conn.commit()
+    conn.close()
+    g2 = export_file(src, "2026-09", tmp_path / "g2.sqlite", source_generation=200)
+
+    target = tmp_path / "view.db"
+    plan, report = restore(target, [(tmp_path / "g1.sqlite", g1), (tmp_path / "g2.sqlite", g2)])
+    assert [f.manifest.source_generation for f in plan.files] == [200, 100]
+    assert plan.files[0].counts["new"] == 4
+    assert plan.files[1].rows["new"] == [12] and plan.files[1].rows["superseded"] == [10, 11, 50]
+    assert report.hash_checked == ["g2.sqlite"] and report.hash_not_checked == ["g1.sqlite"]
+    assert _ids(target, "SELECT id FROM contents ORDER BY id") == [10, 11, 12, 51, 60]
+    assert _ids(target, "SELECT title FROM contents WHERE id = 11") == ["G2 제목"]
+    fts_integrity(target)
+
+    plan, report = restore(target, [(tmp_path / "g1.sqlite", g1), (tmp_path / "g2.sqlite", g2)])
+    assert report.written_rows == 0 and not plan.blocked
+    assert plan.files[0].counts["identical"] == 4
+    assert plan.files[1].rows["identical"] == [12] and plan.files[1].rows["superseded"] == [10, 11, 50]
+
+
+def test_t33_schema_and_model_checks(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    db, raw, manifest = _source_with_archive(tmp_path)
+    # Archive column missing in the target.
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE contents ADD COLUMN extra TEXT")
+    conn.commit()
+    conn.close()
+    extra = export_file(db, "2026-09", tmp_path / "extra.sqlite")
+    with pytest.raises(RestoreConflictError, match="contents.extra"):
+        restore(tmp_path / "a.db", [(tmp_path / "extra.sqlite", extra)])
+
+    # Target-only NOT NULL column without default: refused; with a default: allowed.
+    strict = tmp_path / "strict.db"
+    schema = SCHEMA_PATH.read_text(encoding="utf-8").replace(
+        "    updated_at TEXT NOT NULL\n);", "    updated_at TEXT NOT NULL,\n    must TEXT NOT NULL\n);", 1
+    )
+    conn = sqlite3.connect(strict)
+    conn.executescript(schema)
+    conn.close()
+    with pytest.raises(RestoreConflictError, match="contents.must"):
+        restore(strict, [(raw, manifest)])
+    lenient = tmp_path / "lenient.db"
+    init_db(lenient, settings=archive_settings(lenient))
+    conn = sqlite3.connect(lenient)
+    conn.execute("ALTER TABLE contents ADD COLUMN opt TEXT NOT NULL DEFAULT 'd'")
+    conn.commit()
+    conn.close()
+    _, report = restore(lenient, [(raw, manifest)])
+    assert report.new_rows == 4 and _ids(lenient, "SELECT DISTINCT opt FROM contents") == ["d"]
+
+    # Embedding model / dimension different from the settings.
+    with pytest.raises(RestoreConflictError, match="allow-model-mismatch"):
+        restore(tmp_path / "m.db", [(raw, manifest)], embedding_model="other")
+    with caplog.at_level("WARNING", logger="app.db.archive"):
+        plan, report = restore(tmp_path / "m2.db", [(raw, manifest)], embedding_dim=3072, allow_model_mismatch=True)
+    assert report.new_rows == 4 and plan.warnings and "유료" in caplog.text
+
+
+def test_t34_failure_in_second_file_rolls_back_only_that_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "src.db"
+    make_db(db)
+    aug = export_file(db, "2026-08", tmp_path / "aug.sqlite", created_at="2026-12-11T00:00:02+00:00")
+    sep = export_file(db, "2026-09", tmp_path / "sep.sqlite", created_at="2026-12-11T00:00:01+00:00")
+    archives = [(tmp_path / "sep.sqlite", sep), (tmp_path / "aug.sqlite", aug)]
+
+    def fail(label: str, step: str) -> None:
+        if label == "sep.sqlite" and step == "embeddings":
+            raise RuntimeError("injected failure")
+
+    monkeypatch.setattr(archive_mod, "_before_restore_step", fail)
+    target = tmp_path / "view.db"
+    with pytest.raises(RuntimeError, match="injected"):
+        restore(target, archives)
+    assert _ids(target, "SELECT published_date FROM contents") == ["2026-08-31"]
+    assert _ids(target, "SELECT COUNT(*) FROM content_embeddings") == [1]
+    assert _ids(target, "PRAGMA database_list") == [0]  # nothing left attached in a new connection
+
+    monkeypatch.setattr(archive_mod, "_before_restore_step", lambda label, step: None)
+    plan, report = restore(target, archives)
+    assert [f.label for f in plan.files] == ["aug.sqlite", "sep.sqlite"]
+    assert plan.files[0].counts["identical"] == 1 and plan.files[1].counts["new"] == 4
+    assert report.hash_checked == ["aug.sqlite", "sep.sqlite"]
+    fts_integrity(target)
+
+
+def test_t35_no_conflict_resolution_inserts_in_source() -> None:
+    source = Path(archive_mod.__file__).read_text(encoding="utf-8").upper()
+    for needle in ("INSERT OR REPLACE", "REPLACE INTO", "INSERT OR IGNORE"):
+        assert needle not in source, needle
