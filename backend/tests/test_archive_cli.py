@@ -29,14 +29,13 @@ from app.db.connection import get_connection
 from app.db.pull_snapshot_cli import RemoteSnapshot, write_marker
 from app.db.snapshot import compress_file
 from tests.fake_gcs import FakeGcsBucket, FakeStorageClient, crc32c_b64
-from tests.test_archive import PREFIX, SNAP_BLOB, archive_settings, make_db
+from tests.test_archive import GEN, PREFIX, SNAP_BLOB, archive_settings, make_db
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = BACKEND_DIR.parent
 ARCHIVE_SCRIPT = PROJECT_ROOT / "scripts" / "archive_db.sh"
 PULL_SCRIPT = PROJECT_ROOT / "scripts" / "pull_prod_db.sh"
 TODAY = dt.date(2026, 12, 11)
-GEN = 1  # generation of the fake snapshot object (the fake numbers versions per object from 1)
 CLOSED = ["2025-11", "2026-10", "2026-11"]
 
 CLI_DOCS: list[dict[str, Any]] = [
@@ -85,7 +84,8 @@ def env(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> CliEnv:
     compress_file(src, tmp_path / "snap.zst", "zstd")  # every connection to src is closed
     client = FakeStorageClient()
     bucket = client.bucket("test-bucket")
-    bucket.put_bytes(SNAP_BLOB, (tmp_path / "snap.zst").read_bytes())  # snapshot generation 1 (= GEN below)
+    bucket._last_generation[SNAP_BLOB] = GEN - 1  # the snapshot object gets a realistic generation (GEN)
+    bucket.put_bytes(SNAP_BLOB, (tmp_path / "snap.zst").read_bytes())
     (tmp_path / "snap.zst").unlink()
     out, work = tmp_path / "out", tmp_path / "work"
     work.mkdir()

@@ -223,7 +223,8 @@ class FakeGcsBucket:
             data=data,
             generation=generation,
             md5_hash=md5_hash or hashlib.md5(data).hexdigest(),
-            updated=dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=generation),
+            # modulo: unchanged for small generations, no overflow for realistic ones (~1.8e15)
+            updated=dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=generation % 1_000_000),
             crc32c=crc32c_b64(data),
             metadata=None if metadata is None else dict(metadata),
             content_type=content_type,
