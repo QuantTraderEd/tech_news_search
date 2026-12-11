@@ -351,6 +351,81 @@ def test_sync_refreshes_stale_source_labels_on_incremental_and_force_sync(tmp_pa
         assert label == "루팡 (@bornlupin)"
 
 
+def test_sync_mixed_case_channel_file_relabels_fallback_rows_without_duplicates(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    cfg.mcp_local_data_dir.mkdir(parents=True)
+    (cfg.telegram_local_data_dir / "20261210").mkdir(parents=True)
+    (cfg.telegram_local_data_dir / "20261210" / "telegram_merITz_tech_20261210.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": 19869,
+                    "date": "2026-12-10T05:40:02+00:00",
+                    "text": "[메리츠증권 전기전자/IT부품 양승수, 김지오]\n\n▶ 11월 대만 TSMC 매출액 발표\n\n(자료: TSMC IR)",
+                    "views": 5365,
+                    "forwards": 25,
+                    "url": "https://t.me/merITz_tech/19869",
+                    "has_media": False,
+                    "media_type": None,
+                    "message_ids": [19869],
+                    "photo_urls": [],
+                },
+                {
+                    "id": 19872,
+                    "date": "2026-12-10T05:40:56+00:00",
+                    "text": "",
+                    "views": 5934,
+                    "forwards": 36,
+                    "url": "https://t.me/merITz_tech/19872",
+                    "has_media": True,
+                    "media_type": "photo",
+                    "message_ids": [19872, 19873],
+                    "photo_urls": [],
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    service = SyncService(cfg)
+    first = service.sync_local(scope="telegram")
+    assert (first.processed_files, first.inserted_count, first.skipped_records) == (1, 1, 1)
+
+    def _rows() -> list[tuple]:
+        with db_session(cfg.db_path, settings=cfg) as conn:
+            return [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT id, source, source_label, author, canonical_url, url FROM contents "
+                    "WHERE source_type = 'telegram'"
+                )
+            ]
+
+    rows = _rows()
+    assert len(rows) == 1
+    doc_id = rows[0][0]
+    assert rows[0][1:] == (
+        "meritz_tech",
+        "메리츠 Tech (@merITz_tech)",
+        "@merITz_tech",
+        "https://t.me/meritz_tech/19869",
+        "https://t.me/merITz_tech/19869",
+    )
+
+    # Rows ingested before the channel was in TELEGRAM_CHANNEL_META carry the fallback label '@merITz_tech'.
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute("UPDATE contents SET source_label = '@merITz_tech' WHERE id = ?", (doc_id,))
+
+    # The next sync relabels them even though the file is skipped; a forced re-read keeps the same row.
+    second = service.sync_local(scope="telegram")
+    assert (second.processed_files, second.updated_count) == (0, 1)
+    assert _rows()[0][2] == "메리츠 Tech (@merITz_tech)"
+    forced = service.sync_local(scope="telegram", force=True)
+    assert (forced.processed_files, forced.inserted_count, forced.updated_count) == (1, 0, 0)
+    assert [r[0] for r in _rows()] == [doc_id]
+
+
 # ---------------------------------------------------------------- I5-1 snapshot generation lock
 
 SNAPSHOT_BLOB = "search_db/news_search.db.zst"
