@@ -199,6 +199,31 @@ class SyncResponse(BaseModel):
     remaining_chunk_docs: int = 0
 
 
+class RagConversationRef(BaseModel):
+    """One entry of the conversation's reference table: citation number -> contents.id (client-held)."""
+
+    ref_index: int = Field(..., ge=1, le=200)
+    id: int = Field(..., ge=1)
+
+
+class RagConversationTurn(BaseModel):
+    """A finished earlier turn as the client saw it. `answer` is untrusted text used only as context."""
+
+    question: str = Field(..., min_length=1, max_length=500)
+    answer: str = Field(default="", max_length=4000)
+    ref_indices: list[int] = Field(default_factory=list, max_length=40)  # numbers of the docs shown in that turn
+    cited: list[int] = Field(default_factory=list, max_length=40)  # numbers cited by that turn's answer
+
+
+class RagConversation(BaseModel):
+    """F1-1 follow-up context. `turns=[]` marks the first turn of a conversation (the server echoes it back)."""
+
+    turns: list[RagConversationTurn] = Field(default_factory=list, max_length=7)  # earlier turns, oldest first
+    references: list[RagConversationRef] = Field(default_factory=list, max_length=200)
+    mode: Literal["auto", "reanalyze", "search"] = "auto"
+    suggest: bool = True
+
+
 class RagAskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=500)
     source_type: str = "all"
@@ -211,6 +236,8 @@ class RagAskRequest(BaseModel):
     has_summary: bool = False
     top_k: int = Field(default=12, ge=1, le=25)
     stream: bool = False
+    # F1-1: absent = single question exactly as before.
+    conversation: RagConversation | None = None
 
 
 class RagReference(BaseModel):
@@ -244,3 +271,25 @@ class RagAskResponse(BaseModel):
     finish_reason: str | None = None
     # True when generation ended abnormally and the answer may be cut off.
     truncated: bool = False
+
+
+class RagConversationEcho(BaseModel):
+    """How the server handled a `conversation` request (also the client's feature detection)."""
+
+    turn: int
+    mode: Literal["reanalyze", "search"]
+    mode_reason: str
+    requested_mode: Literal["auto", "reanalyze", "search"]
+    ref_indices: list[int]
+    new_ref_indices: list[int]
+    missing_ref_indices: list[int]
+    dropped_ref_indices: list[int]
+    max_turns: int
+    suggest: bool
+
+
+class RagAskConversationResponse(RagAskResponse):
+    """JSON answer of a `conversation` request (requests without it keep the plain RagAskResponse bytes)."""
+
+    conversation: RagConversationEcho
+    suggested_questions: list[str] = Field(default_factory=list)

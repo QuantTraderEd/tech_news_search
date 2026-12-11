@@ -9,12 +9,13 @@ import json
 from typing import Iterator, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.api.schemas import (
     ContentDetail,
     HealthResponse,
+    RagAskConversationResponse,
     RagAskRequest,
     RagAskResponse,
     SearchResponse,
@@ -25,6 +26,7 @@ from app.api.schemas import (
 from app.config import Settings
 from app.db.snapshot import SnapshotConflictError
 from app.ingestion.sync_service import SyncService
+from app.rag.followup import ConversationError, validate_conversation
 from app.rag.service import RagNotConfiguredError, RagService
 from app.search.repository import SearchFilters, SearchRepository
 
@@ -212,8 +214,14 @@ async def get_stats(repo: SearchRepository = Depends(_get_repository)) -> StatsR
 async def ask_rag(
     payload: RagAskRequest,
     rag_service: RagService = Depends(_get_rag_service),
+    settings: Settings = Depends(_get_settings),
 ):
-    """Run hybrid RAG synthesis returning grounded analysis + DB-verified texts & real URLs."""
+    """Run hybrid RAG synthesis returning grounded analysis + DB-verified texts & real URLs.
+
+    F1-1: with `conversation` (and RAG_FOLLOWUP_ENABLED) the request is a turn of a multi-turn conversation. The
+    conversation is validated here, before any stream is opened, so SSE requests also get HTTP 422 on bad input.
+    Without it the service is called exactly as before (no `conversation=` keyword).
+    """
     question = payload.question.strip()
     if not question:
         raise HTTPException(
@@ -240,6 +248,15 @@ async def ask_rag(
         has_summary=payload.has_summary,
     )
 
+    conversation_kwargs: dict[str, object] = {}
+    if payload.conversation is not None and settings.rag_followup_enabled:
+        try:
+            conversation_kwargs["conversation"] = validate_conversation(
+                payload.conversation, max_turns=settings.rag_followup_max_turns
+            )
+        except ConversationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
     if payload.stream:
         def _sse_iter() -> Iterator[str]:
             try:
@@ -247,6 +264,7 @@ async def ask_rag(
                     question,
                     filters=filters,
                     top_k=payload.top_k,
+                    **conversation_kwargs,
                 ):
                     encoded = json.dumps(data, ensure_ascii=False)
                     yield f"event: {event_name}\ndata: {encoded}\n\n"
@@ -269,6 +287,7 @@ async def ask_rag(
             question,
             filters=filters,
             top_k=payload.top_k,
+            **conversation_kwargs,
         )
     except RagNotConfiguredError as exc:
         raise HTTPException(
@@ -286,6 +305,9 @@ async def ask_rag(
             detail=f"RAG 응답 생성 중 오류가 발생했습니다: {exc}",
         ) from exc
 
+    if conversation_kwargs:
+        # Explicit response so requests without `conversation` keep the exact RagAskResponse bytes (no null keys).
+        return JSONResponse(RagAskConversationResponse(**answer.to_dict()).model_dump(mode="json"))
     return RagAskResponse(**answer.to_dict())
 
 
