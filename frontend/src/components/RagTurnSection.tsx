@@ -224,8 +224,10 @@ const retryButtonClass =
 
 export interface RagTurnSectionProps {
   turn: RagTurn;
-  /** 0-based position in the conversation (0 = the first question). */
+  /** 0-based position on screen (0 = the first question); card ids use it, so they stay unique. */
   index: number;
+  /** Turn number of the conversation (done turns before this one + 1) = the backend echo's `turn`. */
+  conversationTurn: number;
   isLast: boolean;
   turnCount: number;
   /** Some turn of the conversation is running. */
@@ -244,6 +246,7 @@ export interface RagTurnSectionProps {
 export function RagTurnSection({
   turn,
   index,
+  conversationTurn,
   isLast,
   turnCount,
   conversationRunning,
@@ -260,12 +263,19 @@ export function RagTurnSection({
   const [highlighted, setHighlighted] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [refsOpen, setRefsOpen] = useState(isLast);
+  const [wasLast, setWasLast] = useState(isLast);
   const [pendingScroll, setPendingScroll] = useState<number | null>(null);
   const timerRef = useRef<number | undefined>(undefined);
 
+  // Only the last turn's references stay expanded; earlier ones fold away when a follow-up starts. Adjusted during
+  // render (not in an effect) so the folded <details> is inserted closed: a <details> inserted with `open` makes the
+  // browser fire `toggle`, whose handler would put the list back open.
+  if (wasLast !== isLast) {
+    setWasLast(isLast);
+    setRefsOpen(isLast);
+  }
+
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
-  // Only the last turn's references stay expanded (earlier ones fold away when a follow-up starts).
-  useEffect(() => setRefsOpen(isLast), [isLast]);
 
   const references = turn.references;
   const citable = useMemo(() => (isFirst ? undefined : new Set(turn.refIndices)), [isFirst, turn.refIndices]);
@@ -394,7 +404,7 @@ export function RagTurnSection({
           ) : (
             <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
               <CornerDownRight className="size-5 text-indigo-600" aria-hidden />
-              후속 질문 {turnNumber}
+              후속 질문 {conversationTurn}
             </h3>
           )}
           {!isFirst && <ModeBadges turn={turn} />}

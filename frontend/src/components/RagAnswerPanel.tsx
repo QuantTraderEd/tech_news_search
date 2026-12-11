@@ -131,6 +131,7 @@ export function RagAnswerPanel({
           key={turn.id}
           turn={turn}
           index={index}
+          conversationTurn={turns.slice(0, index).filter((t) => t.status === 'done').length + 1}
           isLast={index === turns.length - 1}
           turnCount={turns.length}
           conversationRunning={running}

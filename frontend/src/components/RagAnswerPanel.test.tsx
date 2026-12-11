@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RagSession, RagTurn } from '../hooks/useRagStream';
 import type { RagReference } from '../types/search';
-import { mergeLedger } from '../utils/rag';
+import { buildConversationInput, mergeLedger } from '../utils/rag';
 import { RagAnswerPanel, type RagAnswerPanelProps } from './RagAnswerPanel';
 
 function ref(n: number, id: number): RagReference {
@@ -84,6 +84,7 @@ const followupInput = () => screen.queryByRole('textbox', { name: '후속 질문
 
 describe('RagAnswerPanel — follow-up composer (F6)', () => {
   const scrollSpy = vi.fn();
+  const scrollSpyRef = { current: scrollSpy };
   beforeEach(() => {
     scrollSpy.mockReset();
     Element.prototype.scrollIntoView = scrollSpy;
@@ -210,6 +211,83 @@ describe('RagAnswerPanel — follow-up composer (F6)', () => {
     fireEvent.click(within(turn2).getByRole('button', { name: '근거 문서 13번으로 이동' }));
     expect(scrollSpy).toHaveBeenCalled();
     expect(scrollSpy.mock.contexts.at(-1)).toBe(container.querySelector('#rag-ref-t2-13'));
+  });
+
+  it('mounts the previous turn\'s list folded when a follow-up starts, even if the browser fires toggle', () => {
+    // Browsers fire `toggle` (asynchronously) when a <details> is inserted with `open`; jsdom does not. Record every
+    // `open` written to a <details> and fire `toggle` right after the follow-up render, like Chrome does.
+    const opened: string[] = [];
+    const setAttribute = Element.prototype.setAttribute;
+    const spy = vi.spyOn(Element.prototype, 'setAttribute').mockImplementation(function (this: Element, name, value) {
+      if (this.tagName === 'DETAILS' && name === 'open') opened.push('open');
+      return setAttribute.call(this, name, value);
+    });
+    try {
+      const first = turn('a', 'HBM 수급', T1, { citedIndices: [1], answer: 'HBM 공급 부족 [1]' });
+      const { container, rerender, onFollowup, ...h } = renderPanel(session([first]));
+      const props = { stale: false, question: 'HBM 수급', onFollowup, ...h };
+      rerender(<RagAnswerPanel session={session([first, turn('b', '그중', [], { status: 'retrieving', mode: null })])} {...props} />);
+      const details = container.querySelector('details')!;
+      fireEvent(details, new Event('toggle'));
+      expect(opened).toEqual([]);
+      expect(details.open).toBe(false);
+      expect(details.querySelectorAll('li[id^="rag-ref-"]')).toHaveLength(0);
+
+      // The follow-up finishes: the list stays folded.
+      rerender(<RagAnswerPanel session={session([first, turn('b', '그중', T2)])} {...props} />);
+      fireEvent(details, new Event('toggle'));
+      expect(container.querySelector('details')!.open).toBe(false);
+
+      // Opening and closing by hand still works.
+      details.open = true;
+      fireEvent(details, new Event('toggle'));
+      expect(details.querySelectorAll('li[id^="rag-ref-t1-"]')).toHaveLength(4);
+      details.open = false;
+      fireEvent(details, new Event('toggle'));
+      expect(details.querySelectorAll('li[id^="rag-ref-"]')).toHaveLength(0);
+
+      // A citation of turn 1 opens its folded list and scrolls to the card.
+      scrollSpyRef.current.mockClear();
+      const turn1 = container.querySelector('#rag-turn-t1') as HTMLElement;
+      fireEvent.click(within(turn1).getByRole('button', { name: '근거 문서 1번으로 이동' }));
+      expect(details.open).toBe(true);
+      expect(scrollSpyRef.current.mock.contexts.at(-1)).toBe(container.querySelector('#rag-ref-t1-1'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('shows the last turn\'s list expanded again when it becomes the last turn', () => {
+    const first = turn('a', 'HBM 수급', T1);
+    const { container, rerender, onFollowup, ...h } = renderPanel(
+      session([first, turn('b', '그중', T2)]),
+    );
+    const props = { stale: false, question: 'HBM 수급', onFollowup, ...h };
+    expect(container.querySelectorAll('details')).toHaveLength(1);
+    rerender(<RagAnswerPanel session={session([first])} {...props} />);
+    expect(container.querySelectorAll('details')).toHaveLength(0);
+    expect(container.querySelectorAll('li[id^="rag-ref-t1-"]')).toHaveLength(4);
+  });
+
+  it('numbers follow-up titles like the backend turn (error and stopped turns are not counted)', () => {
+    const t1 = turn('a', 'HBM 수급', T1);
+    const t2 = turn('b', '그중', T2, { newRefIndices: [13] });
+    const t3 = turn('c', '오류 질문', [ref(3, 103)], { status: 'error', error: '실패' });
+    const t4 = turn('d', '중지 질문', [ref(3, 103)], { status: 'aborted' });
+    // The request of the next turn carries the done turns only: the backend echoes turn = done turns + 1.
+    const echoTurn = buildConversationInput(session([t1, t2, t3, t4]), 'auto').turns.length + 1;
+    const t5 = turn('e', '다시 한 질문', [ref(3, 103), ref(14, 201)]);
+    const { container } = renderPanel(session([t1, t2, t3, t4, t5]));
+    const titles = Array.from(container.querySelectorAll('section[id^="rag-turn-t"] h3')).map((h) => h.textContent);
+    expect(echoTurn).toBe(3);
+    expect(titles).toEqual(['후속 질문 2', '후속 질문 3', '후속 질문 3', `후속 질문 ${echoTurn}`]);
+    expect(screen.getByRole('heading', { name: /AI 종합 분석 리포트/ })).toBeTruthy();
+    // Card ids keep the on-screen order, so they stay unique.
+    const sections = Array.from(container.querySelectorAll('section[id^="rag-turn-t"]')).map((el) => el.id);
+    expect(sections).toEqual(['rag-turn-t1', 'rag-turn-t2', 'rag-turn-t3', 'rag-turn-t4', 'rag-turn-t5']);
+    const ids = Array.from(container.querySelectorAll('li[id^="rag-ref-"]')).map((el) => el.id);
+    expect(ids).toContain('rag-ref-t5-14');
+    expect(new Set(ids).size).toBe(ids.length);
   });
 
   it('offers retry on a failed follow-up and a restart button on the first turn', () => {
