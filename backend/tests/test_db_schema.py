@@ -15,7 +15,7 @@ from app.config import (
     resolve_telegram_source,
     resolve_twitter_source,
 )
-from app.db.connection import checkpoint_truncate, db_session, init_db, optimize_fts
+from app.db.connection import checkpoint_truncate, db_session, get_connection, init_db, optimize_fts
 
 
 def _insert_sample_content(
@@ -558,3 +558,78 @@ def test_trigger_ddl_normalization_matches_sqlite_master(tmp_path: Path) -> None
             assert _normalize_trigger_sql(stored) == _normalize_trigger_sql(ddl)
         # Fresh DB: nothing to reconcile.
         assert _reconcile_triggers(conn, schema_sql) == []
+
+
+# ---------------------------------------------------------------------------------------------
+# I5-5 F1: read-only connections quote the path in their file: URI
+# ---------------------------------------------------------------------------------------------
+
+# (folder name, sibling that an unquoted "file:<path>?mode=ro" would open instead, relative to tmp_path)
+_SPECIAL_DIRS = [
+    ("p%20q", "p q/src.db"),
+    ("a#old", "a"),
+    ("a?b", "a"),
+    ("with space", None),
+    ("한글 폴더", None),
+    ("x%41#y?z 가", "xA"),
+]
+
+
+def _make_value_db(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES (?)", (value,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _tree(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+
+@pytest.mark.parametrize(("folder", "decoy"), _SPECIAL_DIRS, ids=[d for d, _ in _SPECIAL_DIRS])
+def test_read_only_connection_opens_the_exact_path(tmp_path: Path, folder: str, decoy: str | None) -> None:
+    real = tmp_path / folder / "src.db"
+    _make_value_db(real, "real")
+    if decoy is not None:
+        _make_value_db(tmp_path / decoy, "decoy")
+    for target in (real, str(real)):
+        conn = get_connection(target, read_only=True)
+        try:
+            assert conn.execute("SELECT v FROM t").fetchone()[0] == "real"
+            assert Path(conn.execute("PRAGMA database_list").fetchone()[2]) == real.resolve()
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.execute("INSERT INTO t VALUES ('write')")
+        finally:
+            conn.close()
+    with db_session(real, read_only=True) as conn:
+        assert conn.execute("SELECT v FROM t").fetchone()[0] == "real"
+
+
+@pytest.mark.parametrize(("folder", "decoy"), _SPECIAL_DIRS, ids=[d for d, _ in _SPECIAL_DIRS])
+def test_read_only_connection_to_a_missing_file_creates_nothing(
+    tmp_path: Path, folder: str, decoy: str | None
+) -> None:
+    (tmp_path / folder).mkdir()
+    before = _tree(tmp_path)
+    with pytest.raises(sqlite3.OperationalError):
+        conn = get_connection(tmp_path / folder / "missing.db", read_only=True)
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master").fetchall()
+        finally:
+            conn.close()
+    assert _tree(tmp_path) == before
+
+
+def test_read_only_connection_accepts_a_relative_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_value_db(tmp_path / "rel dir#1" / "src.db", "real")
+    monkeypatch.chdir(tmp_path)
+    for target in ("rel dir#1/src.db", Path("rel dir#1/src.db")):
+        conn = get_connection(target, read_only=True)
+        try:
+            assert conn.execute("SELECT v FROM t").fetchone()[0] == "real"
+        finally:
+            conn.close()

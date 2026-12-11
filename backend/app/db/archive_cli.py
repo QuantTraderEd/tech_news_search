@@ -55,7 +55,7 @@ from app.db.archive import (
     verify_archive_file,
 )
 from app.db.connection import get_connection, init_db
-from app.db.pull_snapshot_cli import LOG_DATEFMT, LOG_FORMAT, find_open_handles, read_db_stats
+from app.db.pull_snapshot_cli import LOG_DATEFMT, LOG_FORMAT, find_open_handles
 from app.db.snapshot import SnapshotManager, read_snapshot_marker, snapshot_marker_path
 
 # `python -m` 으로 실행하면 __name__ 이 "__main__" 이 되므로 이름을 고정해 app.* 로거 계층에 둔다.
@@ -735,6 +735,20 @@ def _gather_archives(
     return archives
 
 
+def _target_counts(target: Path, settings: Settings) -> tuple[int, int] | None:
+    """(contents, content_embeddings) of the target through the app's read-only connection (quoted URI)."""
+    try:
+        conn = get_connection(target, settings=replace(settings, db_path=target), read_only=True)
+        try:
+            contents = conn.execute("SELECT COUNT(*) FROM contents").fetchone()[0]
+            embedded = conn.execute("SELECT COUNT(*) FROM content_embeddings").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return int(contents), int(embedded)
+
+
 def cmd_restore(
     args: argparse.Namespace, settings: Settings, storage_client: Any | None, confirm: ConfirmFn | None
 ) -> int:
@@ -747,9 +761,9 @@ def cmd_restore(
     exists = target.is_file()
     if exists:
         logger.info("대상 DB: %s (%s) · STORAGE_MODE=%s", target, _mb(target.stat().st_size), settings.storage_mode)
-        stats = read_db_stats(target)
-        if stats and "error" not in stats:
-            logger.info("대상 현황: 전체 %s · 임베딩 %s", f"{stats['all']:,}", f"{stats['embedded']:,}")
+        stats = _target_counts(target, settings)
+        if stats is not None:
+            logger.info("대상 현황: 전체 %s · 임베딩 %s", f"{stats[0]:,}", f"{stats[1]:,}")
         for pid, cmd in find_open_handles(target):
             logger.warning("DB 사용 중: pid %d %s (WAL 이라 그대로 진행합니다)", pid, cmd[:160])
     else:

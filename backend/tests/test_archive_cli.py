@@ -386,6 +386,36 @@ def test_t44_restore_refuses_damaged_object_without_writing(env: CliEnv) -> None
 
 
 # ---------------------------------------------------------------------------------------------
+# I5-5 F1: user paths with "%20", "#", "?" reach the right DB file
+# ---------------------------------------------------------------------------------------------
+
+
+def test_db_paths_with_uri_characters_open_the_given_file(env: CliEnv) -> None:
+    real = env.tmp / "p%20q" / "src.db"
+    real.parent.mkdir()
+    env.src.rename(real)
+    make_db(env.tmp / "p q" / "src.db", [{"url": "u:decoy", "date": "2026-11-20"}])  # what "%20" decodes to
+
+    assert env.run("export", "--db", str(real), "--months", "2026-11", *env.dirs) == 0
+    files = _local_copies(env.out)
+    assert len(files) == 1
+    assert _manifest_of(env.out / files[0], env.tmp).counts["contents"] == 3  # the decoy month has 1
+    env.output()
+    local = env.out / files[0]
+    assert env.run("verify", "--file", str(local), "--against-db", str(real), "--work-dir", str(env.work)) == 0
+    assert "DB와 같음" in env.output()
+
+    before = sorted(p.name for p in env.tmp.iterdir())
+    target = env.tmp / "a#old" / "view.db"  # an unquoted URI would open (and create) env.tmp / "a"
+    target.parent.mkdir()
+    make_db(target, [])
+    assert env.run("restore", "--file", str(local), "--db", str(target), "-n", "--work-dir", str(env.work)) == 0
+    out = env.output()
+    assert "대상 현황: 전체 0 · 임베딩 0" in out and "분류: 새 글 3" in out
+    assert sorted(p.name for p in env.tmp.iterdir()) == sorted([*before, "a#old"])
+
+
+# ---------------------------------------------------------------------------------------------
 # T45 ~ T46 wrapper script and credentials
 # ---------------------------------------------------------------------------------------------
 
