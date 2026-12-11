@@ -373,6 +373,7 @@ scripts/archive_db.sh export --months 2026-09 --db data/news_search.db       # G
 
 - 같은 달의 보관 파일이 여러 개면 새 파일(스냅샷 generation이 큰 것)부터 적용하고, 같은 글은 가장 새 파일의 것을 씁니다.
 - 과거 자료를 볼 때는 새 빈 DB(`--db data/archive_view.db`)나 방금 받은 운영 사본에 복원하세요. 로컬에서 동기화한 DB는 `id`가 운영과 달라 `id 충돌`이 생길 수 있습니다.
+- 대상 DB가 WAL 모드가 아니면 `restore`가 연결하는 것만으로(충돌로 막히거나 취소되어도) WAL 모드로 바뀝니다. 행은 바뀌지 않습니다. 운영 스냅샷 사본과 앱이 만든 DB는 이미 WAL입니다.
 - **주의**: (1) 복원한 DB를 `scripts/pull_prod_db.sh`로 다시 받으면 복원한 글은 사라집니다(파일이 바뀌어 운영 스냅샷으로 교체됨). (2) 복원한 로컬 DB를 운영 스냅샷으로 올리지 마세요. (3) 이 도구는 보관 객체를 지우거나 덮어쓰지 않습니다. 잘못 올린 객체는 사람이 `gcloud storage rm`으로 지우고, 버킷 소프트 삭제 기간(7일) 안에는 `gcloud storage restore`로 되살릴 수 있습니다.
 
 ---
