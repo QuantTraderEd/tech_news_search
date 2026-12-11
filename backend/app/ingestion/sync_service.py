@@ -16,6 +16,7 @@ from typing import Any, Callable, Literal
 
 from app.config import NEWS_MEDIA_LABELS, TELEGRAM_CHANNEL_META, Settings, get_settings
 from app.db.connection import db_session, init_db, optimize_fts
+from app.db.retention import read_floor
 from app.db.snapshot import SnapshotConflictError, SnapshotManager
 from app.ingestion.gcs_loader import discover_gcs_files, load_gcs_json
 from app.ingestion.local_loader import (
@@ -88,6 +89,10 @@ class SyncResult:
     # still waiting for chunk embeddings (pending chunks also set has_more_embeds).
     chunk_embedded_count: int = 0
     remaining_chunk_docs: int = 0
+    # I5-6: new documents published before the retention floor that were not inserted (R8), and that floor
+    # (None = no floor or RETENTION_ENABLED=false: nothing is filtered, R9).
+    skipped_retention: int = 0
+    retention_floor: str | None = None
 
     @property
     def upserted_count(self) -> int:
@@ -432,8 +437,13 @@ def _upsert_content(
     *,
     file_role: str,
     now_iso: str,
-) -> Literal["inserted", "updated", "unchanged"]:
-    """Insert or smartly merge a normalized content record by canonical_url."""
+    retention_floor: str | None = None,
+) -> Literal["inserted", "updated", "unchanged", "skipped_retention"]:
+    """Insert or smartly merge a normalized content record by canonical_url.
+
+    I5-6 (R8): with a ``retention_floor``, a NEW document published before it is not inserted
+    ("skipped_retention"); updates of existing documents are never blocked.
+    """
     existing = conn.execute(
         """
         SELECT
@@ -447,6 +457,8 @@ def _upsert_content(
     ).fetchone()
 
     if existing is None:
+        if retention_floor is not None and rec.published_date < retention_floor:
+            return "skipped_retention"
         conn.execute(
             """
             INSERT INTO contents (
@@ -946,6 +958,8 @@ class SyncService:
                     row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
                 }
                 existing: dict[str, str] = {}
+                if "retention_state" in tables:
+                    result.retention_floor = read_floor(conn, enabled=self.settings.retention_enabled)
                 if "synced_files" in tables:
                     existing = {
                         row["file_key"]: row["fingerprint"]
@@ -1088,6 +1102,9 @@ class SyncService:
             result.snapshot_generation = manager.local_generation()
 
         init_db(self.settings.db_path, settings=self.settings)
+        # I5-6: read once per call; a paged session keeps it (the roll refuses to run while a session is open).
+        with db_session(self.settings.db_path, settings=self.settings) as conn:
+            result.retention_floor = read_floor(conn, enabled=self.settings.retention_enabled)
 
         # Stage 2: File ingestion (skipped completely when max_files == 0).
         if max_files == 0:
@@ -1171,6 +1188,7 @@ class SyncService:
                                     rec,
                                     file_role=item.file_role,
                                     now_iso=now_iso,
+                                    retention_floor=result.retention_floor,
                                 )
                                 if outcome == "inserted":
                                     result.inserted_count += 1
@@ -1180,6 +1198,8 @@ class SyncService:
                                     result.updated_count += 1
                                     result.by_source_type[rec.source_type] += 1
                                     file_upserted += 1
+                                elif outcome == "skipped_retention":
+                                    result.skipped_retention += 1
                                 else:
                                     result.unchanged_count += 1
 
@@ -1461,6 +1481,8 @@ def _main(argv: list[str] | None) -> int:
         "snapshot_action": res.snapshot_action,
         "snapshot_generation": res.snapshot_generation,
         "snapshot_reload": res.snapshot_reload,
+        "skipped_retention": res.skipped_retention,
+        "retention_floor": res.retention_floor,
         "elapsed_ms": res.elapsed_ms,
         "error_count": len(res.errors),
     }

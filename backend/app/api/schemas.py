@@ -197,6 +197,9 @@ class SyncResponse(BaseModel):
     # I1-1 phase 2 chunk embeddings (non-zero only with RAG_CHUNK_EMBED_ON_SYNC=true and embed=true).
     chunk_embedded_count: int = 0
     remaining_chunk_docs: int = 0
+    # I5-6: new documents published before the retention floor that were not inserted, and that floor (null = none).
+    skipped_retention: int = 0
+    retention_floor: str | None = None
 
 
 class RagConversationRef(BaseModel):
