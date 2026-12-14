@@ -72,6 +72,7 @@ TWITTER_GROUP_2ND: tuple[str, ...] = (
     "The_AI_Investor",
     "DrNHJ",
     "SawyerMerritt",
+    "kakashiii111",
 )
 
 _TWITTER_CANONICAL_MAP: dict[str, tuple[str, str]] = {
