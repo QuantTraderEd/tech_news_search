@@ -132,7 +132,7 @@ describe('App mode tabs', () => {
     window.history.replaceState(null, '', '/?source_type=telegram');
     const { unmount } = render(<App />);
     const toggle = () => screen.getByRole('switch', { name: /AI 요약 있는 항목만/ });
-    expect(toggle().getAttribute('title')).toBe('텔레그램은 1,000자 이상 긴 글에만 AI 요약이 있습니다.');
+    expect(toggle().getAttribute('title')).toBe('텔레그램은 700자 이상 긴 글에만 AI 요약이 있습니다.');
     unmount();
 
     window.history.replaceState(null, '', '/?source_type=news');

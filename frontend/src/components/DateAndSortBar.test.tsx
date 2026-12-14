@@ -26,7 +26,7 @@ const summaryToggle = () => screen.getByRole('switch', { name: /AI 요약 있는
 describe('DateAndSortBar summary toggle hint (I3-2)', () => {
   it('explains on the Telegram tab that only long posts have AI summaries', () => {
     renderBar('telegram');
-    expect(summaryToggle().getAttribute('title')).toBe('텔레그램은 1,000자 이상 긴 글에만 AI 요약이 있습니다.');
+    expect(summaryToggle().getAttribute('title')).toBe('텔레그램은 700자 이상 긴 글에만 AI 요약이 있습니다.');
   });
 
   it('has no title attribute on other tabs or without the prop', () => {
