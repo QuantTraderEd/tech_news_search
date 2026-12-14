@@ -253,6 +253,7 @@ export default function App() {
               onResetFilters={handleResetFilters}
               minDate={stats?.date_range.min_date}
               maxDate={stats?.date_range.max_date}
+              sourceType={state.source_type}
             />
             <ActiveFilterChips state={state} stats={stats} onChange={handleFilterPatch} />
           </div>
