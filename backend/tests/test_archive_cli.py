@@ -124,7 +124,8 @@ def test_t36_upload_dry_run(env: CliEnv) -> None:
     assert env.run("upload", "--closed", "-n", *env.dirs) == 0
     out = env.output()
     assert "dry-run" in out and f"generation {GEN}" in out and "UTC 2026-12-11, 유예 5일" in out
-    assert "2026-12" not in out.split("끝난 달 기준")[1].split("dry-run")[0].replace("2026-12-11", "")
+    # The plan table lists exactly the closed months (no 2026-12); read the rows, not the line prefix (wall clock).
+    assert re.findall(r"(?<![\d-])(\d{4}-\d{2}) +(?:[\d,]+|-) +(?:[\d,]+|-) +(?:[\d,]+|-) +(?:\S+ MiB|-) ", out) == CLOSED
     assert re.search(r"2026-10 .*이미 보관됨, 건너뜀 \(part-5\.sqlite\.zst\)", out)
     assert len(re.findall(r"새로 올림$", out, re.M)) == 2
     assert _local_copies(env.out) == [f"2025-11/part-{GEN}.sqlite.zst", f"2026-11/part-{GEN}.sqlite.zst"]
