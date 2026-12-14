@@ -1194,3 +1194,206 @@ def test_release_db_handles_lets_the_real_vector_cache_drop_the_replaced_db(tmp_
     assert _deleted_links_to(inst.db_path) == []
     assert cache.get_index().size == 2  # gen 4 has 3 documents but still 2 vectors
     cache.close()
+
+
+# --- I3-2: collector AI summaries of long Telegram posts ---------------------------------------
+
+# Real collector outputs (tech_news_telegram, 2026-12-12 ~ 12-13), copied as strings.
+_TG_SUMMARY_A = (
+    "* TSMC, 내년 1분기 성숙 공정 가격 약 10% 인상 예정\n"
+    "* 리얼텍 등 IC 설계 업체들, 원가 상승 반영해 고객사 대상 공급가 인상 계획\n"
+    "* 한국 파운드리 생산 축소와 주문 이동으로 성숙 공정 수급이 빠듯해진 상황"
+)
+_TG_SUMMARY_B = (
+    "* 미국은 2028년까지 AI 데이터센터 건설 인력을 보유하고 있으나 특정 지역에는 숙련공이 부족\n"
+    "* 버지니아주는 2028년 11월 필요한 전기 기술자 1만 4000명 중 6300명을 외부에서 조달해야 하는 상황\n"
+    "* 빅테크는 인력 부족을 해결하기 위해 공장에서 설비를 미리 완성하는 모듈화 방식을 도입 중"
+)
+
+
+def _tg_long_msg(msg_id: int, text: str, **extra) -> dict:
+    msg = {
+        "id": msg_id,
+        "date": "2026-12-13T23:26:09+00:00",
+        "text": text,
+        "views": 6943,
+        "forwards": 53,
+        "url": f"https://t.me/bornlupin/{msg_id}",
+        "has_media": True,
+        "media_type": "web link",
+        "message_ids": [msg_id],
+        "photo_urls": [],
+    }
+    msg.update(extra)
+    return msg
+
+
+def _write_summary_sources(cfg, *, news_summary: str | None, tweet_summary: str | None) -> None:
+    cfg.mcp_local_data_dir.mkdir(parents=True, exist_ok=True)
+    news = {"title": "HBM4 수율 개선", "date": "2026-12-13", "url": "https://zdnet.co.kr/view/?no=777"}
+    if news_summary is not None:
+        news["summary"] = news_summary
+    (cfg.mcp_local_data_dir / "summarized_news.json").write_text(json.dumps([news], ensure_ascii=False), "utf-8")
+    tweet = {
+        "url": "https://x.com/semianalysis_/status/2128278467829441099",
+        "id": "2128278467829441099",
+        "created_at": "2026-12-13T00:01:42.000Z",
+        "text": "HBM4 yields are improving faster than expected.",
+        "translated_text": "HBM4 수율이 예상보다 빠르게 개선되고 있다.",
+        "title": "HBM4 수율 개선 속도",
+    }
+    if tweet_summary is not None:
+        tweet["summary"] = tweet_summary
+    (cfg.mcp_local_data_dir / "summarized_posts_agg.json").write_text(json.dumps([tweet], ensure_ascii=False), "utf-8")
+
+
+def _summaries(cfg) -> dict[str, str | None]:
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        return {
+            row["canonical_url"]: row["summary"]
+            for row in conn.execute("SELECT canonical_url, summary FROM contents ORDER BY canonical_url")
+        }
+
+
+def test_telegram_summary_follows_file_while_news_and_x_keep_existing_summary(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    long_text = "파운드리·IC 설계 단가 내년 1분기에도 인상… 반도체 시장 수요 여전\n\n가격 인상 동향"
+    dc_text = "美 AI 데이터센터 인력 부족 현황\n\n버지니아주 전기 기술자 수요"
+    short_text = "짧은 메모\n\nHBM 단신"
+    url_a, url_b, url_c = (f"https://t.me/bornlupin/{n}" for n in (21577, 21578, 21579))
+    url_news, url_x = "https://zdnet.co.kr/view/?no=777", "https://x.com/semianalysis_/status/2128278467829441099"
+
+    # 1) First load: summary string is stored, missing key / null stay NULL.
+    _write_local_telegram(
+        cfg,
+        "20261213",
+        "bornlupin",
+        [
+            _tg_long_msg(21577, long_text, summary=_TG_SUMMARY_A),
+            _tg_long_msg(21578, dc_text),  # no "summary" key (pre-summary collector file)
+            _tg_long_msg(21579, short_text, summary=None),
+        ],
+    )
+    _write_summary_sources(cfg, news_summary="* HBM4 수율이 개선됐습니다.", tweet_summary="* HBM4 수율 개선 가속.")
+    service = SyncService(cfg)
+    first = service.sync_local()
+    assert first.errors == []
+    assert first.inserted_count == 5
+    assert _summaries(cfg) == {
+        url_a: _TG_SUMMARY_A,
+        url_b: None,
+        url_c: None,
+        url_news: "* HBM4 수율이 개선됐습니다.",
+        url_x: "* HBM4 수율 개선 가속.",
+    }
+
+    # 2) Re-loading the same files (even forced) leaves every row unchanged.
+    again = service.sync_local(force=True)
+    assert again.errors == []
+    assert (again.inserted_count, again.updated_count, again.unchanged_count) == (0, 0, 5)
+
+    # 3) Summary changes overwrite (marker change "- " -> "* " style rewrite, newly summarized post).
+    #    News / X files without a summary keep the DB summary (unchanged rule).
+    rewritten_a = _TG_SUMMARY_A.replace("* ", "- ")
+    _write_local_telegram(
+        cfg,
+        "20261213",
+        "bornlupin",
+        [
+            _tg_long_msg(21577, long_text, summary=rewritten_a),
+            _tg_long_msg(21578, dc_text, summary=_TG_SUMMARY_B),
+            _tg_long_msg(21579, short_text, summary=None),
+        ],
+    )
+    changed = service.sync_local(scope="telegram")
+    assert changed.errors == []
+    assert (changed.updated_count, changed.unchanged_count) == (2, 1)
+    _write_summary_sources(cfg, news_summary=None, tweet_summary=None)
+    assert service.sync_local().errors == []
+    assert _summaries(cfg) == {
+        url_a: rewritten_a,
+        url_b: _TG_SUMMARY_B,
+        url_c: None,
+        url_news: "* HBM4 수율이 개선됐습니다.",
+        url_x: "* HBM4 수율 개선 가속.",
+    }
+
+    # 4) null / missing key in the file clears the Telegram summary (post edited, or shrank below 1,000 chars).
+    _write_local_telegram(
+        cfg,
+        "20261213",
+        "bornlupin",
+        [
+            _tg_long_msg(21577, long_text, summary=None),
+            _tg_long_msg(21578, dc_text),
+            _tg_long_msg(21579, short_text, summary="  "),
+        ],
+    )
+    cleared = service.sync_local(scope="telegram")
+    assert cleared.errors == []
+    assert (cleared.updated_count, cleared.unchanged_count) == (2, 1)
+    assert _summaries(cfg) == {
+        url_a: None,
+        url_b: None,
+        url_c: None,
+        url_news: "* HBM4 수율이 개선됐습니다.",
+        url_x: "* HBM4 수율 개선 가속.",
+    }
+
+
+def test_telegram_summaries_feed_has_summary_filter_fts_and_reembedding(tmp_path: Path) -> None:
+    from app.rag.embedder import GeminiEmbedder, compute_embedding_hash
+    from app.search.repository import SearchFilters, SearchRepository
+
+    cfg = replace(_make_settings(tmp_path), gemini_api_key=None, gemini_fallback_config_path=None, gemini_embedding_dim=8)
+    long_text = "파운드리·IC 설계 단가 내년 1분기에도 인상… 반도체 시장 수요 여전\n\n가격 인상 동향"
+    other_text = "美 AI 데이터센터 인력 부족 현황\n\n버지니아주 전기 기술자 수요"
+    _write_local_telegram(
+        cfg, "20261213", "bornlupin", [_tg_long_msg(21577, long_text), _tg_long_msg(21578, other_text)]
+    )
+    SyncService(cfg).sync_local()
+
+    calls = {"texts": 0}
+
+    def embed_fn(texts: list[str], task_type: str) -> list[list[float]]:
+        calls["texts"] += len(texts)
+        return [[1.0] + [0.0] * 7 for _ in texts]
+
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=embed_fn, sleep_fn=lambda _sec: None)
+    assert embedder.embed_pending(batch_size=10).embedded_count == 2
+
+    repo = SearchRepository(settings=cfg, cache_enabled=False)
+    assert repo.search(SearchFilters(source_type="telegram", has_summary=True))["total"] == 0
+    # "리얼텍" appears only in the summary, not in the post text.
+    assert repo.search(SearchFilters(q="리얼텍", source_type="telegram"))["total"] == 0
+
+    _write_local_telegram(
+        cfg,
+        "20261213",
+        "bornlupin",
+        [_tg_long_msg(21577, long_text, summary=_TG_SUMMARY_A), _tg_long_msg(21578, other_text)],
+    )
+    assert SyncService(cfg).sync_local().updated_count == 1
+
+    filtered = repo.search(SearchFilters(source_type="telegram", has_summary=True))
+    assert filtered["total"] == 1
+    item = filtered["items"][0]
+    assert item["url"] == "https://t.me/bornlupin/21577"
+    assert item["has_summary"] is True and item["summary"] == _TG_SUMMARY_A
+    hits = repo.search(SearchFilters(q="리얼텍", source_type="telegram"))
+    assert [hit["url"] for hit in hits["items"]] == ["https://t.me/bornlupin/21577"]
+
+    # The change-detection hash includes the summary, so exactly the summarized post is re-embedded once.
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        row = conn.execute("SELECT * FROM contents WHERE external_id = '21577'").fetchone()
+        stored = conn.execute(
+            "SELECT content_hash FROM content_embeddings WHERE content_id = ?", (row["id"],)
+        ).fetchone()[0]
+    body = {k: row[k] for k in ("title", "clean_content", "original_text")}
+    assert stored == compute_embedding_hash(**body, summary=None)
+    assert compute_embedding_hash(**body, summary=row["summary"]) != stored
+    texts_before = calls["texts"]
+    second = embedder.embed_pending(batch_size=10)
+    assert second.embedded_count == 1
+    assert calls["texts"] - texts_before == 1
+    assert embedder.embed_pending(batch_size=10).embedded_count == 0

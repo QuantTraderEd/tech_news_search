@@ -353,6 +353,8 @@ def normalize_archive_channel_messages(
         raw = dict(post.primary)
         raw["text"] = post.body
         raw["date"] = post.published_at.isoformat()  # type: ignore[union-attr]
+        # The joined body differs from the first message's text, so its AI summary does not apply.
+        raw.pop("summary", None)
         rec = normalize_telegram_message(raw, channel_name=channel_name, collected_ymd=collected_ymd)
         if rec is None:
             skipped += 1

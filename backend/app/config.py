@@ -361,6 +361,8 @@ class Settings:
     # I1 follow-up: extra head chars of excerpted prompt bodies (0 or disabled = fixed 1,100-char excerpt as before).
     rag_excerpt_head_extra_enabled: bool = True
     rag_excerpt_head_extra_chars: int = DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS
+    # I3-2: include the collector's AI summary line of Telegram references in RAG prompts (off = Telegram line omitted).
+    rag_telegram_summary_enabled: bool = True
     # F1-1: multi-turn follow-up questions (off = `conversation` is ignored) and the suggested-question chips.
     rag_followup_enabled: bool = DEFAULT_RAG_FOLLOWUP_ENABLED
     rag_followup_max_turns: int = DEFAULT_RAG_FOLLOWUP_MAX_TURNS
@@ -534,7 +536,7 @@ def _rag_chunk_settings() -> dict[str, bool | float]:
 
 
 def _rag_excerpt_settings() -> dict[str, bool | int]:
-    """I1 follow-up prompt excerpt knobs (see the block above Settings)."""
+    """I1 follow-up prompt excerpt knobs and the I3-2 Telegram summary line switch (see the block above Settings)."""
     env = os.environ.get
     extra = _parse_int(env("RAG_EXCERPT_HEAD_EXTRA_CHARS"), DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS)
     if not 0 <= extra <= MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS:
@@ -547,6 +549,9 @@ def _rag_excerpt_settings() -> dict[str, bool | int]:
             "RAG_EXCERPT_HEAD_EXTRA_ENABLED", env("RAG_EXCERPT_HEAD_EXTRA_ENABLED"), True
         ),
         "rag_excerpt_head_extra_chars": extra,
+        "rag_telegram_summary_enabled": _parse_bool(
+            "RAG_TELEGRAM_SUMMARY_ENABLED", env("RAG_TELEGRAM_SUMMARY_ENABLED"), True
+        ),
     }
 
 

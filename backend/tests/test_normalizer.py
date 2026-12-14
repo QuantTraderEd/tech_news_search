@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from app.ingestion.local_loader import classify_data_filename
 from app.ingestion.normalizer import (
     clean_news_content,
     clean_news_summary,
+    clean_telegram_summary,
     clean_tweet_title_or_summary,
     clean_tweet_translation,
     clean_zdnet_title,
@@ -702,3 +705,72 @@ def test_filename_classification_edge_cases() -> None:
     assert tele[6] == "Samsung_Global_AI_SW"
 
     assert classify_data_filename("login_error_page_0512.html", default_ymd="20261117") is None
+
+
+# Real collector output (tech_news_telegram, bornlupin #21577 on 2026-12-13): three "* " lines.
+TELEGRAM_SUMMARY_SAMPLE = (
+    "* TSMC, 내년 1분기 성숙 공정 가격 약 10% 인상 예정\n"
+    "* 리얼텍 등 IC 설계 업체들, 원가 상승 반영해 고객사 대상 공급가 인상 계획\n"
+    "* 한국 파운드리 생산 축소와 주문 이동으로 성숙 공정 수급이 빠듯해진 상황"
+)
+
+
+def _telegram_long_post(**extra: object) -> dict:
+    raw: dict = {
+        "id": 21577,
+        "date": "2026-12-13T23:26:09+00:00",
+        "text": "파운드리·IC 설계 단가 내년 1분기에도 인상… 반도체 시장 수요 여전\n\n가격 인상 동향 및 시장 의미",
+        "views": 6943,
+        "forwards": 53,
+        "url": "https://t.me/bornlupin/21577",
+        "has_media": True,
+        "media_type": "web link",
+        "message_ids": [21577],
+        "photo_urls": [],
+    }
+    raw.update(extra)
+    return raw
+
+
+def test_clean_telegram_summary_table() -> None:
+    # Missing / null / non-string values never raise and become None.
+    assert clean_telegram_summary(None) is None
+    for bad in (["* a", "* b"], 3, 1.5, True, {"text": "* a"}, b"* a"):
+        assert clean_telegram_summary(bad) is None
+    # Blank strings.
+    assert clean_telegram_summary("") is None
+    assert clean_telegram_summary("   \n\t ") is None
+    assert clean_telegram_summary("\xa0\xa0") is None
+    # API error placeholders (shared _is_api_error_text filter).
+    assert clean_telegram_summary("Error during API call.") is None
+    assert clean_telegram_summary("  Error during API call. 429 quota") is None
+    assert clean_telegram_summary("요약 실패: timeout") is None
+    # Valid summaries keep line markers and line breaks; only NBSP and outer whitespace change.
+    assert clean_telegram_summary(TELEGRAM_SUMMARY_SAMPLE) == TELEGRAM_SUMMARY_SAMPLE
+    assert clean_telegram_summary(f"\n  {TELEGRAM_SUMMARY_SAMPLE}  \n") == TELEGRAM_SUMMARY_SAMPLE
+    assert clean_telegram_summary("* 첫\xa0줄\n- 둘째 줄\n\n3. 셋째 줄 ") == "* 첫 줄\n- 둘째 줄\n\n3. 셋째 줄"
+    # No line-count / format validation.
+    assert clean_telegram_summary("한 줄짜리 요약") == "한 줄짜리 요약"
+    # Matches clean_news_summary for string input.
+    for value in ("", " x ", "Error during API call.", TELEGRAM_SUMMARY_SAMPLE):
+        assert clean_telegram_summary(value) == clean_news_summary(value)
+
+
+def test_normalize_telegram_message_passes_collector_summary() -> None:
+    with_summary = normalize_telegram_message(
+        _telegram_long_post(summary=TELEGRAM_SUMMARY_SAMPLE), channel_name="bornlupin", collected_ymd="20261213"
+    )
+    assert with_summary is not None
+    assert with_summary.summary == TELEGRAM_SUMMARY_SAMPLE
+
+    missing = normalize_telegram_message(_telegram_long_post(), channel_name="bornlupin", collected_ymd="20261213")
+    null = normalize_telegram_message(
+        _telegram_long_post(summary=None), channel_name="bornlupin", collected_ymd="20261213"
+    )
+    broken = normalize_telegram_message(
+        _telegram_long_post(summary=["* a"]), channel_name="bornlupin", collected_ymd="20261213"
+    )
+    assert missing is not None and null is not None and broken is not None
+    assert missing.summary is None and null.summary is None and broken.summary is None
+    # The summary is the only field that differs; everything else matches the summary-less record.
+    assert replace(with_summary, summary=None) == missing == null == broken

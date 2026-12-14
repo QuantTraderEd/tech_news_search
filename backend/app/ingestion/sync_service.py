@@ -576,6 +576,8 @@ def _upsert_content(
             merged_title = rec.title
         if rec.url:
             merged_url = rec.url
+        # The collector's AI summary follows the file as-is: a missing/null value clears a stale summary.
+        merged_summary = rec.summary
 
     merged_categories_json = json.dumps(merged_categories, ensure_ascii=False)
     merged_images_json = json.dumps(merged_images, ensure_ascii=False)

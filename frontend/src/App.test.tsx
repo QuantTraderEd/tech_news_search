@@ -127,4 +127,16 @@ describe('App mode tabs', () => {
     expect(modeTab(/키워드 검색/).getAttribute('aria-selected')).toBe('true');
     expect(searchInput().value).toBe('HBM');
   });
+
+  it('passes the source tab to the summary toggle hint (I3-2)', () => {
+    window.history.replaceState(null, '', '/?source_type=telegram');
+    const { unmount } = render(<App />);
+    const toggle = () => screen.getByRole('switch', { name: /AI 요약 있는 항목만/ });
+    expect(toggle().getAttribute('title')).toBe('텔레그램은 1,000자 이상 긴 글에만 AI 요약이 있습니다.');
+    unmount();
+
+    window.history.replaceState(null, '', '/?source_type=news');
+    render(<App />);
+    expect(toggle().hasAttribute('title')).toBe(false);
+  });
 });

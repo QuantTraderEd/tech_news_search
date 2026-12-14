@@ -25,6 +25,10 @@ export const RAG_QUICK_CHIPS: readonly string[] = [
   '엔비디아 HBM 공급망 및 패키징 동향',
 ];
 
+/** I3-2: note under the Telegram AI summary (card + detail) and the summary-filter hint on the Telegram tab. */
+export const TELEGRAM_SUMMARY_NOTE = 'AI가 긴 글을 줄인 요약입니다. 수치와 출처는 원문에서 확인하세요.';
+export const TELEGRAM_SUMMARY_FILTER_HINT = '텔레그램은 1,000자 이상 긴 글에만 AI 요약이 있습니다.';
+
 export interface SourceTypeMeta {
   tabLabel: string;
   shortLabel: string;
