@@ -1318,7 +1318,7 @@ def test_telegram_summary_follows_file_while_news_and_x_keep_existing_summary(tm
         url_x: "* HBM4 수율 개선 가속.",
     }
 
-    # 4) null / missing key in the file clears the Telegram summary (post edited, or shrank below 1,000 chars).
+    # 4) null / missing key in the file clears the Telegram summary (post edited, or shrank below the collector threshold).
     _write_local_telegram(
         cfg,
         "20261213",
