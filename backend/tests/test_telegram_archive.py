@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -199,6 +200,50 @@ def test_normalize_archive_titles_follow_emoji_tag_colon_and_date_line_rules() -
         "2": "[메리츠증권 전기전자/IT부품 양승수] 삼성전기(009150): 길어지는 이익의 활주로",
         "3": "[메리츠 투자전략 황수욱] 하반기 전략",  # pictograph dropped, bare date line skipped
     }
+
+
+def test_normalize_archive_drops_summary_of_dated_posts_but_keeps_regular_post_summary() -> None:
+    """A dated archive post's body is joined from chunks, so the first message's summary must not be reused."""
+    archive_summary = (
+        "* 천지닝 상하이 전 당서기가 AI 정책 노선 갈등과 부패 혐의로 조사받고 실각\n"
+        "* 중앙정부의 통제 전략과 달리 외국 자본 유치와 서방 교류를 추진한 상하이 AI 노선이 충돌 원인\n"
+        "* 조사로 인해 미니맥스, 메타엑스, 비런테크놀로지 주가 급락 및 스텝펀 IPO 지연 발생"
+    )
+    regular_summary = (
+        "* 글로벌 중앙은행들은 매파적 기조를 유지하며 높은 금리를 고수할 전망\n"
+        "* 이번 주 일본은행은 25bp 금리 인상이 확실시되며 내년 추가 인상 예상\n"
+        "* 엔화는 달러당 161.5엔으로 외환시장 개입 가능성이 높아지는 상황"
+    )
+    payload = _archive_payload()
+    by_msg_id = {raw["id"]: raw for raw in payload}
+    by_msg_id[101]["summary"] = archive_summary  # primary of a dated post with a continuation chunk
+    by_msg_id[103]["summary"] = archive_summary  # the continuation chunk itself
+    by_msg_id[107]["summary"] = archive_summary  # single-message dated post
+    by_msg_id[200]["summary"] = regular_summary  # regular (non-archive) post
+    before = json.loads(json.dumps(payload, ensure_ascii=False))
+
+    records, skipped = normalize_archive_channel_messages(
+        payload, channel_name="aethersemiconductor", collected_ymd="20261106", anchors=_ANCHORS
+    )
+    assert skipped == 2
+    summaries = {rec.external_id: rec.summary for rec in records}
+    assert summaries == {
+        "101": None,
+        "105": None,
+        "106": None,
+        "107": None,
+        "108": None,
+        "109": None,
+        "200": regular_summary,
+    }
+    # The input messages are not mutated (normalization works on a copy of post.primary).
+    assert payload == before
+
+    # Apart from the summary, every record equals the one normalized without any summary keys.
+    baseline, _ = normalize_archive_channel_messages(
+        _archive_payload(), channel_name="aethersemiconductor", collected_ymd="20261106", anchors=_ANCHORS
+    )
+    assert [replace(rec, summary=None) for rec in records] == baseline
 
 
 def test_match_archive_anchors_uses_kst_dates_priority_and_chronological_order() -> None:

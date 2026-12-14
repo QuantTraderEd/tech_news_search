@@ -404,6 +404,18 @@ def clean_news_summary(raw_summary: str | None) -> str | None:
     return cleaned or None
 
 
+def clean_telegram_summary(raw_summary: Any) -> str | None:
+    """Clean the collector's AI summary of a long Telegram post.
+
+    Non-string values, blank strings, and API error placeholders become None. Otherwise only
+    non-breaking spaces are replaced and surrounding whitespace is stripped; line markers
+    (``* ``) and line breaks are kept as-is.
+    """
+    if not isinstance(raw_summary, str):
+        return None
+    return clean_news_summary(raw_summary)
+
+
 def clean_tweet_translation(raw_text: str | None) -> str | None:
     """Strip Gemini translation preambles, [중복] tags, and invalid error placeholders."""
     if _is_api_error_text(raw_text):
@@ -938,7 +950,7 @@ def normalize_telegram_message(
         published_date=published_date,
         published_at=published_at,
         title=title,
-        summary=None,
+        summary=clean_telegram_summary(raw.get("summary")),
         clean_content=text,
         original_text="",
         image_urls=[],
