@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import time
@@ -30,6 +31,7 @@ from app.rag.followup import (
     MODE_SEARCH,
     SUGGEST_SYSTEM,
     ConversationInput,
+    RenderBlock,
     build_followup_user_prompt,
     build_suggest_prompt,
     carried_candidates,
@@ -283,12 +285,18 @@ def extract_cited_indices(
     return cited
 
 
-def _render_doc_block(number: int, doc: RetrievedDoc, matcher: KeywordMatcher, head_extra: int) -> tuple[str, bool]:
-    """One numbered reference block of the prompt; returns (text, whether the body or original was excerpted)."""
+def _render_doc_block(
+    number: int, doc: RetrievedDoc, matcher: KeywordMatcher, head_extra: int, *, telegram_summary: bool = True
+) -> tuple[str, bool]:
+    """One numbered reference block of the prompt; returns (text, whether the body or original was excerpted).
+
+    ``telegram_summary=False`` (``RAG_TELEGRAM_SUMMARY_ENABLED=false``, I3-2) omits only the ``AI 요약`` line of
+    Telegram documents; news / X summaries are always kept.
+    """
     lines = [
         f"[{number}] 출처: {doc.source_label} ({doc.source_type}) | 발행일: {doc.published_date} | 제목: {doc.title}",
     ]
-    if doc.summary and doc.summary.strip():
+    if doc.summary and doc.summary.strip() and (telegram_summary or doc.source_type != "telegram"):
         lines.append(f"AI 요약: {doc.summary.strip()}")
     chunk = doc.matched_chunk
     if chunk is not None:
@@ -312,7 +320,12 @@ def _render_doc_block(number: int, doc: RetrievedDoc, matcher: KeywordMatcher, h
 
 
 def _build_user_prompt(
-    question: str, docs: list[RetrievedDoc], keywords: Sequence[str] = (), *, head_extra: int = 0
+    question: str,
+    docs: list[RetrievedDoc],
+    keywords: Sequence[str] = (),
+    *,
+    head_extra: int = 0,
+    telegram_summary: bool = True,
 ) -> str:
     """Render the numbered reference list; long bodies become query-focused excerpts of ``keywords`` (I1-1).
 
@@ -321,12 +334,13 @@ def _build_user_prompt(
     (``matched_chunk``, I1-1 phase 2) shows that chunk after its head instead of the keyword window.
     ``head_extra`` lets the head of an excerpted body run on toward its window by up to that many chars (I1 follow-up);
     bodies that are not excerpted, and every body when it is 0, render as before.
+    ``telegram_summary=False`` drops the ``AI 요약`` line of Telegram documents only (I3-2).
     """
     matcher = KeywordMatcher.from_keywords(keywords)
     doc_blocks: list[str] = []
     any_excerpted = False
     for idx, doc in enumerate(docs, start=1):
-        block, excerpted = _render_doc_block(idx, doc, matcher, head_extra)
+        block, excerpted = _render_doc_block(idx, doc, matcher, head_extra, telegram_summary=telegram_summary)
         any_excerpted = any_excerpted or excerpted
         doc_blocks.append(block)
 
@@ -407,7 +421,9 @@ class RagService:
         """Prompt shared by the JSON and streaming paths (excerpt head extension per ``RAG_EXCERPT_HEAD_EXTRA_*``)."""
         settings = self.settings
         head_extra = settings.rag_excerpt_head_extra_chars if settings.rag_excerpt_head_extra_enabled else 0
-        return _build_user_prompt(question, docs, keywords, head_extra=head_extra)
+        return _build_user_prompt(
+            question, docs, keywords, head_extra=head_extra, telegram_summary=settings.rag_telegram_summary_enabled
+        )
 
     def _get_client(self) -> Any:
         if self._genai_client is None:
@@ -697,6 +713,10 @@ class RagService:
         settings = self.settings
         return settings.rag_excerpt_head_extra_chars if settings.rag_excerpt_head_extra_enabled else 0
 
+    def _doc_block_renderer(self) -> RenderBlock:
+        """Reference block renderer of the follow-up prompt, with the same Telegram summary switch as the first turn."""
+        return functools.partial(_render_doc_block, telegram_summary=self.settings.rag_telegram_summary_enabled)
+
     def _plan_turn(
         self,
         question: str,
@@ -754,7 +774,7 @@ class RagService:
         numbers = prompt_set.numbers
         user_prompt, history_chars = (
             build_followup_user_prompt(
-                question, turns, numbered_docs, expanded_keywords, self._head_extra(), mode, _render_doc_block
+                question, turns, numbered_docs, expanded_keywords, self._head_extra(), mode, self._doc_block_renderer()
             )
             if docs
             else ("", 0)
