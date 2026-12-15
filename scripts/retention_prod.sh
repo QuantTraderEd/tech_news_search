@@ -36,10 +36,18 @@ usage() {
   -y, --yes              확인 질문 없이 실행 (비대화식 실행 시 필요)
       --floor DATE       하한일 직접 지정 YYYY-MM-01 (보관 기간으로 계산한 하한일보다 늦을 수 없음, 단계적 롤링용)
       --max-months N     실행 호출 한 번에 처리할 달 수, 1~24 (기본: 서버 기본 12)
-      --upload-snapshot  바뀐 것이 없어도 스냅샷을 올림 (지난 롤링의 스냅샷 업로드가 실패했을 때)
+      --upload-snapshot  첫 실행 요청에 force_snapshot_upload=true 를 보내 스냅샷을 꼭 올림. 미리보기가 할 일 없음
+                         (noop)이어도 확인 뒤 실행 요청을 보내 현재 인스턴스 DB 를 스냅샷으로 올림 (지난 롤링이
+                         삭제를 커밋한 뒤 스냅샷 업로드·FTS 정리에 실패해 멈췄을 때의 복구). 올리지 못하면 종료 1.
+                         -n 과 함께면 요청을 보내지 않고 무엇을 할지만 알림
   -h, --help             도움말
 
-종료 코드: 0 완료·미리보기·할 일 없음·취소, 1 달 처리 중 멈춤(stopped), 2 인자·환경 오류, 3 API 호출 실패
+종료 코드:
+  0  완료·미리보기·할 일 없음·취소 (--upload-snapshot 이면 스냅샷 업로드까지 성공)
+  1  실행 응답이 200 stopped: 앞 달을 처리(커밋)한 뒤 다음 달에서 멈춤, 또는 삭제 뒤 스냅샷 업로드·FTS 정리 실패
+     (처리한 달은 유지). --upload-snapshot 의 스냅샷이 올라가지 않음, 실행 호출 MAX_ROUNDS 회 초과도 1
+  2  인자·환경 오류
+  3  API 요청 실패 (HTTP 오류·연결 실패. 첫 달에서 멈춰 아무것도 지우지 않은 경우(500/502/409)도 여기. 응답의 detail 을 보여 줌)
 
 환경변수 (모두 선택):
   PROD_API_URL                  운영 API 주소 (기본: gcloud run services describe 로 조회)
@@ -53,6 +61,7 @@ usage() {
   ${SCRIPT_NAME} -n
   ${SCRIPT_NAME} --floor 2025-12-01
   ${SCRIPT_NAME} -y --max-months 3
+  ${SCRIPT_NAME} --upload-snapshot -y     # 지난 실행이 스냅샷 업로드·FTS 정리에서 멈췄을 때
 EOF
 }
 
@@ -234,6 +243,18 @@ print_result() {
     ' "${RESP_FILE}"
 }
 
+# stopped 응답(RESP_FILE)의 단계에 맞는 안내 한 줄
+stopped_hint() {
+    case "$(jq -r '.stopped.step // ""' "${RESP_FILE}")" in
+        snapshot_upload | fts_optimize)
+            echo "삭제·하한일은 커밋됐지만 이번 호출은 GCS 스냅샷을 올리지 못했습니다. ${SCRIPT_NAME} --upload-snapshot 으로 올리세요 (그 전에 인스턴스가 다시 시작하면 롤링 전 스냅샷으로 돌아감)."
+            ;;
+        *)
+            echo "달 처리 중 멈췄습니다. 원인을 확인한 뒤 다시 실행하세요 (앞서 처리한 달은 유지됨)."
+            ;;
+    esac
+}
+
 confirm() {
     ${ASSUME_YES} && return 0
     [[ -t 0 ]] || die "비대화식 실행에는 -y/--yes 가 필요합니다."
@@ -256,15 +277,34 @@ preview() {
 
 rc=0
 preview || rc=$?
+# 할 일 없음(noop)이어도 --upload-snapshot 이면 force_snapshot_upload=true 실행 요청 한 번으로 스냅샷만 올린다
+# (지난 롤링의 스냅샷 업로드·FTS 정리가 실패해 GCS 스냅샷이 롤링 전 그대로일 때의 복구 경로).
+UPLOAD_ONLY=false
 if [[ ${rc} -eq 10 ]]; then
-    echo "할 일 없음: 지울 글이 없고 하한일도 그대로입니다."
-    exit 0
+    if ! ${FORCE_UPLOAD}; then
+        echo "할 일 없음: 지울 글이 없고 하한일도 그대로입니다."
+        exit 0
+    fi
+    UPLOAD_ONLY=true
+    echo "지울 글이 없고 하한일도 그대로입니다. --upload-snapshot: 현재 인스턴스 DB 를 GCS 스냅샷으로 올립니다."
 fi
 if ${DRY_RUN}; then
-    echo "(dry-run: 미리보기만 받았습니다. 운영 DB·보관 객체는 바뀌지 않았습니다)"
+    if ${UPLOAD_ONLY}; then
+        echo "(dry-run: 요청을 보내지 않았습니다. -n 없이 실행하면 현재 인스턴스 DB 를 스냅샷으로 올립니다 (force_snapshot_upload=true))"
+    else
+        if ${FORCE_UPLOAD}; then
+            echo "(--upload-snapshot: 실행하면 첫 실행 요청에 force_snapshot_upload=true 를 보냅니다)"
+        fi
+        echo "(dry-run: 미리보기만 받았습니다. 운영 DB·보관 객체는 바뀌지 않았습니다)"
+    fi
     exit 0
 fi
-if ! confirm "위 글을 보관 객체로 확인한 뒤 운영 DB에서 지웁니다. 계속할까요?"; then
+if ${UPLOAD_ONLY}; then
+    question="지울 글 없이 현재 인스턴스 DB 를 GCS 스냅샷으로 올립니다 (force_snapshot_upload=true). 계속할까요?"
+else
+    question="위 글을 보관 객체로 확인한 뒤 운영 DB에서 지웁니다. 계속할까요?"
+fi
+if ! confirm "${question}"; then
     echo "취소했습니다."
     exit 0
 fi
@@ -275,16 +315,23 @@ while :; do
     round=$((round + 1))
     expected_floor="$(jq -r '.floor_after' "${PREVIEW_FILE}")"
     expected_rows="$(jq -r '.total_rows' "${PREVIEW_FILE}")"
-    log "[실행 ${round}] 하한일 ${expected_floor} · ${expected_rows}건"
+    suffix=""
+    ${force} && suffix=" · force_snapshot_upload=true"
+    log "[실행 ${round}] 하한일 ${expected_floor} · ${expected_rows}건${suffix}"
     if ! call_roll "$(request_body false "${expected_floor}" "${expected_rows}" "${force}")"; then
         warn "실행 요청이 실패했습니다. 다시 실행하면 미리보기부터 이어서 처리합니다 (지운 달은 모두 검증된 보관 객체에 있음)."
         exit 3
     fi
+    sent_force="${force}"
     force=false
     print_result
     status="$(jq -r '.status' "${RESP_FILE}")"
     if [[ "${status}" == "stopped" ]]; then
-        warn "달 처리 중 멈췄습니다. 원인을 확인한 뒤 다시 실행하세요 (앞서 처리한 달은 유지됨)."
+        warn "$(stopped_hint)"
+        exit 1
+    fi
+    if ${sent_force} && [[ "$(jq -r '.snapshot_action // ""' "${RESP_FILE}")" != "uploaded" ]]; then
+        warn "--upload-snapshot: 스냅샷을 올리지 못했습니다 (snapshot_action: $(jq -r '.snapshot_action // "없음"' "${RESP_FILE}"))."
         exit 1
     fi
     [[ "$(jq -r '.has_more_months' "${RESP_FILE}")" == "true" ]] || break
