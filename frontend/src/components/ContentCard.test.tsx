@@ -1,0 +1,96 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+
+import type { SearchItem } from '../types/search';
+import { TELEGRAM_SUMMARY_NOTE } from '../utils/sources';
+import { ContentCard } from './ContentCard';
+
+// Real collector output (tech_news_telegram, bornlupin #21577 on 2026-12-13).
+const TELEGRAM_SUMMARY =
+  '* TSMC, 내년 1분기 성숙 공정 가격 약 10% 인상 예정\n' +
+  '* 리얼텍 등 IC 설계 업체들, 원가 상승 반영해 고객사 대상 공급가 인상 계획\n' +
+  '* 한국 파운드리 생산 축소와 주문 이동으로 성숙 공정 수급이 빠듯해진 상황';
+
+function item(patch: Partial<SearchItem> = {}): SearchItem {
+  return {
+    id: 21577,
+    source_type: 'telegram',
+    source: 'bornlupin',
+    source_label: '@bornlupin',
+    source_group: 'telegram',
+    categories: [],
+    author: '@bornlupin',
+    published_date: '2026-12-13',
+    published_at: '2026-12-13T23:26:09+00:00',
+    title: '파운드리·IC 설계 단가 내년 1분기에도 인상… 반도체 시장 수요 여전',
+    url: 'https://t.me/bornlupin/21577',
+    snippet: '가격 인상 동향 및 시장 의미',
+    has_summary: true,
+    summary: TELEGRAM_SUMMARY,
+    image_count: 0,
+    metadata: { views: 6943, forwards: 53, has_media: true, media_type: 'web link' },
+    ...patch,
+  };
+}
+
+const NEWS_ITEM: Partial<SearchItem> = {
+  id: 7,
+  source_type: 'news',
+  source: 'thelec',
+  source_label: '디일렉',
+  source_group: 'media',
+  categories: ['반도체'],
+  author: '이기종',
+  title: 'HBM4 수율 개선',
+  url: 'https://www.thelec.kr/news/articleView.html?idxno=7',
+  summary: '- HBM4 수율이 개선됐습니다.\n- 고객 인증이 진행 중입니다.\n- 내년 양산 예정입니다.',
+  metadata: {},
+};
+
+function renderCard(data: SearchItem) {
+  return render(<ContentCard item={data} terms={[]} onOpenDetail={vi.fn()} />);
+}
+
+describe('ContentCard Telegram AI summary (I3-2)', () => {
+  it('shows the badge and a collapsed summary button, then the three lines and the note when expanded', () => {
+    renderCard(item());
+    expect(screen.getByText('AI 요약')).toBeTruthy();
+    const toggle = screen.getByRole('button', { name: /AI 3줄 요약/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    // Collapsed by default, like news / X.
+    expect(screen.queryByText('TSMC, 내년 1분기 성숙 공정 가격 약 10% 인상 예정')).toBeNull();
+    expect(screen.queryByText(TELEGRAM_SUMMARY_NOTE)).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const lines = screen.getAllByRole('listitem').map((li) => li.textContent);
+    expect(lines).toEqual([
+      'TSMC, 내년 1분기 성숙 공정 가격 약 10% 인상 예정',
+      '리얼텍 등 IC 설계 업체들, 원가 상승 반영해 고객사 대상 공급가 인상 계획',
+      '한국 파운드리 생산 축소와 주문 이동으로 성숙 공정 수급이 빠듯해진 상황',
+    ]);
+    const note = screen.getByText(TELEGRAM_SUMMARY_NOTE);
+    expect(note.textContent).toBe('AI가 긴 글을 줄인 요약입니다. 수치와 출처는 원문에서 확인하세요.');
+    // The note sits below the summary lines inside the expanded box.
+    const list = screen.getByRole('list');
+    expect(note.parentElement).toBe(list.parentElement);
+    expect(list.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('renders no badge, button or note for a Telegram post without a summary', () => {
+    const { container } = renderCard(item({ has_summary: false, summary: null }));
+    expect(screen.queryByText('AI 요약')).toBeNull();
+    expect(screen.queryByRole('button', { name: /AI 3줄 요약/ })).toBeNull();
+    expect(container.textContent).not.toContain(TELEGRAM_SUMMARY_NOTE);
+  });
+
+  it('never adds the note to news or X summaries', () => {
+    for (const patch of [NEWS_ITEM, { ...NEWS_ITEM, source_type: 'twitter' as const, source: 'semianalysis_' }]) {
+      const { container, unmount } = renderCard(item(patch));
+      fireEvent.click(screen.getByRole('button', { name: /AI 3줄 요약/ }));
+      expect(screen.getAllByRole('listitem')).toHaveLength(3);
+      expect(container.textContent).not.toContain(TELEGRAM_SUMMARY_NOTE);
+      unmount();
+    }
+  });
+});

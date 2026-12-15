@@ -31,7 +31,7 @@
 | --- | --- | --- |
 | 뉴스 | `~/tech_news_summary_mcp` (자동 배치) | ZDNet Korea · 디일렉 · 전자신문 **3개 매체**, 10개 섹션 원문 + AI 3줄 요약 |
 | X(트위터) | `~/tech_news_summary_mcp` (자동 배치) | 반도체·AI 애널리스트/인플루언서 **28개 계정**(1차 16 + 2차 12) 원문 + 한국어 번역·요약 |
-| 텔레그램 | `~/tech_news_telegram` (수동·비정기 실행) | 테크·반도체·해외증시 리서치 **16개 채널** 메시지 전문 + 조회수·공유수 |
+| 텔레그램 | `~/tech_news_telegram` (수동·비정기 실행) | 테크·반도체·해외증시 리서치 **16개 채널** 메시지 전문 + 조회수·공유수 + 700자 이상 긴 글의 AI 3줄 요약(수집기가 만든 `summary`) |
 
 **핵심 특징**
 
@@ -456,6 +456,8 @@ curl -X POST localhost:8080/api/v1/sync -H 'Content-Type: application/json' \
 `POST /api/v1/rag/ask` 요청 필드: `question`(1~500자), 검색과 같은 출처·기간 필터, `top_k`(1~25, 기본 12), `stream`. 비스트리밍 응답은 `answer`, `references[]`(`ref_index`, `cited`, `title`, `url`, `source_label`, `published_date`, `relevant_text` …), `expanded_keywords`, `model`, `elapsed_ms`를 반환합니다. Gemini 키가 없으면 `503`(SSE는 `error` 이벤트)을 반환합니다.
 
 **후속 질문(멀티턴)**: 요청에 `conversation`을 붙이면 앞 답변의 근거 번호를 이어 쓰는 후속 질문이 됩니다. 서버는 대화를 저장하지 않으므로 클라이언트가 매번 `turns[]`(앞 턴의 `question`, `answer` 앞부분, 그 턴에 보인 `ref_indices`, 인용한 `cited`), 번호표 `references[]`(`{"ref_index", "id"}`, 지금까지 화면에 나간 번호 → 문서 ID), `mode`(`auto`·`reanalyze`·`search`), `suggest`를 보냅니다. 첫 질문은 `{"turns": []}`로 보냅니다. 한 번 나간 번호는 대화 끝까지 같은 문서를 가리키고, 새로 찾은 문서는 번호표 최대값 다음 번호를 받습니다. 제목·URL·발췌는 항상 서버 DB 값입니다. 응답은 `references` 이벤트(JSON 응답은 본문)에 `conversation` 메아리(`turn`, 실제 `mode`·`mode_reason`, 이번 턴 `ref_indices`, `new_ref_indices`, `missing_ref_indices`, `dropped_ref_indices`, `max_turns`, `suggest`)를 싣고, `done` 뒤에 추천 후속 질문 `suggestions` 이벤트(`{"questions": [...]}`, 최대 3개, JSON은 `suggested_questions`)를 보냅니다. `conversation`이 없는 요청은 이전과 똑같이 동작합니다. 설정: `RAG_FOLLOWUP_ENABLED`(기본 `true`, `false`면 `conversation`을 무시), `RAG_FOLLOWUP_MAX_TURNS`(첫 질문 포함 턴 한도, 기본 5, 2~8), `RAG_FOLLOWUP_MAX_DOCS`(후속 턴 근거 문서 상한, 기본 20, 12~40), `RAG_FOLLOWUP_SUGGESTIONS_ENABLED`(추천 질문 생성, 기본 `true`, 켜면 `conversation`이 있는 답변마다 작은 생성 호출 1회가 더해짐).
+
+**텔레그램 AI 요약(I3-2)**: 수집 JSON의 `summary`(URL을 뺀 본문 700자 이상 글의 3줄 요약)를 뉴스·X 요약과 같은 `summary` 컬럼에 저장합니다. 텔레그램은 파일 값을 그대로 따르므로 파일의 `summary`가 `null`이거나 없으면 DB 요약도 지워집니다(뉴스·X는 파일에 요약이 없으면 기존 값 유지). 날짜를 복원하는 아카이브 글은 요약을 쓰지 않습니다. 요약은 카드·상세 화면, `AI 요약 있는 항목만` 필터, 키워드 검색, 임베딩에 들어가고, RAG 프롬프트에는 텔레그램 근거에도 `AI 요약:` 줄이 붙습니다. `RAG_TELEGRAM_SUMMARY_ENABLED=false`(기본 `true`)면 텔레그램 근거의 그 줄만 빠집니다(화면·검색은 그대로).
 
 ---
 

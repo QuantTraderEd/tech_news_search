@@ -1,36 +1,39 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
-import { DateAndSortBar, type DateAndSortBarProps } from './DateAndSortBar';
+import type { SourceTypeFilter } from '../types/search';
+import { DateAndSortBar } from './DateAndSortBar';
 
-function renderBar(overrides: Partial<DateAndSortBarProps> = {}) {
-  const props: DateAndSortBarProps = {
-    mode: 'search',
-    dateFrom: '2026-01-05',
-    dateTo: '2026-01-20', // a custom range: the date inputs are shown
-    sort: null,
-    hasQuery: false,
-    hasSummary: false,
-    onChange: vi.fn(),
-    activeFilterCount: 0,
-    onResetFilters: vi.fn(),
-    minDate: '2025-12-02',
-    maxDate: '2026-12-10',
-    ...overrides,
-  };
-  render(<DateAndSortBar {...props} />);
+function renderBar(sourceType?: SourceTypeFilter) {
+  return render(
+    <DateAndSortBar
+      mode="search"
+      dateFrom=""
+      dateTo=""
+      sort={null}
+      hasQuery={false}
+      hasSummary={false}
+      onChange={vi.fn()}
+      activeFilterCount={0}
+      onResetFilters={vi.fn()}
+      sourceType={sourceType}
+    />,
+  );
 }
 
-describe('DateAndSortBar — retention floor (I5-6)', () => {
-  it('explains the floor on the start date input', () => {
-    renderBar({ retention: { floor_date: '2025-12-01', retention_months: 12 } });
-    const start = screen.getByLabelText('시작일');
-    expect(start.getAttribute('title')).toBe('2025-12-01 이전 글은 검색할 수 없습니다 (최근 12개월 보관)');
-    expect(start.getAttribute('min')).toBe('2025-12-02'); // the minimum stays the data's min_date
+const summaryToggle = () => screen.getByRole('switch', { name: /AI 요약 있는 항목만/ });
+
+describe('DateAndSortBar summary toggle hint (I3-2)', () => {
+  it('explains on the Telegram tab that only long posts have AI summaries', () => {
+    renderBar('telegram');
+    expect(summaryToggle().getAttribute('title')).toBe('텔레그램은 700자 이상 긴 글에만 AI 요약이 있습니다.');
   });
 
-  it('has no title without a floor', () => {
-    renderBar({ retention: null });
-    expect(screen.getByLabelText('시작일').hasAttribute('title')).toBe(false);
+  it('has no title attribute on other tabs or without the prop', () => {
+    for (const sourceType of ['all', 'news', 'twitter', undefined] as const) {
+      const { unmount } = renderBar(sourceType);
+      expect(summaryToggle().hasAttribute('title')).toBe(false);
+      unmount();
+    }
   });
 });

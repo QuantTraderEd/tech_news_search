@@ -2,8 +2,9 @@ import { ArrowUpDown, CalendarDays, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 
 import type { AppMode, SearchState } from '../hooks/useSearchState';
-import type { RetentionInfo, SortOrder } from '../types/search';
+import type { RetentionInfo, SortOrder, SourceTypeFilter } from '../types/search';
 import { DATE_PRESETS, detectDatePreset, getPresetRange, isValidIsoDate, type DatePresetKey } from '../utils/date';
+import { TELEGRAM_SUMMARY_FILTER_HINT } from '../utils/sources';
 import { Chip } from './Chip';
 
 type DateSortPatch = Partial<Pick<SearchState, 'date_from' | 'date_to' | 'sort' | 'has_summary'>>;
@@ -23,6 +24,8 @@ export interface DateAndSortBarProps {
   /** Data date bounds for the custom date pickers. */
   minDate?: string | null;
   maxDate?: string | null;
+  /** Current source tab; the Telegram tab explains on the summary toggle that only long posts have AI summaries. */
+  sourceType?: SourceTypeFilter;
   /** Retention floor (I5-6): explains on the start date why earlier dates have no documents. */
   retention?: RetentionInfo | null;
 }
@@ -47,6 +50,7 @@ export function DateAndSortBar({
   onResetFilters,
   minDate,
   maxDate,
+  sourceType,
   retention,
 }: DateAndSortBarProps) {
   const detected = detectDatePreset(dateFrom, dateTo);
@@ -157,6 +161,7 @@ export function DateAndSortBar({
             type="button"
             role="switch"
             aria-checked={hasSummary}
+            title={sourceType === 'telegram' ? TELEGRAM_SUMMARY_FILTER_HINT : undefined}
             onClick={() => onChange({ has_summary: !hasSummary })}
             className={`inline-flex h-8 items-center gap-2 rounded-lg border px-2.5 text-[13px] font-medium transition ${
               hasSummary ? 'border-violet-200 bg-violet-50 text-violet-700' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'

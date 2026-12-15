@@ -3,7 +3,7 @@ import { memo, useState } from 'react';
 
 import { readTelegramMetadata, type SearchItem } from '../types/search';
 import { formatDateTime, formatNumber, splitSummaryLines } from '../utils/format';
-import { sourceAccentClass, telegramMediaLabel, twitterGroupLabel } from '../utils/sources';
+import { TELEGRAM_SUMMARY_NOTE, sourceAccentClass, telegramMediaLabel, twitterGroupLabel } from '../utils/sources';
 import { safeExternalUrl } from '../utils/url';
 import { HighlightText } from './HighlightText';
 import { SourceBadge } from './SourceBadge';
@@ -110,6 +110,7 @@ function ContentCardImpl({ item, terms, onOpenDetail }: ContentCardProps) {
               </li>
             ))}
           </ul>
+          {item.source_type === 'telegram' && <p className="mt-1.5 text-xs text-slate-500">{TELEGRAM_SUMMARY_NOTE}</p>}
         </div>
       )}
 

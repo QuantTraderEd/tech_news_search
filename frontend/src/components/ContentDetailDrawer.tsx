@@ -17,7 +17,13 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import { ApiError, fetchContentDetail, isAbortError } from '../api/client';
 import { readTelegramMetadata, type ContentDetail } from '../types/search';
 import { formatDateTime, formatNumber, splitParagraphs, splitSummaryLines } from '../utils/format';
-import { originalLinkLabel, telegramHandle, telegramMediaLabel, twitterGroupLabel } from '../utils/sources';
+import {
+  TELEGRAM_SUMMARY_NOTE,
+  originalLinkLabel,
+  telegramHandle,
+  telegramMediaLabel,
+  twitterGroupLabel,
+} from '../utils/sources';
 import { safeExternalUrl } from '../utils/url';
 import { HighlightText } from './HighlightText';
 import { SourceBadge } from './SourceBadge';
@@ -48,7 +54,7 @@ function SectionTitle({ children }: { children: ReactNode }) {
   return <h3 className="mb-2 flex items-center gap-1.5 text-sm font-bold text-slate-800">{children}</h3>;
 }
 
-function SummaryBox({ summary, terms }: { summary: string | null; terms: string[] }) {
+function SummaryBox({ summary, terms, sourceType }: { summary: string | null; terms: string[]; sourceType?: string }) {
   const lines = splitSummaryLines(summary);
   if (lines.length === 0) return null;
   return (
@@ -67,6 +73,7 @@ function SummaryBox({ summary, terms }: { summary: string | null; terms: string[
           </li>
         ))}
       </ul>
+      {sourceType === 'telegram' && <p className="mt-2 text-xs text-slate-500">{TELEGRAM_SUMMARY_NOTE}</p>}
     </section>
   );
 }
@@ -322,7 +329,7 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
             </section>
           )}
 
-          {data && <SummaryBox summary={data.summary} terms={terms} />}
+          {data && <SummaryBox summary={data.summary} terms={terms} sourceType={data.source_type} />}
 
           {data?.source_type === 'news' && (
             <section>

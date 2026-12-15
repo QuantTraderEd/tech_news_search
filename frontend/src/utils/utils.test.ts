@@ -74,6 +74,19 @@ describe('format', () => {
     expect(splitSummaryLines(null)).toEqual([]);
   });
 
+  it('splits a real Telegram collector summary into three lines (I3-2)', () => {
+    // tech_news_telegram output for bornlupin #21577 (2026-12-13): three "* " lines.
+    const telegramSummary =
+      '* TSMC, 내년 1분기 성숙 공정 가격 약 10% 인상 예정\n' +
+      '* 리얼텍 등 IC 설계 업체들, 원가 상승 반영해 고객사 대상 공급가 인상 계획\n' +
+      '* 한국 파운드리 생산 축소와 주문 이동으로 성숙 공정 수급이 빠듯해진 상황';
+    expect(splitSummaryLines(telegramSummary)).toEqual([
+      'TSMC, 내년 1분기 성숙 공정 가격 약 10% 인상 예정',
+      '리얼텍 등 IC 설계 업체들, 원가 상승 반영해 고객사 대상 공급가 인상 계획',
+      '한국 파운드리 생산 축소와 주문 이동으로 성숙 공정 수급이 빠듯해진 상황',
+    ]);
+  });
+
   it('splits paragraphs on blank lines', () => {
     expect(splitParagraphs('a\nb\n\n\nc\r\n\r\nd')).toEqual(['a\nb', 'c', 'd']);
   });
