@@ -391,20 +391,20 @@ scripts/retention_prod.sh --upload-snapshot -y     # 지난 실행이 삭제 뒤
 ```
 
 - 스크립트는 `sync_prod.sh`와 같은 방식으로 URL·토큰을 얻고 `POST /api/v1/retention/roll`을 부릅니다. 늘 미리보기를 먼저 받아 달별 건수·처리(기존 객체 검증 / 새 객체 올림)·객체 이름을 보여 주고, 실행 요청에는 미리보기의 `expected_floor`·`expected_rows`를 보냅니다. 그 사이 계획이 바뀌면 서버가 `409 plan_changed`로 거부합니다. 한 호출에 다 못 하면(`has_more_months`) 미리보기를 다시 받아 이어 갑니다.
-- 종료 코드: `0` 완료·미리보기·할 일 없음·취소, `1` 실행 응답이 `200 stopped`(앞 달을 처리한 뒤 다음 달에서 멈춤, 또는 삭제 뒤 스냅샷 업로드·FTS 정리 실패. 처리한 달은 유지)이거나 `--upload-snapshot`의 스냅샷이 올라가지 않음, `2` 인자·환경 오류, `3` API 요청 실패(첫 달에서 멈춰 아무것도 지우지 않은 경우의 `500`/`502`/`409` 포함. 응답의 `detail`을 출력).
+- 종료 코드: `0` 완료·미리보기·할 일 없음·취소, `1` 실행 응답이 `200 stopped`(앞 달을 처리한 뒤 다음 달에서 멈춤, 또는 삭제 뒤 스냅샷 업로드·FTS 정리 실패. 처리한 달은 유지)이거나 `--upload-snapshot`의 스냅샷이 올라가지 않음, `2` 인자·환경 오류, `3` API 요청 실패(첫 달에서 멈춰 아무것도 지우지 않은 경우의 `500`/`502`/`409` 포함. 응답의 `detail`을 출력). 할 일 없음에서 보낸 `--upload-snapshot` 업로드 요청이 실패한 경우(`502`, 다른 곳에서 GCS 스냅샷이 바뀌었으면 `409`)도 `3`이고, `409`면 인스턴스가 그 새 스냅샷을 다시 받으므로 옵션 없이 다시 실행합니다(검증만 하고 지움).
 - `--upload-snapshot`: 첫 실행 요청에 `force_snapshot_upload=true`를 보냅니다. 미리보기가 할 일 없음(`noop`)이어도 확인 뒤 실행 요청을 한 번 보내 지금 인스턴스 DB를 GCS 스냅샷으로 올리고 그 generation을 출력합니다. 롤링이 달 삭제를 커밋한 뒤 스냅샷 업로드나 FTS 정리에서 멈췄을 때(`stopped`의 단계 `snapshot_upload`·`fts_optimize`, GCS 스냅샷은 롤링 전 그대로)의 복구 방법이고, 그 전에 인스턴스가 다시 시작하면 롤링 전 스냅샷으로 돌아갑니다(다시 롤링하면 검증만 하고 지움). FTS 정리가 실패한 호출은 스냅샷을 올리지 않고(`snapshot_action: skipped_fts_failure`), 이 복구는 FTS 정리를 다시 하지 않습니다(검색 결과는 정리 없이도 맞고, 다음 동기화가 새 글을 넣을 때 정리함). `-n --upload-snapshot`은 요청을 보내지 않고 무엇을 할지만 알립니다.
 - 다시 실행하면 지울 것이 없어 쓰기·업로드가 없습니다(`noop`). 지울 글이 0건이어도 하한일이 올라가면 하한일만 올리고 스냅샷을 올립니다.
 - 끄기: `RETENTION_ENABLED=false`면 롤링 API가 `503`이고 동기화도 하한일을 보지 않습니다(이전 동작). 표와 하한일 값은 남습니다. `RETENTION_MONTHS`를 늘려도 이미 지운 달은 돌아오지 않습니다(4.8절 `restore`로 별도 DB에서 보거나, 운영 복원 절차가 필요).
 - 웹 화면: 하한일이 있으면 바닥글이 `검색 기간 … · 최근 N개월 보관 (… 이전 글은 월별 보관 파일에 있습니다)`로 바뀌고, 기간이 하한일 이전인 검색의 빈 결과에 안내가 붙습니다. `[데이터 동기화]` 결과에 `보관 기간 밖 제외` 칸이 보입니다.
 
-**로컬 CLI** (`python -m app.db.retention_cli`, 개발·검증용): 같은 계획·실행 코드를 로컬 DB와 **로컬 폴더 보관소**(GCS와 같은 객체 이름, 옆에 메타데이터 JSON)로 돌립니다. GCS 클라이언트를 만들지 않고 스냅샷을 올리지 않으며, `STORAGE_MODE=cloud_run_snapshot`·Cloud Run에서는 거부합니다. `roll`을 실행한 DB에는 `local_db_marks`의 `retention_local_roll` 행이 남아 운영 스냅샷으로 올라가지 않습니다. 로컬 하한일은 운영 하한일과 별개입니다(`pull_prod_db.sh`로 받은 DB는 운영 하한일을 가짐).
+**로컬 CLI** (`python -m app.db.retention_cli`, 개발·검증용): 같은 계획·실행 코드를 로컬 DB와 **로컬 폴더 보관소**(GCS와 같은 객체 이름, 옆에 메타데이터 JSON)로 돌립니다. GCS 클라이언트를 만들지 않고 스냅샷을 올리지 않으며, `STORAGE_MODE=cloud_run_snapshot`·Cloud Run에서는 거부합니다. `roll`을 실행한 DB에는 `local_db_marks`의 `retention_local_roll` 행이 남아 운영 스냅샷으로 올라가지 않습니다. 로컬 하한일은 운영 하한일과 별개입니다(`pull_prod_db.sh`로 받은 DB는 운영 하한일을 가짐). `roll` 도중 프로세스가 강제로 죽으면 DB 폴더에 `.retention_*` 작업 폴더가 남을 수 있습니다(다음 실행이 치우지 않음. 지워도 됩니다).
 
 ```bash
 cd backend
 ../.venv/bin/python -m app.db.retention_cli status --db ../data/news_search.db                 # 하한일·하한일 아래 달별 건수 (읽기 전용)
 ../.venv/bin/python -m app.db.retention_cli seed --archive-dir /tmp/tns_archive --from ../data/archive   # 4.8절 로컬 사본을 보관소 폴더로
 ../.venv/bin/python -m app.db.retention_cli roll --db /tmp/copy.db --archive-dir /tmp/tns_archive -n    # 계획만
-../.venv/bin/python -m app.db.retention_cli roll --db /tmp/copy.db --archive-dir /tmp/tns_archive -y    # 실행 (--today, --floor, --months, --json)
+../.venv/bin/python -m app.db.retention_cli roll --db /tmp/copy.db --archive-dir /tmp/tns_archive -y    # 실행 (--today, --floor, --months, --max-months, --json)
 ```
 
 ---
