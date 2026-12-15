@@ -1,7 +1,7 @@
 """Bilingual Korean/English tech keyword synonyms and dual-FTS5 search repository."""
 
-from .repository import SearchFilters, SearchRepository
 from .synonyms import ParsedQuery, parse_search_query
+from .repository import SearchFilters, SearchRepository
 
 __all__ = [
     "ParsedQuery",

@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import re
+import datetime as dt
 import unicodedata
-from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from dataclasses import field, dataclass
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
 from app.config import (
     resolve_news_source,
-    resolve_telegram_source,
     resolve_twitter_source,
+    resolve_telegram_source,
 )
 
 SourceType = Literal["news", "twitter", "telegram"]

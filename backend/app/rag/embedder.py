@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
+import sys
+import json
+import math
+import time
+import hashlib
+import logging
 import argparse
 import datetime as dt
-import hashlib
-import json
-import logging
-import math
-import sys
-import time
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable, Sequence
+from pathlib import Path
+from dataclasses import dataclass
 
 import numpy as np
 
 from app.config import Settings, get_settings
-from app.db.connection import db_session, init_db
+from app.db.connection import init_db, db_session
 
 logger = logging.getLogger(__name__)
 

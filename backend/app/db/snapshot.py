@@ -2,34 +2,34 @@
 
 from __future__ import annotations
 
-import base64
-import datetime as dt
+import os
 import gzip
 import json
-import logging
-import os
-import shutil
-import sqlite3
-import struct
-import tempfile
 import time
 import zlib
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from pathlib import Path
+import base64
+import shutil
+import struct
+import logging
+import sqlite3
+import datetime as dt
+import tempfile
 from typing import Any, BinaryIO, Iterator
+from pathlib import Path
+from contextlib import contextmanager
+from dataclasses import replace, dataclass
 
-import google_crc32c
 import zstandard as zstd
+import google_crc32c
 
 from app.config import Settings, get_settings
 from app.db.connection import (
-    checkpoint_truncate,
-    database_page_size,
-    db_session,
     init_db,
-    optimize_fts,
+    db_session,
     vacuum_into,
+    optimize_fts,
+    database_page_size,
+    checkpoint_truncate,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +70,28 @@ class SnapshotDownloadError(RuntimeError):
     request) on ConnectionError, and a sink that already consumed part of a chunk would then receive those
     bytes twice. Not a ValueError either, so the sync API does not turn a failed reload into HTTP 422.
     """
+
+
+class LocalOnlyDatabaseError(RuntimeError):
+    """The DB carries a local_db_marks row (a local retention roll or archive restore): never a production snapshot.
+
+    Rows are written by ``retention_cli roll`` and ``archive_cli restore`` (I5-6). A DB without the table, or with
+    the table empty, uploads exactly as before.
+    """
+
+
+def local_db_marks(db_path: Path) -> list[tuple[str, str]]:
+    """(kind, created_at) rows of ``local_db_marks``, read through a read-only SQLite connection ([] without table)."""
+    conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_db_marks'"
+        ).fetchone()
+        if exists is None:
+            return []
+        return [(str(r[0]), str(r[1])) for r in conn.execute("SELECT kind, created_at FROM local_db_marks ORDER BY kind")]
+    finally:
+        conn.close()
 
 
 class SnapshotConflictError(RuntimeError):
@@ -746,6 +768,12 @@ class SnapshotManager:
         db_path = self.settings.db_path
         if not db_path.is_file():
             raise FileNotFoundError(f"SQLite database does not exist at {db_path}")
+        marks = local_db_marks(db_path)
+        if marks:
+            raise LocalOnlyDatabaseError(
+                f"{db_path} is a local-only DB ({', '.join(f'{k} at {t}' for k, t in marks)}); "
+                "it is never uploaded as the production snapshot."
+            )
 
         compression = _detect_compression(self.settings.gcs_snapshot_blob)
         staging_db: Path | None = None

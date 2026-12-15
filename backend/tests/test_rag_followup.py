@@ -7,14 +7,14 @@ level B2 / B9 / B13 live in test_rag_followup_api.py). No Gemini call: fake embe
 from __future__ import annotations
 
 import re
-from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
+from pathlib import Path
+from dataclasses import replace
 
 import pytest
 from pydantic import ValidationError
 
-from app.api.schemas import RagAskRequest, RagConversation
+from app.rag import followup
 from app.config import (
     DEFAULT_RAG_FOLLOWUP_ENABLED,
     DEFAULT_RAG_FOLLOWUP_MAX_DOCS,
@@ -23,28 +23,28 @@ from app.config import (
     Settings,
     get_settings,
 )
-from app.db.connection import db_session
-from app.rag import followup
+from tests.test_rag import _fake_chunk, _seed_rag_db, _topic_embed_fn
+from app.api.schemas import RagAskRequest, RagConversation
+from app.rag.service import _SYSTEM_INSTRUCTION, _NO_CARRIED_DOCS_MESSAGE, RagService, extract_cited_indices
 from app.rag.embedder import GeminiEmbedder
 from app.rag.followup import (
     FOLLOWUP_RULES,
     SUGGEST_SYSTEM,
+    TurnInput,
     ConversationError,
     ConversationInput,
-    TurnInput,
-    build_suggest_prompt,
-    clean_followup_text,
-    content_keywords,
-    decide_mode,
-    parse_suggestions,
-    sanitize_history_text,
-    select_prompt_set,
     topic_text,
+    decide_mode,
+    content_keywords,
+    parse_suggestions,
+    select_prompt_set,
+    clean_followup_text,
+    build_suggest_prompt,
+    sanitize_history_text,
     validate_conversation,
 )
-from app.rag.service import _NO_CARRIED_DOCS_MESSAGE, _SYSTEM_INSTRUCTION, RagService, extract_cited_indices
+from app.db.connection import db_session
 from app.search.repository import SearchFilters
-from tests.test_rag import _fake_chunk, _seed_rag_db, _topic_embed_fn
 
 LEDGER_12 = {n: 100 + n for n in range(1, 13)}  # {1: 101, ..., 12: 112}
 

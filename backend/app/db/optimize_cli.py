@@ -34,21 +34,21 @@ Stop the API server / sync jobs first; the command exits with code 3 if the DB i
 
 from __future__ import annotations
 
+import os
+import sys
+import json
+import time
+import logging
+import sqlite3
 import argparse
 import datetime as dt
-import json
-import logging
-import os
-import sqlite3
-import sys
 import tempfile
-import time
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any, Sequence
+from pathlib import Path
+from dataclasses import field, asdict, dataclass
 
 from app.config import SQLITE_PAGE_SIZES, Settings, get_settings
-from app.db.connection import database_page_size, optimize_fts, vacuum_into
+from app.db.connection import vacuum_into, optimize_fts, database_page_size
 
 logger = logging.getLogger(__name__)
 

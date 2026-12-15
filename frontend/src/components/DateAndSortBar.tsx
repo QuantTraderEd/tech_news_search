@@ -2,7 +2,7 @@ import { ArrowUpDown, CalendarDays, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 
 import type { AppMode, SearchState } from '../hooks/useSearchState';
-import type { SortOrder, SourceTypeFilter } from '../types/search';
+import type { RetentionInfo, SortOrder, SourceTypeFilter } from '../types/search';
 import { DATE_PRESETS, detectDatePreset, getPresetRange, isValidIsoDate, type DatePresetKey } from '../utils/date';
 import { TELEGRAM_SUMMARY_FILTER_HINT } from '../utils/sources';
 import { Chip } from './Chip';
@@ -26,6 +26,8 @@ export interface DateAndSortBarProps {
   maxDate?: string | null;
   /** Current source tab; the Telegram tab explains on the summary toggle that only long posts have AI summaries. */
   sourceType?: SourceTypeFilter;
+  /** Retention floor (I5-6): explains on the start date why earlier dates have no documents. */
+  retention?: RetentionInfo | null;
 }
 
 const SORT_OPTIONS: Array<{ value: SortOrder; label: string }> = [
@@ -49,6 +51,7 @@ export function DateAndSortBar({
   minDate,
   maxDate,
   sourceType,
+  retention,
 }: DateAndSortBarProps) {
   const detected = detectDatePreset(dateFrom, dateTo);
   const [customOpen, setCustomOpen] = useState(detected === 'custom');
@@ -106,6 +109,11 @@ export function DateAndSortBar({
               <input
                 type="date"
                 aria-label="시작일"
+                title={
+                  retention
+                    ? `${retention.floor_date} 이전 글은 검색할 수 없습니다 (최근 ${retention.retention_months}개월 보관)`
+                    : undefined
+                }
                 value={dateFrom}
                 min={minDate ?? undefined}
                 max={dateTo || maxDate || undefined}

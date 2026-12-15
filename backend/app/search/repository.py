@@ -2,23 +2,24 @@
 
 from __future__ import annotations
 
-import bisect
-import copy
-import functools
-import json
-import logging
-import math
 import os
 import re
-import sqlite3
-import threading
+import copy
+import json
+import math
 import time
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+import bisect
+import logging
+import sqlite3
+import functools
+import threading
+from typing import Any, Literal, ClassVar
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from dataclasses import dataclass
+from collections.abc import Mapping, Iterable, Sequence, Collection
 
 from app.config import Settings, get_settings
+from app.db.retention import read_state, state_summary
 from app.db.connection import db_session
 from app.search.synonyms import DEFAULT_DICTIONARY, ParsedQuery, SynonymDictionary, parse_search_query
 
@@ -1147,6 +1148,8 @@ class SearchRepository:
                 "SELECT MIN(published_date) AS min_date, MAX(published_date) AS max_date FROM contents"
             ).fetchone()
             last_synced_at = _query_last_synced_at(conn)
+            # I5-6: None without a floor, and with RETENTION_ENABLED=false (the floor is then not enforced).
+            retention = state_summary(read_state(conn)) if self.settings.retention_enabled else None
 
         return {
             "totals": totals,
@@ -1159,6 +1162,7 @@ class SearchRepository:
                 "max_date": date_row["max_date"] if date_row else None,
             },
             "last_synced_at": last_synced_at,
+            "retention": retention,
         }
 
     def get_health(self) -> dict[str, Any]:

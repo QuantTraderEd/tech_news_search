@@ -159,3 +159,46 @@ CREATE TABLE IF NOT EXISTS sync_history (
     embedded_count INTEGER NOT NULL DEFAULT 0,
     synced_at TEXT NOT NULL
 );
+
+-- 6. I5-6 retention roll state (one row). No row = no floor: sync filters nothing (42b4a9a behaviour).
+-- floor_date is the first day of a month; the roll only ever raises it (MAX of stored and new value).
+CREATE TABLE IF NOT EXISTS retention_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    floor_date TEXT NOT NULL CHECK (floor_date GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]-01'),
+    retention_months INTEGER NOT NULL CHECK (retention_months BETWEEN 1 AND 1200),
+    updated_at TEXT NOT NULL,
+    last_roll_id TEXT,
+    last_roll_at TEXT,
+    last_roll_summary TEXT NOT NULL DEFAULT '{}'
+);
+
+-- 7. I5-6 archive objects seen by the roll (a record / cache: the truth is the GCS object and its metadata).
+CREATE TABLE IF NOT EXISTS archive_manifest (
+    object_name TEXT PRIMARY KEY,
+    month TEXT NOT NULL CHECK (month GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]'),
+    source_generation INTEGER NOT NULL,
+    object_generation INTEGER,
+    selection TEXT NOT NULL CHECK (selection IN ('month', 'subset')),
+    contents_count INTEGER NOT NULL,
+    embeddings_count INTEGER NOT NULL,
+    chunks_count INTEGER NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    size_bytes INTEGER,
+    origin TEXT NOT NULL CHECK (origin IN ('roll_upload', 'roll_verified', 'listed')),
+    verified_at TEXT,
+    deleted_count INTEGER NOT NULL DEFAULT 0,
+    deleted_at TEXT,
+    roll_id TEXT,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_archive_manifest_month
+    ON archive_manifest (month);
+
+-- 8. I5-6 marks of a local DB that must never become the production snapshot (upload_snapshot refuses it).
+-- Written by `retention_cli roll` and `archive_cli restore`; the production DB never gets a row.
+CREATE TABLE IF NOT EXISTS local_db_marks (
+    kind TEXT PRIMARY KEY CHECK (kind IN ('retention_local_roll', 'archive_restore')),
+    created_at TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);

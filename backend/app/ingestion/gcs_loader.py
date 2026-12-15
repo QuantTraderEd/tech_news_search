@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import json
+import datetime as dt
 from typing import Any
 
 from app.config import Settings, get_settings
 from app.ingestion.local_loader import (
     YMD_DIR_RE,
     SourceFileItem,
-    classify_data_filename,
-    normalize_ymd,
     parse_scope,
+    normalize_ymd,
     source_file_sort_key,
+    classify_data_filename,
 )
 
 _MAX_PER_DAY_LIST_CALLS = 31

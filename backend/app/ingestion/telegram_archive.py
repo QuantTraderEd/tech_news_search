@@ -22,16 +22,16 @@ Rules applied to channels listed in ``TELEGRAM_ARCHIVE_MIGRATIONS``
 
 from __future__ import annotations
 
+import re
+import json
 import bisect
 import datetime as dt
 import itertools
-import json
-import re
-from collections import defaultdict
-from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from typing import Any, Literal, Iterable
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from functools import lru_cache
+from collections import defaultdict
+from dataclasses import field, replace, dataclass
 
 from app.config import TELEGRAM_ARCHIVE_MIGRATIONS
 from app.ingestion.normalizer import NormalizedContent, normalize_telegram_message

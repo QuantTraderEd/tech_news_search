@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
+import json
+import hashlib
 import sqlite3
-from dataclasses import replace
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
-from app.config import DEFAULT_SQLITE_PAGE_SIZE, SQLITE_PAGE_SIZES, get_settings
 from app.db import optimize_cli
-from app.db.connection import db_session, get_connection, init_db, vacuum_into
+from app.config import SQLITE_PAGE_SIZES, DEFAULT_SQLITE_PAGE_SIZE, get_settings
+from app.db.connection import init_db, db_session, vacuum_into, get_connection
 from app.db.optimize_cli import (
+    EXIT_OK,
     EXIT_BUSY,
     EXIT_ERROR,
-    EXIT_OK,
     EXIT_USAGE,
     CompactionError,
     DatabaseBusyError,

@@ -13,3 +13,4 @@ select = [
 known-first-party = ["app", "tests"]
 force-sort-within-sections = false  # 그룹 안에서 import x 를 먼저, from x import y 를 나중에
 from-first = false
+length-sort = true  # 같은 종류 안에서 모듈 이름(과 from 의 가져오는 이름)을 짧은 것부터

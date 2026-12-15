@@ -254,6 +254,7 @@ export default function App() {
               minDate={stats?.date_range.min_date}
               maxDate={stats?.date_range.max_date}
               sourceType={state.source_type}
+              retention={stats?.retention}
             />
             <ActiveFilterChips state={state} stats={stats} onChange={handleFilterPatch} />
           </div>
@@ -287,6 +288,8 @@ export default function App() {
               onResetFilters={handleResetFilters}
               onEnableSynonyms={() => update({ expand_synonyms: true })}
               onAuthHelp={openTokenSettings}
+              dateTo={state.date_to}
+              retention={stats?.retention}
             />
           )}
         </div>
@@ -301,9 +304,17 @@ export default function App() {
           {stats?.date_range.min_date && (
             <>
               <span className="text-slate-300">|</span>
-              <span>
-                수집 기간 {stats.date_range.min_date} ~ {stats.date_range.max_date}
-              </span>
+              {stats.retention ? (
+                <span>
+                  검색 기간 {stats.date_range.min_date} ~ {stats.date_range.max_date} · 최근{' '}
+                  {stats.retention.retention_months}개월 보관 ({stats.retention.floor_date} 이전 글은 월별 보관 파일에
+                  있습니다)
+                </span>
+              ) : (
+                <span>
+                  수집 기간 {stats.date_range.min_date} ~ {stats.date_range.max_date}
+                </span>
+              )}
             </>
           )}
         </p>

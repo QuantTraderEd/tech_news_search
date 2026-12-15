@@ -2,44 +2,44 @@
 
 from __future__ import annotations
 
-import errno
-import hashlib
 import io
-import json
-import logging
 import os
-import platform
-import random
 import re
-import sqlite3
+import json
+import errno
+import random
 import struct
+import hashlib
+import logging
+import sqlite3
+import platform
+from pathlib import Path
 from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
 
-import google_crc32c
 import pytest
 import zstandard as zstd
+import google_crc32c
 
 import app.db.snapshot as snapshot_mod
 from app.config import get_settings
-from app.db.connection import db_session, get_connection, init_db
-from app.db.pull_snapshot_cli import RemoteSnapshot, is_unchanged, marker_path
+from tests.fake_gcs import FakeStorageClient, split_chunks
 from app.db.snapshot import (
-    SnapshotConflictError,
-    SnapshotDownloadError,
     SnapshotManager,
     SnapshotStreamError,
-    bootstrap_database,
-    compress_database_pages,
+    SnapshotConflictError,
+    SnapshotDownloadError,
     compress_file,
-    dbpage_supported,
     decompress_file,
+    dbpage_supported,
+    bootstrap_database,
     read_snapshot_marker,
     snapshot_marker_path,
+    compress_database_pages,
     sqlite_dbpage_available,
 )
-from tests.fake_gcs import FakeStorageClient, split_chunks
+from app.db.connection import init_db, db_session, get_connection
+from app.db.pull_snapshot_cli import RemoteSnapshot, marker_path, is_unchanged
 
 _FakeStorageClient = FakeStorageClient
 

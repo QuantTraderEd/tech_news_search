@@ -122,6 +122,10 @@ function ResultGrid({ result }: { result: SyncResponse }) {
     ['제외 레코드', result.skipped_records],
     ['임베딩', result.embedded_count],
   ];
+  // I5-6: only when the backend enforces a retention floor (older backends / no floor: the grid stays as before).
+  if (result.retention_floor) {
+    cells.push(['보관 기간 밖 제외', result.skipped_retention ?? 0]);
+  }
   const byType = Object.entries(result.by_source_type);
   return (
     <div className="space-y-3">
@@ -137,6 +141,7 @@ function ResultGrid({ result }: { result: SyncResponse }) {
         원천 <b>{result.sync_source.toUpperCase()}</b> · 범위 <b>{result.content_scope}</b> · 기간 <b>{result.date_range}</b> ·{' '}
         {(result.elapsed_ms / 1000).toFixed(1)}초
         {result.snapshot_action ? ` · 스냅샷 ${result.snapshot_action}` : ''}
+        {result.retention_floor ? ` · 보관 하한일 ${result.retention_floor}` : ''}
       </p>
       {byType.length > 0 && (
         <p className="text-xs text-slate-600">
@@ -246,6 +251,12 @@ function mergePageIntoSummary(acc: SyncResponse, page: SyncResponse): void {
   }
   if (page.snapshot_reload) {
     acc.snapshot_reload = page.snapshot_reload;
+  }
+  if (page.skipped_retention !== undefined) {
+    acc.skipped_retention = (acc.skipped_retention ?? 0) + page.skipped_retention;
+  }
+  if (page.retention_floor !== undefined) {
+    acc.retention_floor = page.retention_floor; // the last page's floor
   }
   if (page.pending_files !== undefined) {
     acc.pending_files = Math.max(acc.pending_files ?? 0, page.pending_files);
@@ -410,6 +421,11 @@ function PreviewCard({ result }: { result: SyncResponse }) {
       {result.snapshot_action === 'reload_pending' && (
         <p className="mt-2 text-xs text-slate-600">
           실제 실행 시 더 최신 GCS 스냅샷({result.snapshot_reload ?? '?'})을 먼저 내려받습니다. 위 수치는 현재 DB 기준입니다.
+        </p>
+      )}
+      {result.retention_floor && (
+        <p className="mt-2 text-xs text-slate-600">
+          하한일 {result.retention_floor} 이전 게시 글은 새로 넣지 않습니다 (미리보기에서는 셀 수 없음)
         </p>
       )}
       {result.errors.length > 0 && (

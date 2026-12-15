@@ -18,36 +18,36 @@ See doc/plans/DEV_PLAN_I5_5_MONTHLY_ARCHIVE_EXPORT_RESTORE_20261211.md.
 
 from __future__ import annotations
 
+import os
+import re
+import json
+import time
 import base64
+import hashlib
+import logging
+import sqlite3
 import calendar
 import datetime as dt
-import functools
-import hashlib
-import json
-import logging
-import os
 import platform
-import re
-import sqlite3
-import subprocess
 import tempfile
-import time
-from dataclasses import dataclass
+import functools
+import subprocess
+from typing import Any, Mapping, Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 
-import google_crc32c
 import zstandard as zstd
+import google_crc32c
 
 from app.config import PROJECT_ROOT, Settings, _parse_archive_prefix
-from app.db.connection import checkpoint_truncate, optimize_fts
 from app.db.snapshot import (
     SnapshotDownloadError,
-    _check_streamed_download,
     _DecompressingSink,
     _is_precondition_failed,
+    _check_streamed_download,
     _verify_restored_sqlite_file,
 )
+from app.db.connection import optimize_fts, checkpoint_truncate
 
 logger = logging.getLogger(__name__)
 
@@ -492,6 +492,26 @@ def _month_ids_sql(with_ids: bool) -> str:
     if with_ids:
         sql += " AND id IN (SELECT value FROM json_each(?))"
     return sql
+
+
+def month_digest(
+    conn: sqlite3.Connection, month: str, content_ids: Iterable[int] | None = None
+) -> tuple[str, dict[str, int], list[int]]:
+    """(content_sha256, row counts per table, ascending ids) of ``month`` in ``conn`` as export_month would hash it.
+
+    Uses the DB's own columns and the same month (and optional id) selection as export_month, so the value equals
+    the manifest content_sha256 of an export of the same rows. Runs in the caller's transaction (I5-6: the roll's
+    read plan and its delete transaction re-hash the month with it); nothing is written.
+    """
+    month = parse_month(month)
+    ids_filter = None if content_ids is None else sorted({int(i) for i in content_ids})
+    ids_sql = _month_ids_sql(ids_filter is not None)
+    params: tuple[Any, ...] = (month,) if ids_filter is None else (month, json.dumps(ids_filter))
+    columns = {t: table_columns(conn, t) for t in ARCHIVE_TABLES}
+    table_hashes = compute_hashes(conn, columns, content_ids_sql=ids_sql, params=params)
+    ids = [int(row[0]) for row in conn.execute(f"{ids_sql} ORDER BY id", params)]
+    counts = {t: table_hashes[t][0] for t in ARCHIVE_TABLES}
+    return combine_content_sha256(table_hashes), counts, ids
 
 
 def _end_read(conn: sqlite3.Connection) -> None:

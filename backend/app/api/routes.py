@@ -2,33 +2,36 @@
 
 from __future__ import annotations
 
-import asyncio
-import datetime as dt
 import hmac
 import json
-from typing import Iterator, Literal
+import asyncio
+import datetime as dt
+from typing import Literal, Iterator
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import Query, Header, Depends, Request, APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from app.db import retention
+from app.config import Settings
 from app.api.schemas import (
-    ContentDetail,
-    HealthResponse,
-    RagAskConversationResponse,
-    RagAskRequest,
-    RagAskResponse,
-    SearchResponse,
-    StatsResponse,
     SyncRequest,
     SyncResponse,
+    ContentDetail,
+    RagAskRequest,
+    StatsResponse,
+    HealthResponse,
+    RagAskResponse,
+    SearchResponse,
+    RetentionRollRequest,
+    RetentionRollResponse,
+    RagAskConversationResponse,
 )
-from app.config import Settings
 from app.db.snapshot import SnapshotConflictError
-from app.ingestion.sync_service import SyncService
+from app.rag.service import RagService, RagConversationAnswer, RagNotConfiguredError
 from app.rag.followup import ConversationError, validate_conversation
-from app.rag.service import RagConversationAnswer, RagNotConfiguredError, RagService
 from app.search.repository import SearchFilters, SearchRepository
+from app.ingestion.sync_service import SyncService
 
 router = APIRouter(prefix="/api/v1", tags=["search"])
 
@@ -442,4 +445,104 @@ async def trigger_sync(
         finalized=result.finalized,
         chunk_embedded_count=result.chunk_embedded_count,
         remaining_chunk_docs=result.remaining_chunk_docs,
+        skipped_retention=result.skipped_retention,
+        retention_floor=result.retention_floor,
     )
+
+
+@router.post(
+    "/retention/roll",
+    response_model=RetentionRollResponse,
+    dependencies=[Depends(verify_app_access), Depends(verify_sync_token)],
+)
+async def roll_retention(payload: RetentionRollRequest, request: Request) -> RetentionRollResponse:
+    """Retention roll (I5-6): archive the months before the floor, verify, then delete them from the snapshot DB.
+
+    ``dry_run`` defaults to true (a delete API). Execution needs the preview's ``expected_floor`` and
+    ``expected_rows`` (422 without them, 409 ``plan_changed`` when the plan differs). It shares sync_lock with
+    /sync; a preview takes it too, like the sync preview.
+    """
+    if not payload.dry_run and (payload.expected_floor is None or payload.expected_rows is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="dry_run=false 에는 미리보기의 expected_floor·expected_rows 가 필요합니다.",
+        )
+    sync_lock: asyncio.Lock = request.app.state.sync_lock
+    if sync_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another sync operation is already in progress.",
+        )
+    settings = _get_settings(request)
+    storage_client = getattr(request.app.state, "storage_client", None)
+    plan_store = getattr(request.app.state, "sync_plan_store", None)
+    committed = False
+
+    def on_commit() -> None:
+        nonlocal committed
+        committed = True
+
+    req = retention.RollRequest(
+        dry_run=payload.dry_run,
+        floor=payload.floor,
+        expected_floor=payload.expected_floor,
+        expected_rows=payload.expected_rows,
+        max_months=payload.max_months,
+        time_budget_sec=payload.time_budget_sec,
+        force_snapshot_upload=payload.force_snapshot_upload,
+    )
+    async with sync_lock:
+        try:
+            body = await run_in_threadpool(
+                retention.run_roll_request,
+                settings,
+                storage_client,
+                req,
+                plan_store=plan_store,
+                release_db_handles=lambda: _release_db_handles(request),
+                on_commit=on_commit,
+            )
+        except (retention.RetentionDisabledError, retention.RetentionUnavailableError) as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except retention.RetentionPlanChangedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "plan_changed", "message": str(exc), "expected": exc.expected, "actual": exc.actual},
+            ) from exc
+        except (retention.RetentionBusyError, retention.RetentionConflictError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except SnapshotConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "롤링 도중 GCS 스냅샷이 다른 곳에서 갱신되어 스냅샷 업로드를 중단했습니다 "
+                    f"(기준 generation {exc.expected_generation}). 지운 글은 모두 검증된 보관 객체에 있습니다. "
+                    "다음 요청이 최신 스냅샷을 다시 받으며, 다시 롤링하면 남은 달을 처리합니다."
+                ),
+            ) from exc
+        except retention.RetentionMonthError as exc:
+            failure = exc.report.stopped_exception
+            if retention.is_storage_error(failure):
+                code = status.HTTP_502_BAD_GATEWAY
+            elif retention.is_content_failure(failure):
+                code = status.HTTP_409_CONFLICT
+            else:
+                code = status.HTTP_500_INTERNAL_SERVER_ERROR
+            raise HTTPException(status_code=code, detail={"message": str(exc), "stopped": exc.report.stopped}) from exc
+        except ValueError as exc:  # floor rules, missing preview values
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+        except Exception as exc:
+            if retention.is_storage_error(exc) and not committed:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"GCS 오류로 롤링을 하지 못했습니다 (지운 것 없음): {type(exc).__name__}: {exc}",
+                ) from exc
+            raise
+        finally:
+            # Only a committed change invalidates the caches; a preview never does.
+            if committed:
+                _get_repository(request).invalidate_cache()
+                _get_rag_service(request).invalidate_cache()
+                if plan_store is not None:
+                    plan_store.invalidate_db(str(settings.db_path.resolve()))
+    return RetentionRollResponse(**body)

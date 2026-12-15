@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 import re
+import logging
 import sqlite3
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Iterator
+from pathlib import Path
+from contextlib import contextmanager
 
 from app.config import Settings, get_settings
 

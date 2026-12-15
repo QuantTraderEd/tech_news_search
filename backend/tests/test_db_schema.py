@@ -12,10 +12,10 @@ from app.config import (
     TELEGRAM_CHANNEL_META,
     get_settings,
     resolve_news_source,
-    resolve_telegram_source,
     resolve_twitter_source,
+    resolve_telegram_source,
 )
-from app.db.connection import checkpoint_truncate, db_session, get_connection, init_db, optimize_fts
+from app.db.connection import init_db, db_session, optimize_fts, get_connection, checkpoint_truncate
 
 
 def _insert_sample_content(
@@ -546,9 +546,9 @@ def test_init_db_upgrades_legacy_au_trigger_and_is_mtime_idempotent(tmp_path: Pa
 def test_trigger_ddl_normalization_matches_sqlite_master(tmp_path: Path) -> None:
     from app.db.connection import (
         SCHEMA_PATH,
-        _normalize_trigger_sql,
         _reconcile_triggers,
         _schema_trigger_ddl,
+        _normalize_trigger_sql,
     )
 
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")

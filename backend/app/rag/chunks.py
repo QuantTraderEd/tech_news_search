@@ -16,24 +16,24 @@ Cost control: nothing here runs on import, deploy or request. Chunk embeddings a
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import hashlib
-import json
-import logging
-import math
 import re
 import sys
+import json
+import math
 import time
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
+import hashlib
+import logging
+import argparse
+import datetime as dt
 from typing import Any, Callable, Iterable, Protocol, Sequence
+from pathlib import Path
+from dataclasses import field, asdict, dataclass
 
 import numpy as np
 
 from app.config import Settings, get_settings
-from app.db.connection import db_session, init_db
 from app.rag.embedder import EmbeddingRateLimitError, pack_embedding
+from app.db.connection import init_db, db_session
 
 logger = logging.getLogger(__name__)
 

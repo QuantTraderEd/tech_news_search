@@ -186,6 +186,14 @@ export interface DateRangeModel {
   max_date: string | null;
 }
 
+/** schemas.RetentionInfo (I5-6): documents published before floor_date are in monthly archive files. */
+export interface RetentionInfo {
+  /** YYYY-MM-01 */
+  floor_date: string;
+  retention_months: number;
+  last_roll_at?: string | null;
+}
+
 /** schemas.StatsResponse */
 export interface StatsResponse {
   totals: TotalsModel;
@@ -195,6 +203,8 @@ export interface StatsResponse {
   categories: CategoryStat[];
   date_range: DateRangeModel;
   last_synced_at: string | null;
+  /** null / absent: no retention floor yet (or an older backend) — the UI then stays as before. */
+  retention?: RetentionInfo | null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -272,6 +282,11 @@ export interface SyncResponse {
   has_more?: boolean;
   retry_after_sec?: number | null;
   finalized?: boolean;
+  // Retention floor (I5-6). Optional: an older backend omits them, and without a floor they stay 0 / null.
+  /** New documents not inserted because they were published before retention_floor. */
+  skipped_retention?: number;
+  /** YYYY-MM-01, or null when no floor is enforced. */
+  retention_floor?: string | null;
 }
 
 // ---------------------------------------------------------------------------------------------

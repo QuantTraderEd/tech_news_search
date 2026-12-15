@@ -2,45 +2,45 @@
 
 from __future__ import annotations
 
-import functools
-import logging
 import re
 import time
-from dataclasses import dataclass, field
+import logging
+import functools
 from typing import Any, Callable, Iterator, Sequence
+from dataclasses import field, dataclass
 
 from app.config import Settings, get_settings
-from app.rag.embedder import GeminiEmbedder
 from app.rag.excerpt import (
     EXCERPT_NOTE,
-    ORIGINAL_EXCERPT_CHARS,
     ORIGINAL_HEAD_CHARS,
+    ORIGINAL_EXCERPT_CHARS,
     Excerpt,
     KeywordMatcher,
-    query_focused_excerpt,
     span_excerpt,
+    query_focused_excerpt,
 )
+from app.rag.embedder import GeminiEmbedder
 from app.rag.followup import (
+    MODE_AUTO,
+    MODE_SEARCH,
     FOLLOWUP_RULES,
+    MODE_REANALYZE,
+    SUGGEST_SYSTEM,
+    FOLLOWUP_SUGGEST_TIMEOUT_MS,
+    FOLLOWUP_SUGGEST_TEMPERATURE,
     FOLLOWUP_SUGGEST_DEADLINE_SEC,
     FOLLOWUP_SUGGEST_MAX_OUTPUT_TOKENS,
-    FOLLOWUP_SUGGEST_TEMPERATURE,
-    FOLLOWUP_SUGGEST_TIMEOUT_MS,
-    MODE_AUTO,
-    MODE_REANALYZE,
-    MODE_SEARCH,
-    SUGGEST_SYSTEM,
-    ConversationInput,
     RenderBlock,
-    build_followup_user_prompt,
-    build_suggest_prompt,
-    carried_candidates,
+    ConversationInput,
+    topic_text,
     decide_mode,
     parse_suggestions,
     select_prompt_set,
-    topic_text,
+    carried_candidates,
+    build_suggest_prompt,
+    build_followup_user_prompt,
 )
-from app.rag.retriever import HybridRetriever, RetrievedDoc, extract_rag_keywords, strip_time_phrases
+from app.rag.retriever import RetrievedDoc, HybridRetriever, strip_time_phrases, extract_rag_keywords
 from app.search.repository import SearchFilters
 
 logger = logging.getLogger(__name__)
