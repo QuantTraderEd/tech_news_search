@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
+import json
 import shutil
-import subprocess
 import tomllib
-from pathlib import Path, PurePosixPath
+import subprocess
 from typing import Any, Iterator
+from pathlib import Path, PurePosixPath
 
-import pytest
 import yaml
+import pytest
 
 import app.config as app_config
 from app.config import get_settings
@@ -683,6 +683,9 @@ def test_cloudbuild_test_step_ruff_command_matches_repo_ruff_config() -> None:
     assert set(option("--select").split(",")) == set(ruff_config["lint"]["select"])
     # Only E501 (pre-existing long lines) is waived; syntax/import/unused-name checks stay enforced.
     assert option("--ignore") == "E501"
+    # The import-order settings that change results are passed too (a backend-only submit has no ruff.toml).
+    length_sort = ruff_config["lint"]["isort"].get("length-sort", False)
+    assert ("--config" in args and option("--config") == "lint.isort.length-sort=true") == length_sort
     assert "--no-cache" in args, "ruff must not write .ruff_cache into /workspace"
     assert not {"--fix", "--exit-zero", "--unsafe-fixes"} & set(args)
 

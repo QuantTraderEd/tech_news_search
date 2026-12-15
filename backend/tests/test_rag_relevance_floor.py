@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import replace
-from datetime import date, timedelta
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from datetime import date, timedelta
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 import app.rag.retriever as retriever_module
 from app.config import Settings, get_settings
-from app.db.connection import db_session, init_db
 from app.rag.embedder import pack_embedding
+from app.db.connection import init_db, db_session
 from app.rag.retriever import HybridRetriever, below_relevance_floor
 
 DIM = 8

@@ -29,10 +29,10 @@
 ```bash
 export GEMINI_FALLBACK_CONFIG_PATH=   # 실제 Gemini 호출 차단 (아래 주의 참고)
 ../.venv/bin/pytest -q
-ruff check --no-cache --select E,F,I,W --ignore E501 --line-length 120 --target-version py314 .
+ruff check --no-cache --select E,F,I,W --ignore E501 --line-length 120 --target-version py314 --config lint.isort.length-sort=true .
 ```
 
-ruff는 CI와 같은 옵션으로 돌린다. 옵션 없이 돌리면 `E501`이 걸린다.
+ruff는 CI와 같은 옵션으로 돌린다. 옵션 없이 돌리면 `E501`이 걸린다. import는 길이순으로 정렬한다(`ruff.toml`의 `length-sort`). 고칠 때는 같은 명령에 `--fix`를 붙인다.
 
 프론트엔드는 `frontend/`에서 `npm test`(vitest)와 `npm run build`(`tsc --noEmit && vite build`)를 돌린다.
 

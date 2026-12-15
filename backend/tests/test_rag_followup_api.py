@@ -4,20 +4,20 @@ access (B13). Plan: doc/plans/DEV_PLAN_F1_1_RAG_FOLLOWUP_MULTITURN_20261211.md �
 
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import replace
-from pathlib import Path
+import hashlib
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from tests.test_rag import _seed_rag_db, _topic_embed_fn
+from app.rag.service import RagService, _build_user_prompt
 from app.rag.embedder import GeminiEmbedder
 from app.rag.followup import ConversationInput
 from app.rag.retriever import RetrievedDoc
-from app.rag.service import RagService, _build_user_prompt
-from tests.test_rag import _seed_rag_db, _topic_embed_fn
 
 DRAM_Q = "DRAM 가격 추이 및 분석"
 SUGGESTIONS = ["마이크론 HBM 점유율은?", "삼성 HBM4 양산 시점은?", "DRAM 계약가 추이는?"]

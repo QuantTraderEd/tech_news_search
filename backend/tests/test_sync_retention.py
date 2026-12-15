@@ -6,20 +6,20 @@ No real GCS or Gemini call. Test ids refer to doc/plans/DEV_PLAN_I5_6_RETENTION_
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import sqlite3
-from dataclasses import replace
-from pathlib import Path
+import dataclasses
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
 from app.config import Settings, get_settings
-from app.db.connection import db_session, init_db
 from app.ingestion import sync_service as sync_module
-from app.ingestion.sync_service import SyncResult, SyncService
 from tests.fake_gcs import FakeStorageClient
+from app.db.connection import init_db, db_session
+from app.ingestion.sync_service import SyncResult, SyncService
 
 FLOOR = "2025-12-01"
 FIXED_NOW = "2026-12-11T00:00:00Z"

@@ -6,25 +6,25 @@ Nothing here creates a GCS client or calls Gemini.
 
 from __future__ import annotations
 
-import datetime as dt
+import sys
 import json
 import logging
 import sqlite3
-import sys
-from dataclasses import dataclass, replace
-from pathlib import Path
+import datetime as dt
 from typing import Any
+from pathlib import Path
+from dataclasses import replace, dataclass
 
 import pytest
 from google.api_core.exceptions import PreconditionFailed
 
-from app.db import archive_cli, retention, retention_cli
+from app.db import retention, archive_cli, retention_cli
 from app.db.archive import compress_archive
-from app.db.connection import get_connection
-from app.db.local_object_store import LocalObjectClient
-from app.db.snapshot import LocalOnlyDatabaseError, SnapshotManager, local_db_marks, write_snapshot_marker
 from tests.fake_gcs import FakeStorageClient
-from tests.test_archive import GEN, PREFIX, SNAP_BLOB, add_doc, archive_settings, export_file, make_db
+from app.db.snapshot import SnapshotManager, LocalOnlyDatabaseError, local_db_marks, write_snapshot_marker
+from app.db.connection import get_connection
+from tests.test_archive import GEN, PREFIX, SNAP_BLOB, add_doc, make_db, export_file, archive_settings
+from app.db.local_object_store import LocalObjectClient
 
 TODAY = "2027-01-06"  # 12 months -> floor 2026-01-01
 

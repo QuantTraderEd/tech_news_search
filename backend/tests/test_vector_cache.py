@@ -2,24 +2,24 @@
 
 from __future__ import annotations
 
-import itertools
-import json
 import os
+import json
+import time
 import random
 import sqlite3
+import itertools
 import threading
-import time
-from dataclasses import replace
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from app.config import Settings, get_settings
-from app.db.connection import db_session, init_db
 from app.rag import vector_cache as vc_module
+from app.config import Settings, get_settings
 from app.rag.embedder import pack_embedding
+from app.db.connection import init_db, db_session
 from app.rag.retriever import HybridRetriever
 from app.rag.vector_cache import VectorIndexCache
 from app.search.repository import SearchFilters, _build_source_where

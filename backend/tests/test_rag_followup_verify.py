@@ -8,12 +8,12 @@ No Gemini call: fake generator / suggestions, seeded test DB (tests.test_rag._se
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from tests.test_rag_followup_api import DB_DOCS, DRAM_Q, _app
+from tests.test_rag_followup_api import DRAM_Q, DB_DOCS, _app
 
 
 def _pinned_body(question: str, mode: str, answer: str = "앞 답변") -> dict[str, Any]:

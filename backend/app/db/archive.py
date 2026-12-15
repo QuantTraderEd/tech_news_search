@@ -18,36 +18,36 @@ See doc/plans/DEV_PLAN_I5_5_MONTHLY_ARCHIVE_EXPORT_RESTORE_20261211.md.
 
 from __future__ import annotations
 
+import os
+import re
+import json
+import time
 import base64
+import hashlib
+import logging
+import sqlite3
 import calendar
 import datetime as dt
-import functools
-import hashlib
-import json
-import logging
-import os
 import platform
-import re
-import sqlite3
-import subprocess
 import tempfile
-import time
-from dataclasses import dataclass
+import functools
+import subprocess
+from typing import Any, Mapping, Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 
-import google_crc32c
 import zstandard as zstd
+import google_crc32c
 
 from app.config import PROJECT_ROOT, Settings, _parse_archive_prefix
-from app.db.connection import checkpoint_truncate, optimize_fts
 from app.db.snapshot import (
     SnapshotDownloadError,
-    _check_streamed_download,
     _DecompressingSink,
     _is_precondition_failed,
+    _check_streamed_download,
     _verify_restored_sqlite_file,
 )
+from app.db.connection import optimize_fts, checkpoint_truncate
 
 logger = logging.getLogger(__name__)
 

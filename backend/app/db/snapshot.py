@@ -2,34 +2,34 @@
 
 from __future__ import annotations
 
-import base64
-import datetime as dt
+import os
 import gzip
 import json
-import logging
-import os
-import shutil
-import sqlite3
-import struct
-import tempfile
 import time
 import zlib
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from pathlib import Path
+import base64
+import shutil
+import struct
+import logging
+import sqlite3
+import datetime as dt
+import tempfile
 from typing import Any, BinaryIO, Iterator
+from pathlib import Path
+from contextlib import contextmanager
+from dataclasses import replace, dataclass
 
-import google_crc32c
 import zstandard as zstd
+import google_crc32c
 
 from app.config import Settings, get_settings
 from app.db.connection import (
-    checkpoint_truncate,
-    database_page_size,
-    db_session,
     init_db,
-    optimize_fts,
+    db_session,
     vacuum_into,
+    optimize_fts,
+    database_page_size,
+    checkpoint_truncate,
 )
 
 logger = logging.getLogger(__name__)

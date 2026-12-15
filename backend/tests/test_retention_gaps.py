@@ -11,24 +11,24 @@ No real GCS or Gemini call (tests/fake_gcs.py).
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 from typing import Any
+from pathlib import Path
 
 import pytest
 
 from app.db import retention
 from app.db.archive import object_name
-from app.ingestion.sync_service import SyncService
 from tests.test_retention import (
     FLOOR,
     PREFIX,
-    assert_invariants,
     ids_of,
     make_env,
     row_digests,
     standard_env,
+    assert_invariants,
 )
-from tests.test_sync_retention import _rows, _set_floor, _settings, _tg, _write_tg
+from tests.test_sync_retention import _tg, _rows, _settings, _write_tg, _set_floor
+from app.ingestion.sync_service import SyncService
 
 
 def test_r1_uploaded_object_that_does_not_redownload_intact_deletes_nothing_of_its_month(tmp_path: Path) -> None:

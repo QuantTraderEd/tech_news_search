@@ -8,36 +8,36 @@ talks HTTP to a small JSON/upload/download server on 127.0.0.1 (ephemeral port, 
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
-import random
 import re
-import socket
 import sys
+import json
+import base64
+import random
+import socket
+import hashlib
 import threading
 import urllib.parse
-from dataclasses import dataclass, replace
+from typing import Any, Iterator
+from pathlib import Path
+from dataclasses import replace, dataclass
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from email.parser import BytesParser
 from email.policy import HTTP
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any, Iterator
 
-import google_crc32c
 import pytest
 import zstandard as zstd
-from google.auth.credentials import AnonymousCredentials
+import google_crc32c
 from google.cloud import storage
+from google.auth.credentials import AnonymousCredentials
 
 from app.db.archive import (
+    ArchiveStore,
     ArchiveManifest,
     ArchiveObjectConflictError,
-    ArchiveStore,
-    compress_archive,
     object_name,
+    compress_archive,
 )
-from tests.test_archive import GEN, PREFIX, archive_settings, export_file, make_db
+from tests.test_archive import GEN, PREFIX, make_db, export_file, archive_settings
 
 _BUCKET = "test-bucket"
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from app.db import retention
-from tests.test_retention import assert_invariants, standard_env
+from tests.test_retention import standard_env, assert_invariants
 
 
 def _work_files(db: Path) -> list[str]:

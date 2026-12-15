@@ -19,23 +19,23 @@ import pytest
 
 import app.db.archive as archive_mod
 import tests.fake_gcs as fake_gcs_mod
-from app.db.archive import ArchiveObjectConflictError, ArchiveVerifyError, RestoreConflictError, object_name
-from app.db.connection import get_connection, init_db
-from app.db.pull_snapshot_cli import RemoteSnapshot, write_marker
-from app.db.snapshot import compress_file
+from app.db.archive import ArchiveVerifyError, RestoreConflictError, ArchiveObjectConflictError, object_name
 from tests.fake_gcs import FakeStorageClient
+from app.db.snapshot import compress_file
+from app.db.connection import init_db, get_connection
 from tests.test_archive import (
     GEN,
     PREFIX,
     SNAP_BLOB,
     _ids,
-    _source_with_archive,
-    _store_setup,
-    archive_settings,
     make_db,
     restore,
+    _store_setup,
+    archive_settings,
+    _source_with_archive,
 )
 from tests.test_archive_cli import CLI_DOCS, CliEnv
+from app.db.pull_snapshot_cli import RemoteSnapshot, write_marker
 
 
 @pytest.mark.parametrize(

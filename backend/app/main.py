@@ -4,21 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import platform
 import sqlite3
-from contextlib import asynccontextmanager
+import platform
 from typing import Any, AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import router as api_v1_router
 from app.config import Settings, get_settings
+from app.api.routes import router as api_v1_router
 from app.db.snapshot import bootstrap_database, sqlite_dbpage_available
-from app.ingestion.sync_service import SyncPlanStore
-from app.rag.embedder import GeminiEmbedder
 from app.rag.service import RagService
+from app.rag.embedder import GeminiEmbedder
 from app.search.repository import SearchRepository
+from app.ingestion.sync_service import SyncPlanStore
 
 logger = logging.getLogger(__name__)
 

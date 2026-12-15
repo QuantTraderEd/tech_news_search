@@ -14,20 +14,20 @@ gaps are never refilled; a turn may cite only its own numbers. URLs, titles and 
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+import json
 from typing import Any
+from dataclasses import field, dataclass
+from collections.abc import Mapping, Callable, Iterable, Sequence
 
 from app.rag.excerpt import EXCERPT_NOTE, KeywordMatcher
 from app.rag.retriever import (
-    _ENGLISH_STOPWORDS,
-    _KOREAN_STOPWORDS,
     _TOKEN_SPLIT_RE,
+    _KOREAN_STOPWORDS,
+    _ENGLISH_STOPWORDS,
     RetrievedDoc,
-    extract_rag_keywords,
     strip_time_phrases,
+    extract_rag_keywords,
 )
 
 # Code constants of the plan (settings cover the operator knobs: enabled, max turns, max docs, suggestions).

@@ -15,28 +15,28 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from pathlib import Path
 from typing import Any
+from pathlib import Path
 
 import pytest
 
 from app.db import retention, retention_cli
 from app.db.archive import compress_archive
 from app.db.snapshot import decompress_file, write_snapshot_marker
-from tests.test_archive import GEN, SNAP_BLOB, export_file, make_db
+from tests.test_archive import GEN, SNAP_BLOB, make_db, export_file
 from tests.test_retention import (
-    FLOOR,
     SNAP,
+    FLOOR,
     RollEnv,
-    assert_invariants,
     ids_of,
     row_digests,
     standard_env,
+    assert_invariants,
 )
 from tests.test_retention_api import Api
 from tests.test_retention_api import fixed_today as fixed_today  # noqa: F401 - autouse fixture (today = TODAY)
-from tests.test_retention_cli import CLI_DOCS, Env
 from tests.test_retention_cli import TODAY as CLI_TODAY
+from tests.test_retention_cli import CLI_DOCS, Env
 from tests.test_retention_scripts import RETENTION_SCRIPT, _function
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]

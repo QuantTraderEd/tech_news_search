@@ -1,14 +1,14 @@
 """Database schema, SQLite WAL connection management, and Cloud Run GCS snapshot helpers."""
 
+from .snapshot import SnapshotStatus, SnapshotManager, SnapshotConflictError, bootstrap_database
 from .connection import (
     SCHEMA_PATH,
-    checkpoint_truncate,
-    db_session,
-    get_connection,
     init_db,
+    db_session,
     optimize_fts,
+    get_connection,
+    checkpoint_truncate,
 )
-from .snapshot import SnapshotConflictError, SnapshotManager, SnapshotStatus, bootstrap_database
 
 __all__ = [
     "SCHEMA_PATH",

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import datetime as dt
-import json
 import re
-from dataclasses import dataclass
-from pathlib import Path
+import json
+import datetime as dt
 from typing import Any, Literal
+from pathlib import Path
+from dataclasses import dataclass
 
 from app.config import NEWS_FILE_METADATA, TELEGRAM_EXCLUDED_CHANNELS, Settings, get_settings
 

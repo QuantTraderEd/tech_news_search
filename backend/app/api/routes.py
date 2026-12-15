@@ -2,36 +2,36 @@
 
 from __future__ import annotations
 
-import asyncio
-import datetime as dt
 import hmac
 import json
-from typing import Iterator, Literal
+import asyncio
+import datetime as dt
+from typing import Literal, Iterator
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import Query, Header, Depends, Request, APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from app.db import retention
+from app.config import Settings
 from app.api.schemas import (
-    ContentDetail,
-    HealthResponse,
-    RagAskConversationResponse,
-    RagAskRequest,
-    RagAskResponse,
-    RetentionRollRequest,
-    RetentionRollResponse,
-    SearchResponse,
-    StatsResponse,
     SyncRequest,
     SyncResponse,
+    ContentDetail,
+    RagAskRequest,
+    StatsResponse,
+    HealthResponse,
+    RagAskResponse,
+    SearchResponse,
+    RetentionRollRequest,
+    RetentionRollResponse,
+    RagAskConversationResponse,
 )
-from app.config import Settings
-from app.db import retention
 from app.db.snapshot import SnapshotConflictError
-from app.ingestion.sync_service import SyncService
+from app.rag.service import RagService, RagConversationAnswer, RagNotConfiguredError
 from app.rag.followup import ConversationError, validate_conversation
-from app.rag.service import RagConversationAnswer, RagNotConfiguredError, RagService
 from app.search.repository import SearchFilters, SearchRepository
+from app.ingestion.sync_service import SyncService
 
 router = APIRouter(prefix="/api/v1", tags=["search"])
 

@@ -3,28 +3,28 @@
 from __future__ import annotations
 
 import random
-from dataclasses import replace
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
 from app.config import (
-    DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS,
     MAX_RAG_EXCERPT_HEAD_EXTRA_CHARS,
+    DEFAULT_RAG_EXCERPT_HEAD_EXTRA_CHARS,
     get_settings,
 )
 from app.rag.chunks import ChunkMatch
 from app.rag.excerpt import (
-    BODY_EXCERPT_CHARS,
     GAP_MARKER,
-    MIN_GAP_CHARS,
     TAIL_MARKER,
+    MIN_GAP_CHARS,
+    BODY_EXCERPT_CHARS,
     KeywordMatcher,
-    query_focused_excerpt,
     span_excerpt,
+    query_focused_excerpt,
 )
-from app.rag.retriever import RetrievedDoc, extract_rag_keywords
 from app.rag.service import RagService, _build_user_prompt
+from app.rag.retriever import RetrievedDoc, extract_rag_keywords
 
 # 50 chars, no query keyword inside, ends on a sentence break.
 FILLER = "반도체 업황은 계절적 요인에 따라 변동했고 시장은 차분하게 반응했다. "

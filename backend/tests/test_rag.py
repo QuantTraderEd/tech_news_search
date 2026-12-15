@@ -3,26 +3,26 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
+from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 from fastapi.testclient import TestClient
 
-from app.config import get_settings
-from app.db.connection import db_session, init_db
 from app.main import create_app
+from app.config import get_settings
+from app.rag.service import RagService, extract_cited_indices
 from app.rag.embedder import (
     GeminiEmbedder,
+    pack_embedding,
+    unpack_embedding,
     build_embedding_text,
     compute_content_hash,
     compute_embedding_hash,
-    pack_embedding,
-    unpack_embedding,
 )
+from app.db.connection import init_db, db_session
 from app.rag.retriever import HybridRetriever, extract_rag_keywords
-from app.rag.service import RagService, extract_cited_indices
 from app.search.repository import SearchFilters
 
 

@@ -7,17 +7,17 @@ reanalyze and search mode). Prompts without Telegram summaries are byte-identica
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
 from app.config import get_settings
-from app.db.connection import db_session
 from app.rag.excerpt import KeywordMatcher
+from app.rag.service import RagService, _render_doc_block, _build_user_prompt
+from app.db.connection import db_session
 from app.rag.retriever import RetrievedDoc, extract_rag_keywords
-from app.rag.service import RagService, _build_user_prompt, _render_doc_block
-from tests.test_rag_followup import DRAM_Q, LEDGER, TURN1, _conv, _events, _service
+from tests.test_rag_followup import TURN1, DRAM_Q, LEDGER, _conv, _events, _service
 
 # Real collector outputs (tech_news_telegram, 2026-12-12 ~ 12-13), copied as strings.
 TG_SUMMARY = (
