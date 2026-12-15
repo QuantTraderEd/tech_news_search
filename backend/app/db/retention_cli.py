@@ -111,6 +111,17 @@ def _months_arg(value: int | None, settings: Settings) -> int:
     return months
 
 
+def _positive_int(text: str) -> int:
+    """argparse type: an integer >= 1 (refused while parsing, before any DB is opened)."""
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"정수여야 합니다: {text}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"1 이상이어야 합니다: {text}")
+    return value
+
+
 def _today_arg(value: str | None) -> dt.date:
     if value is None:
         return utc_today()
@@ -412,7 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--today", default=None, help="UTC 오늘 (YYYY-MM-DD, 기본: 지금)")
     p.add_argument("--floor", default=None, help="하한일 YYYY-MM-01 (계산한 하한일보다 늦을 수 없음)")
     p.add_argument("--months", type=int, default=None, help="보관 개월 수 (기본: RETENTION_MONTHS)")
-    p.add_argument("--max-months", type=int, default=None, help="한 번에 처리할 달 수 (기본: 전부)")
+    p.add_argument("--max-months", type=_positive_int, default=None, help="한 번에 처리할 달 수, 1 이상 (기본: 전부)")
     p.add_argument("-n", "--dry-run", action="store_true", help="계획만 출력 (DB·보관소 변경 없음)")
     p.add_argument("-y", "--yes", action="store_true", help="확인 질문 생략 (비대화식 실행 시 필요)")
     p.add_argument("--json", action="store_true")
