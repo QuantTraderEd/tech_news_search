@@ -20,6 +20,7 @@ from typing import Any, ClassVar, Literal
 
 from app.config import Settings, get_settings
 from app.db.connection import db_session
+from app.db.retention import read_state, state_summary
 from app.search.synonyms import DEFAULT_DICTIONARY, ParsedQuery, SynonymDictionary, parse_search_query
 
 logger = logging.getLogger(__name__)
@@ -1147,6 +1148,8 @@ class SearchRepository:
                 "SELECT MIN(published_date) AS min_date, MAX(published_date) AS max_date FROM contents"
             ).fetchone()
             last_synced_at = _query_last_synced_at(conn)
+            # I5-6: None without a floor, and with RETENTION_ENABLED=false (the floor is then not enforced).
+            retention = state_summary(read_state(conn)) if self.settings.retention_enabled else None
 
         return {
             "totals": totals,
@@ -1159,6 +1162,7 @@ class SearchRepository:
                 "max_date": date_row["max_date"] if date_row else None,
             },
             "last_synced_at": last_synced_at,
+            "retention": retention,
         }
 
     def get_health(self) -> dict[str, Any]:

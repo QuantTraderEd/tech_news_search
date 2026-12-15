@@ -72,6 +72,28 @@ class SnapshotDownloadError(RuntimeError):
     """
 
 
+class LocalOnlyDatabaseError(RuntimeError):
+    """The DB carries a local_db_marks row (a local retention roll or archive restore): never a production snapshot.
+
+    Rows are written by ``retention_cli roll`` and ``archive_cli restore`` (I5-6). A DB without the table, or with
+    the table empty, uploads exactly as before.
+    """
+
+
+def local_db_marks(db_path: Path) -> list[tuple[str, str]]:
+    """(kind, created_at) rows of ``local_db_marks``, read through a read-only SQLite connection ([] without table)."""
+    conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_db_marks'"
+        ).fetchone()
+        if exists is None:
+            return []
+        return [(str(r[0]), str(r[1])) for r in conn.execute("SELECT kind, created_at FROM local_db_marks ORDER BY kind")]
+    finally:
+        conn.close()
+
+
 class SnapshotConflictError(RuntimeError):
     """Raised when the GCS snapshot changed since this DB was restored (HTTP 412 on upload)."""
 
@@ -746,6 +768,12 @@ class SnapshotManager:
         db_path = self.settings.db_path
         if not db_path.is_file():
             raise FileNotFoundError(f"SQLite database does not exist at {db_path}")
+        marks = local_db_marks(db_path)
+        if marks:
+            raise LocalOnlyDatabaseError(
+                f"{db_path} is a local-only DB ({', '.join(f'{k} at {t}' for k, t in marks)}); "
+                "it is never uploaded as the production snapshot."
+            )
 
         compression = _detect_compression(self.settings.gcs_snapshot_blob)
         staging_db: Path | None = None

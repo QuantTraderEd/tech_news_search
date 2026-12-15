@@ -128,6 +128,14 @@ class DateRangeModel(BaseModel):
     max_date: str | None = None
 
 
+class RetentionInfo(BaseModel):
+    """Retention floor (I5-6): documents published before floor_date were rolled into monthly archives."""
+
+    floor_date: str
+    retention_months: int
+    last_roll_at: str | None = None
+
+
 class StatsResponse(BaseModel):
     totals: TotalsModel
     news_sources: list[NewsSourceStat]
@@ -136,6 +144,8 @@ class StatsResponse(BaseModel):
     categories: list[CategoryStat]
     date_range: DateRangeModel
     last_synced_at: str | None = None
+    # None: no floor yet (before the first roll) or RETENTION_ENABLED=false.
+    retention: RetentionInfo | None = None
 
 
 class SyncRequest(BaseModel):
@@ -197,6 +207,9 @@ class SyncResponse(BaseModel):
     # I1-1 phase 2 chunk embeddings (non-zero only with RAG_CHUNK_EMBED_ON_SYNC=true and embed=true).
     chunk_embedded_count: int = 0
     remaining_chunk_docs: int = 0
+    # I5-6: new documents published before the retention floor that were not inserted, and that floor (null = none).
+    skipped_retention: int = 0
+    retention_floor: str | None = None
 
 
 class RagConversationRef(BaseModel):
@@ -293,3 +306,62 @@ class RagAskConversationResponse(RagAskResponse):
 
     conversation: RagConversationEcho
     suggested_questions: list[str] = Field(default_factory=list)
+
+
+class RetentionRollRequest(BaseModel):
+    """POST /api/v1/retention/roll (I5-6). A delete API, so the default is a preview."""
+
+    dry_run: bool = True
+    floor: str | None = Field(default=None, description="하한일 직접 지정 (YYYY-MM-01, 계산값 이하·저장값 이상)")
+    expected_floor: str | None = Field(default=None, description="실행 때 필수: 미리보기의 floor_after")
+    expected_rows: int | None = Field(default=None, ge=0, description="실행 때 필수: 미리보기의 total_rows")
+    max_months: int = Field(default=12, ge=1, le=24)
+    time_budget_sec: float = Field(default=300.0, ge=60.0, le=480.0)
+    force_snapshot_upload: bool = False
+
+
+class RetentionMonthModel(BaseModel):
+    month: str
+    contents: int
+    embeddings: int
+    chunks: int
+    selection: Literal["month", "subset"]
+    action: Literal["verify_existing", "upload_new", "conflict"]
+    object: str = Field(description="보관 객체 이름 (GCS_ARCHIVE_PREFIX 아래 상대 경로)")
+    existing_objects: int
+    estimated_bytes: int | None = Field(
+        default=None, description="새로 올릴 달의 압축 크기 추정 (글 수 × 2.4KB, 실측 비율에서 나온 추정값)"
+    )
+    content_sha256: str
+    deleted: int | None = None
+    seconds: float | None = None
+    upload_action: str | None = None
+
+
+class RetentionRollResponse(BaseModel):
+    dry_run: bool
+    status: Literal["preview", "completed", "partial", "stopped", "noop"]
+    roll_id: str | None = None
+    today_utc: str
+    retention_months: int
+    stored_floor: str | None = None
+    computed_floor: str
+    target_floor: str
+    floor_after: str | None = None
+    snapshot_generation_before: int | None = None
+    snapshot_reload: str | None = None
+    snapshot_reload_pending: bool = False
+    months: list[RetentionMonthModel] = Field(default_factory=list)
+    total_rows: int = 0
+    deleted_count: int = 0
+    uploaded_objects: int = 0
+    verified_objects: int = 0
+    has_more_months: bool = False
+    remaining_months: list[str] = Field(default_factory=list)
+    stopped: dict[str, str] | None = None
+    fts_optimized: bool = False
+    snapshot_action: str | None = None
+    snapshot_generation: int | None = None
+    malformed_dates: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    elapsed_ms: float = 0.0
