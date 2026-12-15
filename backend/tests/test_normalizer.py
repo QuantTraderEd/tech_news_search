@@ -4,19 +4,19 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from app.ingestion.local_loader import classify_data_filename
 from app.ingestion.normalizer import (
+    clean_zdnet_title,
     clean_news_content,
     clean_news_summary,
     clean_telegram_summary,
-    clean_tweet_title_or_summary,
-    clean_tweet_translation,
-    clean_zdnet_title,
     extract_telegram_title,
     normalize_news_article,
-    normalize_telegram_message,
     normalize_twitter_post,
+    clean_tweet_translation,
+    normalize_telegram_message,
+    clean_tweet_title_or_summary,
 )
+from app.ingestion.local_loader import classify_data_filename
 
 
 def test_zdnet_title_dedup_and_author_extraction() -> None:

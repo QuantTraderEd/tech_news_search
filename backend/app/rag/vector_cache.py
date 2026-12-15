@@ -22,21 +22,21 @@ With ``chunks_enabled`` the same load also reads ``content_chunks`` (I1-1 phase 
 
 from __future__ import annotations
 
+import time
 import bisect
 import logging
 import sqlite3
 import threading
-import time
 import urllib.parse
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from typing import Any, Literal, ClassVar
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from dataclasses import field, replace, dataclass
+from collections.abc import Iterable, Sequence
 
 import numpy as np
 
 from app.rag.chunks import ChunkBest, best_chunk_per_doc
-from app.search.repository import _VALID_SOURCE_TYPES, SearchFilters, _parse_filter_csv, _stat_signature
+from app.search.repository import _VALID_SOURCE_TYPES, SearchFilters, _stat_signature, _parse_filter_csv
 
 logger = logging.getLogger(__name__)
 

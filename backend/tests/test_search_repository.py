@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import json
 import os
-import threading
+import json
 import time
+import threading
+from typing import Any, Iterator
+from pathlib import Path
 from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
-from typing import Any, Iterator
 
 import pytest
 
 import app.search.repository as repository_module
 from app.config import get_settings
-from app.db.connection import db_session, get_connection, init_db
-from app.search.repository import SearchFilters, SearchRepository
+from app.db.connection import init_db, db_session, get_connection
 from app.search.synonyms import parse_search_query
+from app.search.repository import SearchFilters, SearchRepository
 
 
 def _seed_search_db(tmp_path: Path) -> SearchRepository:

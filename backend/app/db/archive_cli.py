@@ -18,47 +18,47 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import json
+import time
+import shutil
+import logging
+import sqlite3
 import argparse
 import datetime as dt
-import json
-import logging
-import os
-import shutil
-import sqlite3
-import sys
 import tempfile
-import time
-from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any, Callable
+from pathlib import Path
+from dataclasses import replace, dataclass
 
 from app.config import Settings, get_settings
 from app.db.archive import (
+    RESTORE_POLICIES,
     ARCHIVE_OBJECT_SUFFIX,
     DEFAULT_CLOSE_GRACE_DAYS,
-    RESTORE_POLICIES,
-    ArchiveError,
-    ArchiveManifest,
-    ArchiveStore,
-    ArchiveVerifyError,
     RemotePart,
     RestorePlan,
+    ArchiveError,
+    ArchiveStore,
+    ArchiveManifest,
+    ArchiveVerifyError,
+    export_month,
+    month_counts,
+    plan_restore,
     apply_restore,
     compare_with_db,
-    compress_archive,
-    decompress_archive,
-    export_month,
     is_month_closed,
-    malformed_date_count,
-    month_counts,
+    compress_archive,
     parse_month_spec,
-    plan_restore,
+    decompress_archive,
     verify_archive_file,
+    malformed_date_count,
 )
-from app.db.connection import get_connection, init_db
-from app.db.pull_snapshot_cli import LOG_DATEFMT, LOG_FORMAT, find_open_handles
-from app.db.retention import MARK_ARCHIVE_RESTORE, mark_local_db
 from app.db.snapshot import SnapshotManager, read_snapshot_marker, snapshot_marker_path
+from app.db.retention import MARK_ARCHIVE_RESTORE, mark_local_db
+from app.db.connection import init_db, get_connection
+from app.db.pull_snapshot_cli import LOG_FORMAT, LOG_DATEFMT, find_open_handles
 
 # `python -m` 으로 실행하면 __name__ 이 "__main__" 이 되므로 이름을 고정해 app.* 로거 계층에 둔다.
 logger = logging.getLogger("app.db.archive_cli")

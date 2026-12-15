@@ -8,36 +8,36 @@ verified I5-5 archive object with the same content_sha256 (R1, R2). Sync never i
 
 from __future__ import annotations
 
-import datetime as dt
-import json
-import logging
 import re
-import shutil
-import sqlite3
-import tempfile
+import json
 import time
 import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
+import shutil
+import logging
+import sqlite3
+import datetime as dt
+import tempfile
 from typing import Any, Callable
+from pathlib import Path
+from dataclasses import field, dataclass
 
 from app.db.archive import (
     _WELL_FORMED_DATE_SQL,
+    RemotePart,
     ArchiveError,
     ArchiveStore,
-    ArchiveVerifyError,
-    RemotePart,
     VerifiedPart,
-    compress_archive,
-    default_created_by,
-    export_month,
-    is_month_closed,
-    malformed_date_count,
-    month_counts,
-    month_digest,
+    ArchiveVerifyError,
     next_month,
     object_name,
     parse_month,
+    export_month,
+    month_counts,
+    month_digest,
+    is_month_closed,
+    compress_archive,
+    default_created_by,
+    malformed_date_count,
 )
 from app.db.connection import SCHEMA_PATH, optimize_fts
 
@@ -558,8 +558,8 @@ def is_storage_error(exc: BaseException | None) -> bool:
     if isinstance(exc, (ConnectionError, TimeoutError)):
         return True
     try:
-        from google.api_core.exceptions import GoogleAPIError
         from google.auth.exceptions import GoogleAuthError
+        from google.api_core.exceptions import GoogleAPIError
     except ImportError:  # pragma: no cover - shipped with google-cloud-storage
         return False
     if isinstance(exc, (GoogleAPIError, GoogleAuthError)):
@@ -986,8 +986,8 @@ def run_roll_request(
     first (step 1), init_db, plan, compare with the preview values (409 plan_changed), roll, upload the snapshot.
     ``on_commit`` runs after the first commit (the route invalidates its caches then, even if a later step fails).
     """
-    from app.db.connection import get_connection, init_db
     from app.db.snapshot import SnapshotManager
+    from app.db.connection import init_db, get_connection
 
     started = time.perf_counter()
     _check_service(settings)

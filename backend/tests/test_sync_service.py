@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import json
-import logging
 import os
-import sqlite3
+import json
 import time
-from dataclasses import replace
+import logging
+import sqlite3
 from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from app.config import get_settings
-from app.db.connection import db_session
-from app.db.snapshot import SnapshotConflictError, SnapshotManager, bootstrap_database
-from app.ingestion.sync_service import SyncService
 from tests.fake_gcs import FakeStorageClient
+from app.db.snapshot import SnapshotManager, SnapshotConflictError, bootstrap_database
+from app.db.connection import db_session
+from app.ingestion.sync_service import SyncService
 
 # Re-exported for tests/test_telegram_archive.py.
 _FakeStorageClient = FakeStorageClient
@@ -1154,8 +1154,8 @@ def _add_embeddings(cfg, value: float) -> int:
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs Linux /proc/self/fd")
 def test_release_db_handles_lets_the_real_vector_cache_drop_the_replaced_db(tmp_path: Path) -> None:
     """DEV_PLAN_I5_8 §7.1-16: the watcher pins the old (unlinked) DB after a reload until release_db_handles()."""
-    from app.rag.retriever import HybridRetriever
     from app.rag.service import RagService
+    from app.rag.retriever import HybridRetriever
     from app.rag.vector_cache import VectorIndexCache
 
     for sub in ("dev", "inst"):

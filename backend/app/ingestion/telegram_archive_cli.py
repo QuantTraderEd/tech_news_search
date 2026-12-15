@@ -12,33 +12,33 @@ Usage: ``python -m app.ingestion.telegram_archive_cli <command> --channel <name>
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import json
-import logging
 import re
 import sys
-from collections import Counter
-from pathlib import Path
+import json
+import logging
+import argparse
+import datetime as dt
 from typing import Any
+from pathlib import Path
+from collections import Counter
 
 from app.config import TELEGRAM_ARCHIVE_MIGRATIONS, Settings, get_settings
-from app.db.connection import db_session, init_db
+from app.db.connection import init_db, db_session
 from app.ingestion.local_loader import TELEGRAM_FILENAME_RE
 from app.ingestion.sync_service import SyncService
 from app.ingestion.telegram_archive import (
     KST,
-    AnchorMatchReport,
     ArchivePost,
     ReferenceMessage,
+    AnchorMatchReport,
+    overrides_path,
     is_archive_channel,
     load_archive_anchors,
     match_archive_anchors,
     normalize_channel_key,
-    overrides_path,
-    reference_messages_from_payload,
     restore_archive_posts,
     split_archive_messages,
+    reference_messages_from_payload,
 )
 
 logger = logging.getLogger(__name__)

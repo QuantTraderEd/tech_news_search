@@ -6,14 +6,14 @@ No real GCS or Gemini call: GCS is tests/fake_gcs.py, embeddings are arbitrary b
 
 from __future__ import annotations
 
-import base64
-import datetime as dt
-import hashlib
 import json
+import base64
+import hashlib
 import sqlite3
-from dataclasses import replace
-from pathlib import Path
+import datetime as dt
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 import pytest
 import zstandard as zstd
@@ -23,32 +23,32 @@ from app.config import DEFAULT_GCS_ARCHIVE_PREFIX, Settings, get_settings
 from app.db.archive import (
     ARCHIVE_TABLES,
     ArchiveError,
-    ArchiveManifest,
-    ArchiveObjectConflictError,
     ArchiveStore,
+    ArchiveManifest,
     ArchiveVerifyError,
     RestoreConflictError,
-    apply_restore,
-    canonical_line,
-    compress_archive,
-    compute_hashes,
-    decompress_archive,
-    export_month,
-    is_month_closed,
-    malformed_date_count,
-    manifest_hashes,
-    month_counts,
+    ArchiveObjectConflictError,
     next_month,
     object_name,
     parse_month,
+    export_month,
+    month_counts,
+    plan_restore,
+    apply_restore,
+    canonical_line,
+    compute_hashes,
+    is_month_closed,
+    manifest_hashes,
+    compress_archive,
     parse_month_spec,
     parse_object_name,
-    plan_restore,
+    decompress_archive,
     verify_archive_file,
+    malformed_date_count,
 )
-from app.db.connection import SCHEMA_PATH, get_connection, init_db
-from app.db.pull_snapshot_cli import RemoteSnapshot, is_unchanged, write_marker
 from tests.fake_gcs import FakeStorageClient, crc32c_b64
+from app.db.connection import SCHEMA_PATH, init_db, get_connection
+from app.db.pull_snapshot_cli import RemoteSnapshot, is_unchanged, write_marker
 
 SNAP_BLOB = "search_db/news_search.db.zst"
 PREFIX = "search_db/archive/v1"

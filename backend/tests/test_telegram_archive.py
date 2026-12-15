@@ -2,29 +2,29 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import json
-from dataclasses import replace
+import datetime as dt
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
-from app.db.connection import db_session
 from app.ingestion import telegram_archive
+from app.db.connection import db_session
+from tests.test_sync_service import _make_settings, _FakeStorageClient
 from app.ingestion.local_loader import classify_data_filename
 from app.ingestion.sync_service import SyncService
 from app.ingestion.telegram_archive import (
     ArchiveAnchor,
     ReferenceMessage,
-    match_archive_anchors,
     match_key,
-    normalize_archive_channel_messages,
     parse_anchor_payload,
     parse_archive_header,
+    match_archive_anchors,
     split_archive_messages,
+    normalize_archive_channel_messages,
 )
 from app.ingestion.telegram_archive_cli import build_overrides, reindex_channel
-from tests.test_sync_service import _FakeStorageClient, _make_settings
 
 UTC = dt.timezone.utc
 

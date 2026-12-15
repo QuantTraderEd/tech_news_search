@@ -3,25 +3,25 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import replace
-from datetime import date
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from datetime import date
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from app.config import Settings, get_settings
-from app.db.connection import db_session, init_db
 from app.rag.embedder import pack_embedding
+from app.db.connection import init_db, db_session
 from app.rag.retriever import (
     HybridRetriever,
-    detect_recency_intent,
-    extract_rag_keywords,
+    select_diverse,
     normalize_title,
     recency_factors,
-    select_diverse,
     strip_time_phrases,
+    extract_rag_keywords,
+    detect_recency_intent,
 )
 from app.search.repository import SearchFilters
 

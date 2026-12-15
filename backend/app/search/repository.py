@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-import bisect
-import copy
-import functools
-import json
-import logging
-import math
 import os
 import re
-import sqlite3
-import threading
+import copy
+import json
+import math
 import time
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+import bisect
+import logging
+import sqlite3
+import functools
+import threading
+from typing import Any, Literal, ClassVar
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from dataclasses import dataclass
+from collections.abc import Mapping, Iterable, Sequence, Collection
 
 from app.config import Settings, get_settings
-from app.db.connection import db_session
 from app.db.retention import read_state, state_summary
+from app.db.connection import db_session
 from app.search.synonyms import DEFAULT_DICTIONARY, ParsedQuery, SynonymDictionary, parse_search_query
 
 logger = logging.getLogger(__name__)

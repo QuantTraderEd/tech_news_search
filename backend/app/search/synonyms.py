@@ -37,12 +37,12 @@ Excluded forms (format version 3, see ``doc/plans/DEV_PLAN_I1_FOLLOWUP_SEARCH_DI
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from pathlib import Path
+import json
 from typing import Any
+from pathlib import Path
+from dataclasses import field, dataclass
+from collections.abc import Mapping
 
 SYNONYMS_PATH = Path(__file__).with_name("synonyms.json")
 

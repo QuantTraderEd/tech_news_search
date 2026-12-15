@@ -6,30 +6,30 @@ No real GCS, no Gemini, no network.
 
 from __future__ import annotations
 
-import datetime as dt
 import io
-import json
 import os
 import re
-import sqlite3
-import stat
-import subprocess
 import sys
-from dataclasses import dataclass, replace
-from pathlib import Path
+import json
+import stat
+import sqlite3
+import datetime as dt
+import subprocess
 from typing import Any, Callable
+from pathlib import Path
+from dataclasses import replace, dataclass
 
 import pytest
 from google.auth.exceptions import DefaultCredentialsError
 
 from app.config import Settings
-from app.db.archive import decompress_archive, read_manifest
-from app.db.archive_cli import main
-from app.db.connection import get_connection
-from app.db.pull_snapshot_cli import RemoteSnapshot, write_marker
-from app.db.snapshot import compress_file
+from app.db.archive import read_manifest, decompress_archive
 from tests.fake_gcs import FakeGcsBucket, FakeStorageClient, crc32c_b64
-from tests.test_archive import GEN, PREFIX, SNAP_BLOB, archive_settings, make_db
+from app.db.snapshot import compress_file
+from app.db.connection import get_connection
+from app.db.archive_cli import main
+from tests.test_archive import GEN, PREFIX, SNAP_BLOB, make_db, archive_settings
+from app.db.pull_snapshot_cli import RemoteSnapshot, write_marker
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = BACKEND_DIR.parent

@@ -23,31 +23,31 @@ embedded head can still become a (single) vector candidate. Without stored chunk
 
 from __future__ import annotations
 
+import re
 import json
 import logging
-import re
 import sqlite3
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from datetime import date, datetime, timezone, timedelta
+from dataclasses import field, dataclass
+from collections.abc import Callable, Sequence
 
 import numpy as np
 
 from app.config import Settings, get_settings
-from app.db.connection import db_session
-from app.rag.chunks import ChunkBest, ChunkMatch, best_chunk_per_doc, fuse_chunk_scores
+from app.rag.chunks import ChunkBest, ChunkMatch, fuse_chunk_scores, best_chunk_per_doc
 from app.rag.embedder import GeminiEmbedder
+from app.db.connection import db_session
+from app.search.synonyms import parse_search_query
 from app.rag.vector_cache import VectorIndexCache
 from app.search.repository import (
     SearchFilters,
-    _build_source_where,
-    _can_use_word_fts,
-    _escape_fts_literal,
     extract_snippet,
+    _can_use_word_fts,
+    _build_source_where,
+    _escape_fts_literal,
 )
-from app.search.synonyms import parse_search_query
 
 logger = logging.getLogger(__name__)
 
@@ -616,7 +616,7 @@ class HybridRetriever:
         # I1-4 follow-up: whole-word dictionary terms ("Intel") must not match inside other words ("intelligence");
         # I1 follow-up: excluded forms of dictionary terms ("애플리케이션" for "애플", "dramatically" for "DRAM")
         # do not count either. Local import keeps this track's edit inside this function.
-        from app.search.repository import dictionary_term_guard, word_prefix_guard
+        from app.search.repository import word_prefix_guard, dictionary_term_guard
 
         if tri_terms:
             expr = " OR ".join(_escape_fts_literal(t) for t in tri_terms)

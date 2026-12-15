@@ -20,50 +20,50 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import json
+import time
+import shutil
+import logging
+import sqlite3
 import argparse
 import datetime as dt
-import json
-import logging
-import os
-import shutil
-import sqlite3
-import sys
 import tempfile
-import time
-from dataclasses import replace
-from pathlib import Path
 from typing import Any, Callable
+from pathlib import Path
+from dataclasses import replace
 
 from app.config import RETENTION_MONTHS_RANGE, Settings, get_settings
 from app.db.archive import (
     ArchiveError,
     ArchiveStore,
-    decompress_archive,
-    malformed_date_count,
     month_counts,
     parse_object_name,
+    decompress_archive,
     verify_archive_file,
-)
-from app.db.connection import get_connection, init_db
-from app.db.local_object_store import LocalObjectClient
-from app.db.pull_snapshot_cli import LOG_DATEFMT, LOG_FORMAT
-from app.db.retention import (
-    MARK_LOCAL_ROLL,
-    MARKS_TABLE,
-    RetentionError,
-    RetentionFloorError,
-    RollPlan,
-    RollReport,
-    check_expected,
-    compute_floor,
-    execute_roll,
-    mark_local_db,
-    month_rows,
-    plan_roll,
-    read_state,
-    utc_today,
+    malformed_date_count,
 )
 from app.db.snapshot import read_snapshot_marker
+from app.db.retention import (
+    MARKS_TABLE,
+    MARK_LOCAL_ROLL,
+    RollPlan,
+    RollReport,
+    RetentionError,
+    RetentionFloorError,
+    plan_roll,
+    utc_today,
+    month_rows,
+    read_state,
+    execute_roll,
+    compute_floor,
+    mark_local_db,
+    check_expected,
+)
+from app.db.connection import init_db, get_connection
+from app.db.pull_snapshot_cli import LOG_FORMAT, LOG_DATEFMT
+from app.db.local_object_store import LocalObjectClient
 
 logger = logging.getLogger("app.db.retention_cli")
 

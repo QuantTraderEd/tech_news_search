@@ -2,38 +2,38 @@
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import json
-import logging
-import sqlite3
 import sys
-import threading
+import json
 import time
 import uuid
-from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+import logging
+import sqlite3
+import argparse
+import datetime as dt
+import threading
+from typing import Any, Literal, Callable
+from dataclasses import field, dataclass
 
 from app.config import NEWS_MEDIA_LABELS, TELEGRAM_CHANNEL_META, Settings, get_settings
-from app.db.connection import db_session, init_db, optimize_fts
+from app.db.snapshot import SnapshotManager, SnapshotConflictError
 from app.db.retention import read_floor
-from app.db.snapshot import SnapshotConflictError, SnapshotManager
-from app.ingestion.gcs_loader import discover_gcs_files, load_gcs_json
-from app.ingestion.local_loader import (
-    SourceFileItem,
-    discover_local_files,
-    encode_file_cursor,
-    load_local_json,
-    normalize_ymd,
-    parse_scope,
-    slice_items_after_cursor,
-)
+from app.db.connection import init_db, db_session, optimize_fts
+from app.ingestion.gcs_loader import load_gcs_json, discover_gcs_files
 from app.ingestion.normalizer import (
     NormalizedContent,
     normalize_news_article,
-    normalize_news_summary_record,
-    normalize_telegram_message,
     normalize_twitter_post,
+    normalize_telegram_message,
+    normalize_news_summary_record,
+)
+from app.ingestion.local_loader import (
+    SourceFileItem,
+    parse_scope,
+    normalize_ymd,
+    load_local_json,
+    encode_file_cursor,
+    discover_local_files,
+    slice_items_after_cursor,
 )
 from app.ingestion.telegram_archive import is_archive_channel, normalize_archive_channel_messages
 

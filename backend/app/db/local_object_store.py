@@ -14,14 +14,14 @@ interrupted upload leaves no listed object. There is no delete / rewrite / compo
 
 from __future__ import annotations
 
+import os
+import json
+import time
 import base64
 import datetime as dt
-import json
-import os
 import tempfile
-import time
-from pathlib import Path
 from typing import IO, Any, Iterator
+from pathlib import Path
 
 import google_crc32c
 from google.api_core.exceptions import NotFound, PreconditionFailed

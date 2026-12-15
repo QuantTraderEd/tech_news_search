@@ -1,8 +1,8 @@
 """Hybrid RAG modules: SQLite float16 embeddings, RRF hybrid retriever, and grounded Gemini synthesis."""
 
-from .embedder import EmbedStats, GeminiEmbedder, build_embedding_text, pack_embedding, unpack_embedding
-from .retriever import HybridRetriever, RetrievedDoc, extract_rag_keywords
-from .service import RagAnswer, RagReferenceItem, RagService, extract_cited_indices
+from .service import RagAnswer, RagService, RagReferenceItem, extract_cited_indices
+from .embedder import EmbedStats, GeminiEmbedder, pack_embedding, unpack_embedding, build_embedding_text
+from .retriever import RetrievedDoc, HybridRetriever, extract_rag_keywords
 
 __all__ = [
     "EmbedStats",

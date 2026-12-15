@@ -27,13 +27,13 @@ Object metadata and upload fault injection (I5-5 archive objects; defaults keep 
 
 from __future__ import annotations
 
-import base64
-import datetime as dt
-import hashlib
 import json
-from dataclasses import dataclass
-from pathlib import Path
+import base64
+import hashlib
+import datetime as dt
 from typing import IO, Callable, Iterable
+from pathlib import Path
+from dataclasses import dataclass
 
 import google_crc32c
 from google.api_core.exceptions import NotFound, PreconditionFailed

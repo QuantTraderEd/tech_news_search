@@ -2,28 +2,28 @@
 
 from __future__ import annotations
 
-import datetime as dt
-import logging
 import re
-import sqlite3
 import stat
-from dataclasses import replace
+import logging
+import sqlite3
+import datetime as dt
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
 from app.config import get_settings
-from app.db.connection import db_session, init_db
+from tests.fake_gcs import crc32c_b64, split_chunks
+from app.db.snapshot import compress_file
+from app.db.connection import init_db, db_session
 from app.db.pull_snapshot_cli import (
     PullError,
-    backup_database,
-    find_open_handles,
     main,
     marker_path,
     pull_snapshot,
+    backup_database,
+    find_open_handles,
 )
-from app.db.snapshot import compress_file
-from tests.fake_gcs import crc32c_b64, split_chunks
 
 BLOB = "search_db/news_search.db.zst"
 

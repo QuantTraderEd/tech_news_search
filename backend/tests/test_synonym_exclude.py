@@ -3,41 +3,41 @@ in search, RAG, and snippets."""
 
 from __future__ import annotations
 
+import re
+import sys
 import json
 import logging
-import re
 import sqlite3
 import subprocess
-import sys
-from dataclasses import replace
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
 import app.search.repository as repository_module
 from app.config import get_settings
-from app.db.connection import db_session, init_db
+from app.db.connection import init_db, db_session
 from app.rag.retriever import HybridRetriever, extract_rag_keywords
+from app.search.synonyms import (
+    SYNONYMS_PATH,
+    DEFAULT_DICTIONARY,
+    SynonymDictionaryError,
+    parse_search_query,
+    build_synonym_dictionary,
+)
 from app.search.repository import (
     SearchFilters,
-    SearchRepository,
     TermExclusion,
-    _classify_query_plan,
-    _cover_tokens_expr,
-    _whole_word_guard,
-    dictionary_term_guard,
+    SearchRepository,
     extract_snippet,
-    resolve_exclusion_exprs,
     whole_word_guard,
+    _whole_word_guard,
     word_prefix_guard,
-)
-from app.search.synonyms import (
-    DEFAULT_DICTIONARY,
-    SYNONYMS_PATH,
-    SynonymDictionaryError,
-    build_synonym_dictionary,
-    parse_search_query,
+    _cover_tokens_expr,
+    _classify_query_plan,
+    dictionary_term_guard,
+    resolve_exclusion_exprs,
 )
 
 # Terms chosen from the real-DB measurement in doc/plans/DEV_PLAN_I1_FOLLOWUP_SEARCH_DICT_BOUNDARY_20261209.md.

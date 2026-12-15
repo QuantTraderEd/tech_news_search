@@ -2,44 +2,44 @@
 
 from __future__ import annotations
 
-import dataclasses
-import hashlib
+import re
 import json
 import random
-import re
+import hashlib
 import sqlite3
-from dataclasses import replace
-from pathlib import Path
+import dataclasses
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from app.config import Settings, get_settings
-from app.db.connection import db_session, init_db
-from app.db.optimize_cli import database_fingerprint
-from app.ingestion.sync_service import SyncService
 from app.rag import chunks as chunks_module
+from app.config import Settings, get_settings
 from app.rag.chunks import (
     CHUNK_MAX_CHARS,
+    MAX_CHUNKS_PER_DOC,
     CHUNK_MIN_DOC_CHARS,
     CHUNK_OVERLAP_CHARS,
     HEAD_EMBEDDED_CHARS,
-    MAX_CHUNKS_PER_DOC,
     ChunkBest,
     ChunkMatch,
     chunk_spans,
-    compute_chunk_hash,
-    embed_pending_chunks,
     fuse_chunk_scores,
+    compute_chunk_hash,
     plan_pending_chunks,
+    embed_pending_chunks,
 )
-from app.rag.embedder import EmbeddingRateLimitError, GeminiEmbedder
-from app.rag.excerpt import BODY_EXCERPT_CHARS, EXCERPT_NOTE, GAP_MARKER, TAIL_MARKER, span_excerpt
-from app.rag.retriever import HybridRetriever
+from app.rag.excerpt import GAP_MARKER, TAIL_MARKER, EXCERPT_NOTE, BODY_EXCERPT_CHARS, span_excerpt
 from app.rag.service import _build_user_prompt
+from app.rag.embedder import GeminiEmbedder, EmbeddingRateLimitError
+from app.db.connection import init_db, db_session
+from app.rag.retriever import HybridRetriever
+from app.db.optimize_cli import database_fingerprint
 from app.rag.vector_cache import VectorIndexCache
 from app.search.repository import SearchFilters
+from app.ingestion.sync_service import SyncService
 
 DIM = 64
 # Made-up concept words: the query uses the Latin spelling, documents the Hangul one, so FTS never matches them and

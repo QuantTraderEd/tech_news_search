@@ -6,36 +6,36 @@ No real GCS or Gemini call: GCS is tests/fake_gcs.py, embeddings are arbitrary b
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import sqlite3
-from dataclasses import dataclass, replace
-from pathlib import Path
+import datetime as dt
 from typing import Any, Callable
+from pathlib import Path
+from dataclasses import replace, dataclass
 
 import pytest
 from google.api_core.exceptions import ServiceUnavailable
 
 import app.db.archive as archive_mod
-from app.config import DEFAULT_RETENTION_MONTHS, Settings, get_settings
 from app.db import retention
+from app.config import DEFAULT_RETENTION_MONTHS, Settings, get_settings
 from app.db.archive import (
     ARCHIVE_TABLES,
     ArchiveStore,
-    apply_restore,
-    compress_archive,
-    decompress_archive,
+    object_name,
     export_month,
     month_digest,
-    object_name,
     plan_restore,
+    apply_restore,
     read_manifest,
     table_columns,
+    compress_archive,
+    decompress_archive,
 )
-from app.db.connection import get_connection, init_db
-from app.db.snapshot import SnapshotConflictError, SnapshotManager, read_snapshot_marker
 from tests.fake_gcs import FakeGcsBucket, FakeStorageClient
-from tests.test_archive import MODEL, add_doc, export_file, make_db
+from app.db.snapshot import SnapshotManager, SnapshotConflictError, read_snapshot_marker
+from app.db.connection import init_db, get_connection
+from tests.test_archive import MODEL, add_doc, make_db, export_file
 
 # ---------------------------------------------------------------------------------------------
 # T2 settings

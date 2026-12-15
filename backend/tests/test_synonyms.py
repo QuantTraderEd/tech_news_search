@@ -2,34 +2,34 @@
 
 from __future__ import annotations
 
-import json
 import re
+import sys
+import json
 import shutil
 import subprocess
-import sys
-from dataclasses import replace
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
 import app.search.synonyms as synonyms_module
 from app.config import get_settings
-from app.db.connection import db_session, init_db
+from app.db.connection import init_db, db_session
 from app.rag.retriever import HybridRetriever, extract_rag_keywords
-from app.search.repository import SearchFilters, SearchRepository, _classify_query_plan
 from app.search.synonyms import (
-    DEFAULT_DICTIONARY,
-    SYNONYM_GROUPS,
     SYNONYMS_PATH,
+    SYNONYM_GROUPS,
+    DEFAULT_DICTIONARY,
     ParsedQuery,
     SynonymDictionary,
     SynonymDictionaryError,
-    build_synonym_dictionary,
-    load_synonym_dictionary,
     parse_search_query,
+    load_synonym_dictionary,
+    build_synonym_dictionary,
 )
-from tests.test_deployment_configs import BACKEND_DOCKERIGNORE, _dockerignore_patterns, _is_docker_ignored
+from app.search.repository import SearchFilters, SearchRepository, _classify_query_plan
+from tests.test_deployment_configs import BACKEND_DOCKERIGNORE, _is_docker_ignored, _dockerignore_patterns
 
 # The 32 groups that were hard-coded in synonyms.py before I1-4 (regression baseline).
 LEGACY_GROUPS: tuple[tuple[str, ...], ...] = (

@@ -7,28 +7,28 @@ with assert_invariants. "Today" is fixed through retention.utc_today; no Gemini 
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import replace
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 from google.api_core.exceptions import ServiceUnavailable
 
 from app.db import retention
-from app.db.connection import init_db
-from app.db.snapshot import SnapshotManager, snapshot_marker_path
 from app.main import create_app
+from app.db.snapshot import SnapshotManager, snapshot_marker_path
+from app.db.connection import init_db
 from tests.test_retention import (
-    FLOOR,
     SNAP,
+    FLOOR,
     TODAY,
     RollEnv,
-    assert_invariants,
     make_env,
-    roll_settings,
     standard_env,
+    roll_settings,
     work_leftovers,
+    assert_invariants,
 )
 
 URL = "/api/v1/retention/roll"

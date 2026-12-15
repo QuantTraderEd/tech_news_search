@@ -8,29 +8,29 @@ and ``AnonymousCredentials``; nothing leaves the machine.
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
+import base64
 import random
 import socket
-import sqlite3
 import struct
+import hashlib
+import sqlite3
 import threading
 import urllib.parse
-from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Iterator
+from pathlib import Path
+from dataclasses import field, replace, dataclass
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-import google_crc32c
 import pytest
-from google.auth.credentials import AnonymousCredentials
+import google_crc32c
 from google.cloud import storage
+from google.auth.credentials import AnonymousCredentials
 from google.cloud.storage.exceptions import DataCorruption
 
 from app.config import get_settings
+from app.db.snapshot import SnapshotManager, SnapshotDownloadError, compress_file
 from app.db.connection import init_db
-from app.db.snapshot import SnapshotDownloadError, SnapshotManager, compress_file
 
 _BUCKET = "test-bucket"
 _BLOB = "search_db/news_search.db.zst"
