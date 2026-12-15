@@ -801,6 +801,7 @@ def execute_roll(
             try:
                 verified, origin = roller.verified_object(month, outcome)
                 report.verified_objects += 1
+                step = "after_verify"
                 _before_step("after_verify", month.month)
                 step = "delete"
                 outcome.deleted = roller.delete_month(month, verified, origin)
