@@ -48,6 +48,8 @@ MANIFEST_TABLE = "archive_manifest"
 MARKS_TABLE = "local_db_marks"
 MARK_LOCAL_ROLL = "retention_local_roll"
 MARK_ARCHIVE_RESTORE = "archive_restore"
+# RollReport.snapshot_action when the FTS optimize failed after a commit: the snapshot was not uploaded on purpose.
+SNAPSHOT_SKIPPED_FTS_FAILURE = "skipped_fts_failure"
 
 _FLOOR_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-01$")
 
@@ -755,6 +757,9 @@ def execute_roll(
 
     ``upload_snapshot`` (API: SnapshotManager.upload_snapshot(run_optimize=False)) runs when something was committed
     or ``force_snapshot_upload``; SnapshotConflictError (412) propagates. The local CLI passes None (R13).
+    A failing FTS optimize after a commit stops the call (``stopped.step="fts_optimize"``) with the report kept and
+    the snapshot not uploaded (``snapshot_action="skipped_fts_failure"``); a later ``force_snapshot_upload`` call
+    (plan noop) uploads without retrying the optimize.
     """
     if conn.in_transaction:
         raise RetentionError("롤링 연결이 트랜잭션 안에 있습니다")
@@ -830,12 +835,34 @@ def execute_roll(
             except Exception as exc:  # noqa: BLE001 - the committed months stay valid (R12)
                 if report.stopped is None:
                     roller.stop("finalize", None, exc)
+        fts_failed = False
         if report.deleted_count:
-            _before_step("fts_optimize", None)
-            optimize_fts(conn)
-            conn.commit()
-            report.fts_optimized = True
-        if upload_snapshot is not None and (report.committed or force_snapshot_upload):
+            try:
+                _before_step("fts_optimize", None)
+                optimize_fts(conn)
+                conn.commit()
+            except Exception as exc:  # noqa: BLE001 - the months are committed and valid (R12): keep the report
+                _rollback(conn)
+                fts_failed = True
+                if report.stopped is None:
+                    roller.stop("fts_optimize", None, exc)
+                if upload_snapshot is None:
+                    report.warnings.append(
+                        f"FTS 정리 실패({type(exc).__name__}: {exc}): 삭제와 하한일은 커밋되었고 검색 결과는 맞습니다"
+                    )
+                else:
+                    # Unexpected failure after the commits: do not upload in this call (conservative). The
+                    # recovery is an explicit force_snapshot_upload, which does not retry the FTS optimize.
+                    report.snapshot_action = SNAPSHOT_SKIPPED_FTS_FAILURE
+                    report.warnings.append(
+                        f"FTS 정리 실패({type(exc).__name__}: {exc}): 삭제와 하한일은 커밋되었고 검색 결과는 맞지만 "
+                        "이번 호출은 스냅샷을 올리지 않았습니다. scripts/retention_prod.sh --upload-snapshot "
+                        "(force_snapshot_upload=true)으로 올리거나 다음 동기화가 올립니다. 그 전에 인스턴스가 다시 "
+                        "시작하면 롤링 전 스냅샷으로 돌아갑니다(다시 롤링하면 검증만 하고 지움)"
+                    )
+            else:
+                report.fts_optimized = True
+        if not fts_failed and upload_snapshot is not None and (report.committed or force_snapshot_upload):
             _before_step("snapshot_upload", None)
             _require_idle(conn, "upload_snapshot")
             try:
@@ -849,7 +876,8 @@ def execute_roll(
                 if report.stopped is None:
                     roller.stop("snapshot_upload", None, exc)
                 report.warnings.append(
-                    f"스냅샷 업로드 실패({type(exc).__name__}: {exc}): force_snapshot_upload=true 로 다시 부르거나 "
+                    f"스냅샷 업로드 실패({type(exc).__name__}: {exc}): scripts/retention_prod.sh --upload-snapshot "
+                    "(force_snapshot_upload=true)으로 다시 부르거나 "
                     "다음 동기화가 올립니다. 그 전에 인스턴스가 다시 시작하면 롤링 전 스냅샷으로 돌아갑니다"
                 )
             else:
