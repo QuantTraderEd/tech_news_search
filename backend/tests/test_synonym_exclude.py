@@ -59,7 +59,7 @@ def _group(*terms: Any, **extra: Any) -> dict[str, Any]:
 
 def test_shipped_dictionary_declares_measured_exclusions() -> None:
     raw = json.loads(SYNONYMS_PATH.read_text(encoding="utf-8"))
-    assert raw["version"] == 3
+    assert raw["version"] in (3, 4)  # v4 adds "input_aliases"
     assert set(DEFAULT_DICTIONARY.exclusions) == EXPECTED_EXCLUSION_TERMS
     assert DEFAULT_DICTIONARY.exclusions_for("애플")[0] == "애플리"
     assert DEFAULT_DICTIONARY.exclusions_for("인텔") == ("인텔리", "인텔렉")
