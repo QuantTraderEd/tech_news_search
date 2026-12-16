@@ -5,7 +5,8 @@ import type { ContentDetail } from '../types/search';
 import { TELEGRAM_SUMMARY_NOTE } from '../utils/sources';
 import { ContentDetailDrawer } from './ContentDetailDrawer';
 
-const api = vi.hoisted(() => ({ fetchContentDetail: vi.fn() }));
+// fetchSimilarContents (F2-1): the drawer asks for related posts after the detail arrives; kept pending here.
+const api = vi.hoisted(() => ({ fetchContentDetail: vi.fn(), fetchSimilarContents: vi.fn() }));
 
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
@@ -68,6 +69,7 @@ const following = (a: Node, b: Node) => Boolean(a.compareDocumentPosition(b) & N
 describe('ContentDetailDrawer Telegram AI summary (I3-2)', () => {
   beforeEach(() => {
     api.fetchContentDetail.mockReset();
+    api.fetchSimilarContents.mockReset().mockImplementation(() => new Promise(() => {}));
   });
 
   it('shows the summary box before the message body, with the note under the lines', async () => {

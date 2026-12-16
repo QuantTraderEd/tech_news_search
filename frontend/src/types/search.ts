@@ -149,6 +149,33 @@ export interface ContentDetail {
 }
 
 // ---------------------------------------------------------------------------------------------
+// GET /api/v1/contents/{id}/similar (F2-1)
+// ---------------------------------------------------------------------------------------------
+
+/** Statuses the API documents; the client hides the section for anything but `ok` (unknown values included). */
+export type SimilarStatus = 'ok' | 'too_short' | 'no_embedding' | 'unavailable' | 'disabled';
+
+/** schemas.SimilarContentItem (`score` is for debugging only and never rendered) */
+export interface SimilarContentItem {
+  id: number;
+  source_type: SourceType;
+  source: string;
+  source_label: string;
+  published_date: string;
+  published_at: string;
+  title: string;
+  url: string;
+  score: number;
+}
+
+/** schemas.SimilarContentsResponse */
+export interface SimilarContentsResponse {
+  content_id: number;
+  status: SimilarStatus;
+  items: SimilarContentItem[];
+}
+
+// ---------------------------------------------------------------------------------------------
 // GET /api/v1/stats
 // ---------------------------------------------------------------------------------------------
 
