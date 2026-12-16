@@ -90,3 +90,19 @@ export function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
   return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
+
+/** The text was written in Korean (2+ Hangul syllables). Other X originals have no Hangul at all. */
+export function hasKoreanText(text: string): boolean {
+  return (text.match(/[가-힣]/g)?.length ?? 0) >= 2;
+}
+
+/**
+ * Collected X originals put every inline $ticker / @handle on its own line (`메타( \n$META\n ) 대변인`). Join those
+ * lines again. Only breaks next to a space or closing punctuation are joined, so the author's own line breaks
+ * (`$ANT\n앞으로 …`, blank lines) stay.
+ */
+export function joinInlineTags(text: string): string {
+  return text
+    .replace(/[ \t]+\n(?=[$@][A-Za-z_])/g, ' ')
+    .replace(/([$@][A-Za-z_][\w.]*)\n(?=[ \t]*[,.)\]:;!?]|[ \t]+\S)/g, '$1');
+}

@@ -21,6 +21,9 @@ from app.db.connection import init_db, db_session, optimize_fts
 from app.ingestion.gcs_loader import load_gcs_json, discover_gcs_files
 from app.ingestion.normalizer import (
     NormalizedContent,
+    is_korean_text,
+    derive_short_title,
+    has_korean_letters,
     normalize_news_article,
     normalize_twitter_post,
     normalize_telegram_message,
@@ -563,7 +566,30 @@ def _upsert_content(
             and existing["original_text"]
             and existing["clean_content"] != existing["original_text"]
         )
-        if rec.is_translated:
+        # F2-1 follow-up: a post written in Korean is its own body, so a stored "translation" (English text, refusal,
+        # rewrite from the old collector) is replaced even when the incoming record has no translation. Korean means:
+        # this record says so (our rule or the collector's "" marker), our rule on the merged original, or the row
+        # already holds its original for a post with Hangul (so a later old-format file with a translation cannot undo
+        # what a "" record decided; the final state does not depend on file order).
+        korean_original = (
+            rec.korean_original
+            or is_korean_text(merged_original_text)
+            or (not existing_is_translated and has_korean_letters(merged_original_text))
+        )
+        if korean_original:
+            merged_clean_content = merged_original_text
+            # Titles: a stored title is kept (also one derived from the old body: the first line of the original is
+            # often just "$SKHY"), except that a summarized record's title wins as before and an explicit file title
+            # replaces a title derived from the body. A record title derived from its own body counts as derived and
+            # is re-derived from the merged body, so the result does not depend on which record came first.
+            rec_title_is_derived = rec.title == derive_short_title(rec.clean_content)
+            rec_title = derive_short_title(merged_clean_content) if rec_title_is_derived else rec.title
+            title_is_derived = existing["title"] == derive_short_title(existing["clean_content"] or "")
+            if rec_title and (
+                rec.summary or not existing["title"] or (title_is_derived and not rec_title_is_derived)
+            ):
+                merged_title = rec_title
+        elif rec.is_translated:
             merged_clean_content = rec.clean_content
             # Prefer explicit/translated title over an auto-derived English stub title.
             if rec.title and (not existing_is_translated or rec.summary or not existing["title"]):
