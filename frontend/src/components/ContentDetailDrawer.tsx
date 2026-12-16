@@ -331,10 +331,13 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
             <button
               type="button"
               onClick={goBack}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              aria-label="이전 글로"
+              title="이전 글로"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg p-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:px-2.5"
             >
-              <ChevronLeft className="size-4" aria-hidden />
-              이전 글로
+              {/* Narrow screens: icon only, so the post title keeps its width. */}
+              <ChevronLeft className="size-5 sm:size-4" aria-hidden />
+              <span className="hidden sm:inline">이전 글로</span>
             </button>
           )}
           <button
