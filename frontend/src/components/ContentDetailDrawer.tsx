@@ -15,7 +15,8 @@ import {
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { ApiError, fetchContentDetail, isAbortError } from '../api/client';
-import { readTelegramMetadata, type ContentDetail } from '../types/search';
+import { useSimilarContents } from '../hooks/useSimilarContents';
+import { readTelegramMetadata, type ContentDetail, type SimilarContentItem } from '../types/search';
 import { formatDateTime, formatNumber, splitParagraphs, splitSummaryLines } from '../utils/format';
 import {
   TELEGRAM_SUMMARY_NOTE,
@@ -26,6 +27,7 @@ import {
 } from '../utils/sources';
 import { safeExternalUrl } from '../utils/url';
 import { HighlightText } from './HighlightText';
+import { SimilarContentsSection } from './SimilarContentsSection';
 import { SourceBadge } from './SourceBadge';
 
 export interface DetailTarget {
@@ -42,6 +44,20 @@ interface DetailState {
   data: ContentDetail | null;
   loading: boolean;
   error: ApiError | null;
+}
+
+interface TrailEntry extends DetailTarget {
+  scrollTop: number;
+}
+
+/**
+ * In-drawer navigation through related posts (F2-1). `base` is the target the app opened: when the app opens another
+ * post (or closes the drawer) the stored trail no longer matches and is ignored, so it never leaks across targets.
+ */
+interface DrawerTrail {
+  base: DetailTarget;
+  current: DetailTarget;
+  back: TrailEntry[];
 }
 
 /** X posts without a Gemini translation store the English original as `clean_content`. */
@@ -124,16 +140,29 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
   const [retry, setRetry] = useState(0);
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [failedImages, setFailedImages] = useState<Set<number>>(new Set());
+  const [storedTrail, setTrail] = useState<DrawerTrail | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const pendingScrollRef = useRef<number | null>(null);
+  const focusTitleRef = useRef(false);
   const titleId = useId();
   const open = target !== null;
-  const targetId = target?.id ?? null;
-  const terms = useMemo(() => target?.terms ?? [], [target]);
+  const trail = target !== null && storedTrail?.base === target ? storedTrail : null;
+  const current = trail?.current ?? target;
+  const targetId = current?.id ?? null;
+  const terms = useMemo(() => current?.terms ?? [], [current]);
+  const detailReady = state.data !== null && state.data.id === targetId;
+  const similar = useSimilarContents(targetId, detailReady);
 
   // Fetch detail (cancel on change / close).
   useEffect(() => {
-    if (targetId === null) return;
+    if (targetId === null) {
+      // Closed: drop the last detail so a reopen does not count as "detail ready" before its own fetch starts.
+      setState({ data: null, loading: false, error: null });
+      return;
+    }
     const controller = new AbortController();
     setState({ data: null, loading: true, error: null });
     setLightbox(null);
@@ -205,6 +234,50 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
     setLightbox((current) => (current === index ? null : current));
   }, []);
 
+  // Related post: remember where we were, open it unhighlighted (its relation is not about the search terms).
+  const openRelated = useCallback(
+    (item: SimilarContentItem) => {
+      if (target === null || current === null) return;
+      const scrollTop = bodyRef.current?.scrollTop ?? 0;
+      setTrail({
+        base: target,
+        current: { id: item.id, terms: [] },
+        back: [...(trail?.back ?? []), { id: current.id, terms: current.terms, scrollTop }],
+      });
+      pendingScrollRef.current = null;
+      focusTitleRef.current = true;
+      if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    },
+    [target, current, trail],
+  );
+
+  const goBack = useCallback(() => {
+    const previous = trail?.back.at(-1);
+    if (target === null || trail === null || previous === undefined) return;
+    const back = trail.back.slice(0, -1);
+    setTrail(back.length > 0 ? { base: target, current: { id: previous.id, terms: previous.terms }, back } : null);
+    pendingScrollRef.current = previous.scrollTop;
+    focusTitleRef.current = true;
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [target, trail]);
+
+  // After an in-drawer move: focus the new title once it is rendered, then restore the saved scroll position.
+  // The related list below loads after the body, so a position the shorter page clamped is applied again once it
+  // has settled.
+  useEffect(() => {
+    if (state.loading || (!detailReady && state.error === null)) return; // still showing the previous post
+    if (focusTitleRef.current) {
+      focusTitleRef.current = false;
+      titleRef.current?.focus();
+    }
+    const body = bodyRef.current;
+    const wanted = pendingScrollRef.current;
+    if (wanted === null || body === null || !detailReady) return;
+    body.scrollTop = wanted;
+    const settled = similar.phase !== 'idle' && similar.phase !== 'pending' && similar.phase !== 'loading';
+    if (body.scrollTop >= wanted || settled) pendingScrollRef.current = null;
+  }, [state.loading, state.error, detailReady, similar.phase]);
+
   if (!open) return null;
 
   const data = state.data;
@@ -238,7 +311,7 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
                   ))}
                   <time className="tabular-nums">{formatDateTime(data.published_at || data.published_date)}</time>
                 </div>
-                <h2 id={titleId} className="mt-2 text-lg font-bold leading-snug text-slate-900 sm:text-xl">
+                <h2 id={titleId} ref={titleRef} tabIndex={-1} className="mt-2 text-lg font-bold leading-snug text-slate-900 focus:outline-none sm:text-xl">
                   <HighlightText text={data.title} terms={terms} />
                 </h2>
                 {data.author && data.source_type === 'news' && (
@@ -249,11 +322,21 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
                 )}
               </>
             ) : (
-              <h2 id={titleId} className="text-lg font-bold text-slate-900">
+              <h2 id={titleId} ref={titleRef} tabIndex={-1} className="text-lg font-bold text-slate-900 focus:outline-none">
                 콘텐츠 상세
               </h2>
             )}
           </div>
+          {trail !== null && trail.back.length > 0 && (
+            <button
+              type="button"
+              onClick={goBack}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <ChevronLeft className="size-4" aria-hidden />
+              이전 글로
+            </button>
+          )}
           <button
             ref={closeRef}
             type="button"
@@ -266,7 +349,7 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
+        <div ref={bodyRef} className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
           {state.loading && (
             <div className="space-y-3" aria-live="polite">
               <p className="flex items-center gap-2 text-sm text-slate-500">
@@ -392,6 +475,10 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
               수집일 {data.collected_ymd} · 콘텐츠 ID {data.id}
               {data.external_id ? ` · 원본 ID ${data.external_id}` : ''}
             </p>
+          )}
+
+          {detailReady && (
+            <SimilarContentsSection phase={similar.phase} items={similar.items} onRetry={similar.retry} onSelect={openRelated} />
           )}
         </div>
 
