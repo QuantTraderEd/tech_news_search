@@ -19,14 +19,16 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
-import type { RagTurn } from '../hooks/useRagStream';
+import type { RagSession, RagTurn } from '../hooks/useRagStream';
 import { readTelegramMetadata, type RagReference } from '../types/search';
 import { formatDateTime, formatNumber } from '../utils/format';
 import { termsFromQuery } from '../utils/highlight';
-import { describeIncompleteAnswer, mergeCitedOrder, orderReferences } from '../utils/rag';
+import { describeIncompleteAnswer, mergeCitedOrder, orderReferences, turnCitationScope } from '../utils/rag';
+import { buildTurnMarkdown, canExportTurn, turnExportFilename } from '../utils/ragExport';
 import { displayUrl, safeExternalUrl } from '../utils/url';
 import { HighlightText } from './HighlightText';
 import { MarkdownLite } from './MarkdownLite';
+import { RagExportActions } from './RagExportActions';
 import { SourceBadge } from './SourceBadge';
 
 /** DOM id of a reference card: unique per turn because the same number can appear in several turns. */
@@ -223,6 +225,8 @@ const retryButtonClass =
   'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-white px-3 text-[13px] font-semibold ring-1 hover:bg-slate-50';
 
 export interface RagTurnSectionProps {
+  /** Conversation the turn belongs to (F1-4 export: filters, reference table, earlier turns). */
+  session: RagSession;
   turn: RagTurn;
   /** 0-based position on screen (0 = the first question); card ids use it, so they stay unique. */
   index: number;
@@ -244,6 +248,7 @@ export interface RagTurnSectionProps {
 
 /** One turn of an AI analysis conversation: report card with [n] badges + that turn's grounded reference cards. */
 export function RagTurnSection({
+  session,
   turn,
   index,
   conversationTurn,
@@ -278,8 +283,8 @@ export function RagTurnSection({
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
 
   const references = turn.references;
-  const citable = useMemo(() => (isFirst ? undefined : new Set(turn.refIndices)), [isFirst, turn.refIndices]);
-  const refCount = isFirst ? references.length : Math.max(0, ...turn.refIndices);
+  const refIndices = turn.refIndices;
+  const { refCount, citable } = useMemo(() => turnCitationScope({ references, refIndices }, isFirst), [references, refIndices, isFirst]);
   const citedOrder = useMemo(
     () => mergeCitedOrder(turn.answer, turn.citedIndices, refCount, citable),
     [turn.answer, turn.citedIndices, refCount, citable],
@@ -542,6 +547,16 @@ export function RagTurnSection({
             )}
           </div>
         </div>
+
+        {canExportTurn(turn) && (
+          <RagExportActions
+            scope="이 답변"
+            label="참고 출처 포함 내보내기"
+            getMarkdown={() => buildTurnMarkdown(session, index)}
+            getFilename={() => turnExportFilename(session, index)}
+            className="border-t border-indigo-50 bg-slate-50/60 px-4 py-2.5 sm:px-6"
+          />
+        )}
       </section>
 
       {/* ---- Grounded references of this turn (last turn expanded, earlier turns folded) ---- */}

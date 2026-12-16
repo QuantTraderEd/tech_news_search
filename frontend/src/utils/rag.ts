@@ -52,6 +52,25 @@ export function mergeCitedOrder(
   return order;
 }
 
+/**
+ * Which numbers a turn may cite: the first turn's documents are numbered 1..K, a follow-up turn (F1-1) only shows
+ * the numbers in `refIndices` (others belong to earlier turns and are not citations of this answer).
+ */
+export function turnCitationScope(
+  turn: Pick<RagTurn, 'references' | 'refIndices'>,
+  isFirst: boolean,
+): { refCount: number; citable: ReadonlySet<number> | undefined } {
+  return isFirst
+    ? { refCount: turn.references.length, citable: undefined }
+    : { refCount: Math.max(0, ...turn.refIndices), citable: new Set(turn.refIndices) };
+}
+
+/** Valid citations of a turn in display order (the same rule the screen and the Markdown export use). */
+export function turnCitedOrder(turn: RagTurn, isFirst: boolean): number[] {
+  const { refCount, citable } = turnCitationScope(turn, isFirst);
+  return mergeCitedOrder(turn.answer, turn.citedIndices, refCount, citable);
+}
+
 /** Split references into cited (citation order) and others (retrieval rank order). */
 export function orderReferences(
   references: readonly RagReference[],

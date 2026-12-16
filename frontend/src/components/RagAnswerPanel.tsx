@@ -4,7 +4,9 @@ import { useEffect, useRef } from 'react';
 import type { RagSession } from '../hooks/useRagStream';
 import type { RagFollowupMode } from '../types/search';
 import { doneTurns, followupLimitReached, isTurnRunning, lastTurn } from '../utils/rag';
+import { buildConversationMarkdown, canExportConversation, conversationExportFilename } from '../utils/ragExport';
 import { RAG_QUICK_CHIPS } from '../utils/sources';
+import { RagExportActions } from './RagExportActions';
 import { RagFollowupComposer } from './RagFollowupComposer';
 import { RagTurnSection, ragTurnCardId } from './RagTurnSection';
 
@@ -129,6 +131,7 @@ export function RagAnswerPanel({
       {turns.map((turn, index) => (
         <RagTurnSection
           key={turn.id}
+          session={session}
           turn={turn}
           index={index}
           conversationTurn={turns.slice(0, index).filter((t) => t.status === 'done').length + 1}
@@ -150,6 +153,16 @@ export function RagAnswerPanel({
           onAuthHelp={onAuthHelp}
         />
       ))}
+
+      {canExportConversation(session) && (
+        <RagExportActions
+          scope="대화 전체"
+          label={`대화 전체 내보내기 · 질문 ${turns.length}개와 참고 출처`}
+          getMarkdown={() => buildConversationMarkdown(session)}
+          getFilename={() => conversationExportFilename(session)}
+          className="rounded-xl border border-slate-200 bg-white px-4 py-2.5"
+        />
+      )}
 
       {showComposer && (
         <RagFollowupComposer
