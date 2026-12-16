@@ -22,6 +22,7 @@ import type {
   RagStreamSuggestionsData,
   SearchParams,
   SearchResponse,
+  SimilarContentsResponse,
   StatsResponse,
   SyncRequest,
   SyncResponse,
@@ -259,6 +260,14 @@ export function searchContents(params: SearchParams, signal?: AbortSignal): Prom
 /** GET /api/v1/contents/{content_id} */
 export function fetchContentDetail(contentId: number, signal?: AbortSignal): Promise<ContentDetail> {
   return requestJson<ContentDetail>(`/contents/${encodeURIComponent(String(contentId))}`, { signal });
+}
+
+/** GET /api/v1/contents/{id}/similar — related posts from other sources (F2-1). Older APIs answer 404. */
+export function fetchSimilarContents(contentId: number, signal?: AbortSignal, limit = 6): Promise<SimilarContentsResponse> {
+  return requestJson<SimilarContentsResponse>(`/contents/${encodeURIComponent(String(contentId))}/similar`, {
+    query: { limit, cross_source: true },
+    signal,
+  });
 }
 
 /** POST /api/v1/sync (sends X-Sync-Token when configured). */

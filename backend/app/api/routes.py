@@ -7,6 +7,7 @@ import json
 import asyncio
 import datetime as dt
 from typing import Literal, Iterator
+from dataclasses import asdict
 
 from fastapi import Query, Header, Depends, Request, APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -25,10 +26,12 @@ from app.api.schemas import (
     SearchResponse,
     RetentionRollRequest,
     RetentionRollResponse,
+    SimilarContentsResponse,
     RagAskConversationResponse,
 )
 from app.db.snapshot import SnapshotConflictError
 from app.rag.service import RagService, RagConversationAnswer, RagNotConfiguredError
+from app.rag.similar import find_similar
 from app.rag.followup import ConversationError, validate_conversation
 from app.search.repository import SearchFilters, SearchRepository
 from app.ingestion.sync_service import SyncService
@@ -196,6 +199,52 @@ async def get_content_detail(
             detail=f"Content {content_id} not found.",
         )
     return ContentDetail(**item)
+
+
+@router.get(
+    "/contents/{content_id}/similar",
+    response_model=SimilarContentsResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def get_similar_contents(
+    content_id: int,
+    request: Request,
+    limit: int = Query(6, ge=1, le=10),
+    cross_source: bool = Query(True),
+    settings: Settings = Depends(_get_settings),
+) -> SimilarContentsResponse:
+    """F2-1: related posts from other sources by stored-embedding cosine (never calls the embedding API).
+
+    ``disabled`` (SIMILAR_CONTENTS_ENABLED=false) and ``unavailable`` during a sync answer without touching the
+    shared RAG vector cache: while sync_lock is held the DB keeps changing, so every lookup would reload the index.
+    """
+    if not settings.similar_contents_enabled:
+        return SimilarContentsResponse(content_id=content_id, status="disabled")
+    if request.app.state.sync_lock.locked():
+        return SimilarContentsResponse(content_id=content_id, status="unavailable")
+    retriever = getattr(_get_rag_service(request), "retriever", None)
+    cache = getattr(retriever, "vector_cache", None)
+    if cache is None:  # test doubles without a retriever
+        return SimilarContentsResponse(content_id=content_id, status="unavailable")
+    result = await run_in_threadpool(
+        find_similar,
+        cache,
+        retriever.db_path,
+        settings,
+        content_id,
+        limit=limit,
+        cross_source=cross_source,
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Content {content_id} not found.",
+        )
+    return SimilarContentsResponse(
+        content_id=result.content_id,
+        status=result.status,
+        items=[asdict(item) for item in result.items],
+    )
 
 
 @router.get(

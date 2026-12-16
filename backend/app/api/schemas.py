@@ -99,6 +99,26 @@ class ContentDetail(BaseModel):
     updated_at: str
 
 
+class SimilarContentItem(BaseModel):
+    """One related post of GET /contents/{id}/similar (F2-1). ``score`` is the stored-embedding cosine (4 decimals)."""
+
+    id: int
+    source_type: Literal["news", "twitter", "telegram"]
+    source: str
+    source_label: str
+    published_date: str
+    published_at: str
+    title: str
+    url: str
+    score: float
+
+
+class SimilarContentsResponse(BaseModel):
+    content_id: int
+    status: Literal["ok", "too_short", "no_embedding", "unavailable", "disabled"]
+    items: list[SimilarContentItem] = Field(default_factory=list)
+
+
 class NewsSourceStat(BaseModel):
     source: str
     label: str
