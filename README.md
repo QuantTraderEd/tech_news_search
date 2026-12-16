@@ -115,6 +115,7 @@ tech_news_search/
 │   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
 │   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
 │   ├── optimize_db.sh            # 로컬 SQLite DB page_size 전환·단편화 해소 (I2-2)
+│   ├── usage_digest.sh           # 운영 로그의 검색어·AI 질문 정리본 → data/usage_digest/ (I5-9)
 │   └── telegram_archive.sh       # 텔레그램 채널 이관 아카이브 일자 보정 도구 (scan / build-overrides / reindex)
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
@@ -406,6 +407,26 @@ cd backend
 ../.venv/bin/python -m app.db.retention_cli roll --db /tmp/copy.db --archive-dir /tmp/tns_archive -n    # 계획만
 ../.venv/bin/python -m app.db.retention_cli roll --db /tmp/copy.db --archive-dir /tmp/tns_archive -y    # 실행 (--today, --floor, --months, --max-months, --json)
 ```
+
+### 4.10 운영 검색어·AI 질문 정리 (`scripts/usage_digest.sh`)
+
+운영 Cloud Logging에 이미 있는 로그에서 **검색어와 AI 질문만** 뽑아 정리본(md)을 만듭니다. 동의어 사전·검색·RAG를 고칠 근거로 씁니다. 운영은 `gcloud logging read`로 읽기만 하고, 원본 로그는 파일로 남기지 않습니다. 손으로 실행하는 배치이며 `gcloud auth login`과 로그 보기 권한이 필요합니다 (`python -m app.usage_digest_cli`).
+
+```bash
+scripts/usage_digest.sh              # 최근 14일을 정리해 data/usage_digest/ 에 저장
+scripts/usage_digest.sh --days 30    # 로그 보존 한도까지
+scripts/usage_digest.sh --no-save    # 저장하지 않고 정리본을 화면에만 출력
+scripts/usage_digest.sh --no-db      # 로컬 DB 로 지금 결과 수를 세지 않음
+```
+
+- **저장 위치**: `data/usage_digest/usage_digest_<시작일>_<종료일>.md` (KST, 시작일은 오늘에서 N일 전 0시). 폴더가 없으면 만들고, 같은 기간으로 다시 실행하면 덮어씁니다. 임시 파일에 다 쓴 뒤 이름을 바꾸므로 도중에 실패해도 이전 파일은 그대로입니다. 자동으로 지우지 않습니다. `data/`는 git에서 제외되어 있어 정리본(실제 검색어·질문)도 커밋되지 않습니다. `--output-dir DIR`로 바꿀 수 있습니다.
+- **실행 주기**: 2주에 한 번을 권합니다. 운영 로그는 30일 뒤 지워지므로 **4주를 넘기면 그 사이 기록은 정리할 수 없습니다.** 지난 기간은 쌓인 정리본으로 비교합니다.
+- **정리본 내용**: 결과가 없던 검색어(당시 필터, 같은 필터로 지금 다시 찾은 수, 필터 없이 찾은 수, 동의어 여부) / 많이 쓴 검색어 / 동의어 사전에 없는 검색어(사전에 없는 낱말) / AI 질문 전체 목록 / 확인이 필요한 질문(오류·문서 없음·답변 잘림·중단·인용 0건). 맨 위에 기간, 만든 시각, 비교에 쓴 로컬 DB의 마지막 글 날짜, 뺀 요청 수가 나옵니다.
+- **세는 방법**: 검색어가 빈 요청, 실패한 요청(401 등), 브라우저가 아닌 요청(`curl` 점검), 2페이지 이상은 뺍니다. 같은 검색어(대소문자 무시)를 10분 안에 되풀이하면 1회로 셉니다. 화면 예시 버튼과 같은 문구에는 `예시`를 붙입니다. AI 질문은 로그에 앞 120자만 남고, 점검용 호출도 함께 세어집니다.
+- **결과 없음 판단**: 로그에는 결과 수가 없어 1페이지 응답이 900바이트 미만이면 결과 없음으로 봅니다(추정). 아주 긴 검색어처럼 크기로 판단할 수 없는 요청은 로컬 DB에서도 0건일 때만 `추정`으로 올립니다.
+- **지금 결과 수**: 로컬 DB(`DB_PATH`, 기본 `data/news_search.db`, `--db PATH`로 지정)가 있으면 앱과 같은 검색 코드로 다시 셉니다(Gemini 호출 없음). 지금 작업 중인 동의어 사전이 적용되므로 사전을 고친 뒤 다시 실행하면 0건이던 검색어가 풀렸는지 바로 보입니다. 당시 기간이 로컬 DB의 마지막 글보다 뒤면 `DB에 없는 기간`으로 표시합니다. 최신 비교가 필요하면 먼저 `scripts/pull_prod_db.sh`를 돌리세요. DB 파일은 바꾸지 않습니다: 다른 프로세스(로컬 API 등)가 WAL로 열어 둔 DB는 그 `-wal`·`-shm`을 함께 읽고, 아무도 열지 않은 DB는 `immutable` 읽기 전용으로 열어 `-wal`·`-shm`을 만들지 않습니다. 세는 도중 DB가 바뀌면 정리본에 주의 문구를 남깁니다.
+- 대상은 `GCP_PROJECT`(기본: gcloud 기본 프로젝트), `CLOUD_RUN_SERVICE`(기본 `tech-news-search-api`)로 바꿀 수 있습니다. 조회는 보통 검색·질문 각각 수 초에서 1분 안쪽이고, 진행 상황은 stderr로 나옵니다.
+- 종료 코드: `0` 저장(또는 `--no-save` 출력), `1` 로그 조회 실패(로그인 필요·권한 없음·시간 초과. 안내 문구와 gcloud 오류를 출력), `2` 인자·환경 오류(`gcloud` 없음, `--days`가 1~30 밖), `3` 기간 안에 검색과 질문이 모두 0건(저장하지 않음). 0이 아니면 정리본을 만들거나 바꾸지 않습니다.
 
 ---
 
