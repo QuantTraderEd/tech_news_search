@@ -274,6 +274,13 @@ DEFAULT_RETENTION_ENABLED = True
 DEFAULT_RETENTION_MONTHS = 12
 RETENTION_MONTHS_RANGE = (6, 120)
 
+# F2-1: "related posts from other sources" (GET /api/v1/contents/{id}/similar) from stored embeddings only,
+# see doc/plans/DEV_PLAN_F2_1_SIMILAR_CONTENTS_20261216.md. SIMILAR_CONTENTS_ENABLED=false answers `disabled` without
+# loading the vector cache (the web UI hides the section). The date window and length gates stay in app/rag/similar.py.
+DEFAULT_SIMILAR_CONTENTS_ENABLED = True
+DEFAULT_SIMILAR_MIN_SCORE = 0.85
+SIMILAR_MIN_SCORE_RANGE = (0.5, 0.99)
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -378,6 +385,9 @@ class Settings:
     # I5-6: retention roll and sync floor check (false = 42b4a9a behaviour), months kept in the search DB.
     retention_enabled: bool = DEFAULT_RETENTION_ENABLED
     retention_months: int = DEFAULT_RETENTION_MONTHS
+    # F2-1: similar-documents endpoint switch and the cosine floor of what it shows.
+    similar_contents_enabled: bool = DEFAULT_SIMILAR_CONTENTS_ENABLED
+    similar_min_score: float = DEFAULT_SIMILAR_MIN_SCORE
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -483,6 +493,7 @@ def get_settings() -> Settings:
         **_rag_excerpt_settings(),
         **_rag_followup_settings(),
         **_retention_settings(),
+        **_similar_settings(),
     )
 
 
@@ -604,4 +615,17 @@ def _retention_settings() -> dict[str, bool | int]:
             "RETENTION_ENABLED", os.environ.get("RETENTION_ENABLED"), DEFAULT_RETENTION_ENABLED
         ),
         "retention_months": months,
+    }
+
+
+def _similar_settings() -> dict[str, bool | float]:
+    """F2-1 similar-documents knobs (see the block above Settings)."""
+    low, high = SIMILAR_MIN_SCORE_RANGE
+    return {
+        "similar_contents_enabled": _parse_bool(
+            "SIMILAR_CONTENTS_ENABLED", os.environ.get("SIMILAR_CONTENTS_ENABLED"), DEFAULT_SIMILAR_CONTENTS_ENABLED
+        ),
+        "similar_min_score": _parse_float_range(
+            "SIMILAR_MIN_SCORE", os.environ.get("SIMILAR_MIN_SCORE"), DEFAULT_SIMILAR_MIN_SCORE, low=low, high=high
+        ),
     }

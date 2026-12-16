@@ -300,6 +300,49 @@ def test_partition_helpers_for_similar_docs_and_mmr(tmp_path: Path) -> None:
     assert cache.search(np.ones(16, dtype=np.float32), limit=3) == []  # no partition for that dim
 
 
+def test_top_k_exclude_source_drops_only_that_source(tmp_path: Path) -> None:
+    """F2-1: exclude_source=(source_type, source) removes exactly those rows; omitted, top_k is unchanged."""
+    cfg = _seed(tmp_path / "exclude_source.db", n_rows=120)
+    index = VectorIndexCache(cfg.db_path).get_index()
+    assert index is not None
+    part = index.partition(DIM)
+    rng = np.random.default_rng(11)
+    filters_cases = [None, SearchFilters(date_from="2026-11-01", date_to="2026-11-30"), SearchFilters(source_type="news")]
+    def same_hits(a: list[tuple[int, float]], b: list[tuple[int, float]]) -> bool:
+        # Row subsets are scored by a gathered matmul instead of one gemv: identical ids, scores within float32 noise.
+        return [i for i, _ in a] == [i for i, _ in b] and np.allclose([s for _, s in a], [s for _, s in b], atol=1e-6)
+
+    for query, filters in itertools.product([_unit(rng) for _ in range(3)], filters_cases):
+        everything = part.top_k(query, 10_000, filters=filters)
+        # Unchanged without exclude_source: same as an explicit None and as a brute-force ranking.
+        assert part.top_k(query, 7, filters=filters) == part.top_k(query, 7, filters=filters, exclude_source=None)
+        assert part.top_k(query, 7, filters=filters) == everything[:7]
+
+        dropped = part.top_k(query, 10_000, filters=filters, exclude_source=("twitter", "elonmusk"))
+        rows = part.rows_for([doc_id for doc_id, _ in everything])
+        same = {doc_id for (doc_id, _), r in zip(everything, rows, strict=True)
+                if part._source_type_vocab.values[part._source_type_codes[r]] == "twitter"
+                and part._source_vocab.values[part._source_codes[r]] == "elonmusk"}
+        assert same_hits([hit for hit in everything if hit[0] not in same], dropped)
+        if filters is None:
+            assert same  # the seed has elonmusk posts, so the exclusion is exercised
+
+        # Same name under another source_type, unknown names and exclude_ids combine as expected.
+        assert part.top_k(query, 50, filters=filters, exclude_source=("news", "elonmusk")) == everything[:50]
+        assert part.top_k(query, 50, filters=filters, exclude_source=("twitter", "nobody")) == everything[:50]
+        if everything:
+            first = everything[0][0]
+            both = part.top_k(query, 10_000, filters=filters, exclude_ids=[first], exclude_source=("twitter", "elonmusk"))
+            assert same_hits(both, [hit for hit in dropped if hit[0] != first])
+
+    assert part.source_mask("twitter", "elonmusk").sum() == sum(
+        1 for i in range(part.size)
+        if part._source_type_vocab.values[part._source_type_codes[i]] == "twitter"
+        and part._source_vocab.values[part._source_codes[i]] == "elonmusk"
+    )
+    assert not part.source_mask("twitter", "ElonMusk").any()  # exact match, like the stored source column
+
+
 # ----------------------------------------------------------------------------------------------
 # Cache hits: no SQLite embedding reads
 # ----------------------------------------------------------------------------------------------

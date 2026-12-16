@@ -312,6 +312,14 @@ class VectorPartition:
             mask = _and(mask, self._has_summary)
         return mask
 
+    def source_mask(self, source_type: str, source: str) -> np.ndarray:
+        """Rows whose ``source_type`` and ``source`` both equal the given values exactly (no case folding)."""
+        type_codes = self._source_type_vocab.codes_of([source_type])
+        source_codes = self._source_vocab.codes_of([source])
+        if not type_codes or not source_codes:
+            return np.zeros(self.size, dtype=bool)
+        return (self._source_type_codes == type_codes[0]) & (self._source_codes == source_codes[0])
+
     # -- scoring -------------------------------------------------------------------------------
 
     def _prepare_query(self, query: np.ndarray) -> np.ndarray:
@@ -367,9 +375,14 @@ class VectorPartition:
         *,
         filters: SearchFilters | None = None,
         exclude_ids: Iterable[int] | None = None,
+        exclude_source: tuple[str, str] | None = None,
         block_rows: int = 4096,
     ) -> list[tuple[int, float]]:
-        """Top-k ``(content_id, score)`` by descending dot product among rows passing the filters."""
+        """Top-k ``(content_id, score)`` by descending dot product among rows passing the filters.
+
+        ``exclude_source=(source_type, source)`` also drops every row whose source_type and source both equal it
+        (exact match, F2-1 "other sources only"). Without it the result and the code path are unchanged.
+        """
         if k <= 0 or self.size == 0:
             return []
         mask = self.mask(filters)
@@ -379,6 +392,11 @@ class VectorPartition:
             if excluded.size:
                 mask = np.ones(self.size, dtype=bool) if mask is None else mask.copy()
                 mask[excluded] = False
+        if exclude_source is not None:
+            same_source = self.source_mask(*exclude_source)
+            if same_source.any():
+                mask = np.ones(self.size, dtype=bool) if mask is None else mask.copy()
+                mask[same_source] = False
 
         rows = None if mask is None else np.flatnonzero(mask)
         if rows is not None and rows.size == 0:

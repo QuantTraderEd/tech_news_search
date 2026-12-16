@@ -440,6 +440,7 @@ Base URL: 로컬 `http://localhost:8080`, 배포 `https://<firebase-domain>` (Sw
 | `GET` | `/api/v1/health` | 상태, 저장소 모드, 유형별 색인·임베딩 건수, 마지막 동기화 시각 | 없음 |
 | `GET` | `/api/v1/search` | 통합·뉴스·X·텔레그램 키워드 검색 + 패싯 집계 | `X-Access-Token` |
 | `GET` | `/api/v1/contents/{id}` | 단건 상세 (뉴스 전문 / 번역+영문 원문+이미지 / 텔레그램 전문+조회수) | `X-Access-Token` |
+| `GET` | `/api/v1/contents/{id}/similar` | 다른 출처의 관련 글 최대 `limit`(1~10, 기본 6)개. 저장된 임베딩만 사용(Gemini 호출 없음). `status`: `ok`·`too_short`·`no_embedding`·`unavailable`(동기화 중·캐시 불가)·`disabled`(`SIMILAR_CONTENTS_ENABLED=false`) | `X-Access-Token` |
 | `GET` | `/api/v1/stats` | 유형별 총계, 매체·X 사용자·텔레그램 채널·섹션별 건수, 날짜 범위, 보관 기간(`retention`: 하한일·개월 수·마지막 롤링, 없으면 `null`) | `X-Access-Token` |
 | `POST` | `/api/v1/rag/ask` | 하이브리드 RAG 분석 답변 + 근거 발췌 + 실제 원문 URL (`stream: true` 시 SSE) | `X-Access-Token` |
 | `POST` | `/api/v1/sync` | 로컬/GCS 증분 동기화(+임베딩·스냅샷 업로드). 응답 `skipped_retention`·`retention_floor` | `X-Access-Token` + `X-Sync-Token` |
