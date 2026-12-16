@@ -15,8 +15,9 @@ import functools
 import threading
 from typing import Any, Literal, ClassVar
 from pathlib import Path
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from collections.abc import Mapping, Iterable, Sequence, Collection
+from collections.abc import Mapping, Callable, Iterable, Sequence, Collection
 
 from app.config import Settings, get_settings
 from app.db.retention import read_state, state_summary
@@ -36,6 +37,9 @@ _WORD_VOCAB_TABLE = "temp.contents_fts_word_vocab"
 _ASCII_LOWER_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
 # Highest code point: key + this sorts after every token that starts with key (UTF-8 order = code point order).
 _MAX_CHAR = "\U0010ffff"
+
+# Opens a connection for one repository call (see SearchRepository's session_factory).
+SessionFactory = Callable[[], AbstractContextManager[sqlite3.Connection]]
 
 # term (lower-cased) -> unicode61 MATCH expression of its whole-word tokens, or None when the corpus has none.
 WholeWordExprs = Mapping[str, str | None]
@@ -753,14 +757,23 @@ class SearchRepository:
         db_path: Path | str | None = None,
         *,
         cache_enabled: bool = True,
+        session_factory: SessionFactory | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.db_path = db_path if db_path is not None else self.settings.db_path
         self.cache_enabled = cache_enabled
+        # None (the app): db_session() per call. A tool that must not touch the database file (e.g. the read-only
+        # usage digest CLI) passes its own opener; it is called with no arguments and used as a context manager.
+        self._session_factory = session_factory
         self._cache: dict[str, _CacheEntry] = {}
         self._cache_generation = 0
         self._cache_lock = threading.Lock()
         self._compute_locks = {"stats": threading.Lock(), "health": threading.Lock()}
+
+    def _session(self) -> AbstractContextManager[sqlite3.Connection]:
+        if self._session_factory is not None:
+            return self._session_factory()
+        return db_session(self.db_path, settings=self.settings)
 
     # ------------------------------------------------------------------------------------------
     # Change-detection cache
@@ -837,7 +850,7 @@ class SearchRepository:
         """Execute dual-FTS5 unified search with source filtering, facets, and pagination."""
         started = time.perf_counter()
         parsed = parse_search_query(filters.q, expand_synonyms=filters.expand_synonyms)
-        with db_session(self.db_path, settings=self.settings) as conn:
+        with self._session() as conn:
             # Whole-word dictionary terms need the unicode61 vocabulary, so the plan is built on the connection.
             whole_word_exprs = (
                 resolve_whole_word_exprs(conn, sorted(parsed.whole_word_terms)) if parsed.whole_word_terms else None
@@ -1005,7 +1018,7 @@ class SearchRepository:
 
     def get_content_by_id(self, content_id: int) -> dict[str, Any] | None:
         """Fetch full detail for a single content item by ID."""
-        with db_session(self.db_path, settings=self.settings) as conn:
+        with self._session() as conn:
             row = conn.execute(
                 """
                 SELECT
@@ -1073,7 +1086,7 @@ class SearchRepository:
             return copy.deepcopy(stats)
 
     def _query_stats(self) -> dict[str, Any]:
-        with db_session(self.db_path, settings=self.settings) as conn:
+        with self._session() as conn:
             totals = _query_totals(conn)
 
             news_sources = [
@@ -1184,7 +1197,7 @@ class SearchRepository:
             if cached is not None:
                 return copy.deepcopy(cached)
 
-            with db_session(self.db_path, settings=self.settings) as conn:
+            with self._session() as conn:
                 totals = _query_totals(conn)
                 last_synced_at = _query_last_synced_at(conn)
             health = self._health_payload(totals, last_synced_at)
