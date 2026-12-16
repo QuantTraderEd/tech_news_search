@@ -50,6 +50,18 @@ _GEMINI_TRANSLATION_PREAMBLE_RE = re.compile(
     re.IGNORECASE,
 )
 _DUP_TAG_RE = re.compile(r"^\s*\[중복\]\s*")
+
+# F2-1 follow-up: Korean-original detection for X posts (see is_korean_text). URLs (also bare "t.me/x"
+# style links), @mentions, #hashtags and $tickers are removed before counting letters.
+_KOREAN_IGNORE_RE = re.compile(
+    r"https?://\S+|www\.\S+|\b[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}/\S*|[@#$][A-Za-z_][\w.]*",
+    re.IGNORECASE,
+)
+_HANGUL_SYLLABLE_RE = re.compile(r"[가-힣]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+KOREAN_MIN_HANGUL = 2
+KOREAN_MIN_RATIO = 0.2
+
 _URL_ONLY_RE = re.compile(r"https?://\S+|(?:www\.)?[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/\S*", re.IGNORECASE)
 _TWEET_URL_PATH_RE = re.compile(r"^/([^/]+)/status/(\d+)")
 
@@ -143,6 +155,9 @@ class NormalizedContent:
     metadata: dict[str, Any] = field(default_factory=dict)
     collected_ymd: str = ""
     is_translated: bool = True
+    # X only (F2-1 follow-up): the post was written in Korean, so its original is the body (see is_korean_text and
+    # the collector's "" marker in normalize_twitter_post). Not stored; read by the sync merge.
+    korean_original: bool = False
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -429,6 +444,38 @@ def clean_tweet_translation(raw_text: str | None) -> str | None:
     if _is_api_error_text(text):
         return None
     return text
+
+
+def is_korean_text(text: str | None) -> bool:
+    """True when an X post was written in Korean (F2-1 follow-up), so its original is the body.
+
+    Counts Hangul syllables (h) and Latin letters (l) after dropping URLs, @mentions, #hashtags and $tickers:
+    Korean when h >= KOREAN_MIN_HANGUL and h / (h + l) >= KOREAN_MIN_RATIO. A Hangul syllable carries about as
+    much as three Latin letters, so a Korean post with the author's own English version lands near 0.25 and
+    Korean posts full of English names stay above 0.2, while an English post quoting a Korean name stays well
+    below. Borderline data posts whose Korean is only a label (e.g. "미국 8월 CPI" + English figures) fall
+    below on purpose: there the stored translation is kept.
+    """
+    hangul, latin = _hangul_latin_counts(text)
+    if hangul < KOREAN_MIN_HANGUL:
+        return False
+    return hangul / (hangul + latin) >= KOREAN_MIN_RATIO
+
+
+def has_korean_letters(text: str | None) -> bool:
+    """True when the text (without URLs, @mentions, #hashtags, $tickers) has at least KOREAN_MIN_HANGUL syllables.
+
+    The weaker test behind the collector's ``translated_text == ""`` marker and behind keeping an original body once
+    it is stored for such a post (see sync_service._upsert_content).
+    """
+    return _hangul_latin_counts(text)[0] >= KOREAN_MIN_HANGUL
+
+
+def _hangul_latin_counts(text: str | None) -> tuple[int, int]:
+    if not text:
+        return 0, 0
+    stripped = _KOREAN_IGNORE_RE.sub(" ", text)
+    return len(_HANGUL_SYLLABLE_RE.findall(stripped)), len(_LATIN_LETTER_RE.findall(stripped))
 
 
 def clean_tweet_title_or_summary(raw_value: str | None) -> str | None:
@@ -847,19 +894,33 @@ def normalize_twitter_post(
     if original_text.lower() == "ft timeout":
         return None
 
-    translated_text = clean_tweet_translation(raw.get("translated_text"))
+    raw_translated = raw.get("translated_text")
+    translated_text = clean_tweet_translation(raw_translated)
     title = clean_tweet_title_or_summary(raw.get("title"))
     summary = clean_tweet_title_or_summary(raw.get("summary"))
 
-    # Filter out empty or link-only stubs when no translation/summary exists.
+    # F2-1 follow-up: the fixed collector writes translated_text == "" (key present, exactly empty) when it judged the
+    # original to be Korean. A missing key or null keeps its old meaning (no translation / translation failed). The
+    # marker is trusted only when the original has Hangul, so an English post with a failed translation is unaffected.
+    collector_marked_korean = raw_translated == "" and has_korean_letters(original_text)
+    korean_original = collector_marked_korean or is_korean_text(original_text)
+
+    # Filter out empty or link-only stubs when no translation/summary exists. A short Korean post the collector marked
+    # (e.g. "속보" + link) passes, as it did while the collector still sent a translation for it.
     meaningful_orig = _URL_ONLY_RE.sub("", original_text).strip(" \n\t….-–—")
-    if not translated_text and not summary and len(meaningful_orig) < 5:
+    if not translated_text and not summary and not collector_marked_korean and len(meaningful_orig) < 5:
         return None
 
     # Use tracked file_username if provided (preserving subscribed account ownership), else URL handle.
     primary_handle = (file_username or "").strip() or url_handle
     source, source_label, _, source_group = resolve_twitter_source(primary_handle)
     _, author_label, _, _ = resolve_twitter_source(url_handle or primary_handle)
+
+    # F2-1 follow-up: a post written in Korean is its own body. The collector used to translate Korean originals too
+    # (English text, refusals, rewrites), so an old file's translated_text is ignored for them. The stub filter above
+    # still looks at the file's translation, so an old file yields the same records as before.
+    if korean_original:
+        translated_text = None
 
     is_translated = bool(translated_text)
     clean_content = translated_text or original_text
@@ -895,6 +956,7 @@ def normalize_twitter_post(
         metadata={},
         collected_ymd=collected_ymd,
         is_translated=is_translated,
+        korean_original=korean_original,
     )
 
 
