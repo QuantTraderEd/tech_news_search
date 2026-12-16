@@ -113,3 +113,53 @@ describe('ContentDetailDrawer Telegram AI summary (I3-2)', () => {
     expect(screen.queryByText(TELEGRAM_SUMMARY_NOTE)).toBeNull();
   });
 });
+
+describe('ContentDetailDrawer X post body (F2-1 follow-up)', () => {
+  const X: Partial<ContentDetail> = {
+    id: 9,
+    url: 'https://x.com/DrNHJ/status/9',
+    source_type: 'twitter',
+    source: 'drnhj',
+    source_label: '@DrNHJ',
+    source_group: '1st',
+    title: '메타 일부 서비스 장애',
+    summary: null,
+    metadata: {},
+  };
+  const NOTE = /영문 원문만 수집되었습니다/;
+
+  beforeEach(() => {
+    api.fetchContentDetail.mockReset();
+    api.fetchSimilarContents.mockReset().mockImplementation(() => new Promise(() => {}));
+  });
+
+  async function open(patch: Partial<ContentDetail>) {
+    api.fetchContentDetail.mockResolvedValue(detail({ ...X, ...patch }));
+    render(<ContentDetailDrawer target={{ id: 9, terms: [] }} onClose={vi.fn()} />);
+    await screen.findByText('메타 일부 서비스 장애');
+  }
+
+  it('shows a post written in Korean once, with its ticker lines joined and without the English-only note', async () => {
+    const text = '메타( \n$META\n ) 대변인: 일부 서비스에 장애가 발생했습니다.';
+    await open({ clean_content: text, original_text: text });
+    expect(screen.getByText('게시글 전문')).toBeTruthy();
+    expect(screen.getByText('메타( $META ) 대변인: 일부 서비스에 장애가 발생했습니다.')).toBeTruthy();
+    expect(screen.queryByText(NOTE)).toBeNull();
+    expect(screen.queryByText(/Original Post/)).toBeNull();
+  });
+
+  it('keeps the note and the original box for an untranslated English post', async () => {
+    const text = 'Meta services are down.';
+    await open({ clean_content: text, original_text: text });
+    expect(screen.getByText(NOTE)).toBeTruthy();
+    expect(screen.getByText(/Original Post/)).toBeTruthy();
+    expect(screen.queryByText('게시글 전문')).toBeNull();
+  });
+
+  it('keeps the translation and the original box for a translated post', async () => {
+    await open({ clean_content: '메타 서비스에 장애가 발생했습니다.', original_text: 'Meta services are down.' });
+    expect(screen.getByText('한국어 번역 전문')).toBeTruthy();
+    expect(screen.getByText(/Original Post/)).toBeTruthy();
+    expect(screen.queryByText('게시글 전문')).toBeNull();
+  });
+});

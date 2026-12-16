@@ -17,7 +17,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import { ApiError, fetchContentDetail, isAbortError } from '../api/client';
 import { useSimilarContents } from '../hooks/useSimilarContents';
 import { readTelegramMetadata, type ContentDetail, type SimilarContentItem } from '../types/search';
-import { formatDateTime, formatNumber, splitParagraphs, splitSummaryLines } from '../utils/format';
+import { formatDateTime, formatNumber, hasKoreanText, joinInlineTags, splitParagraphs, splitSummaryLines } from '../utils/format';
 import {
   TELEGRAM_SUMMARY_NOTE,
   originalLinkLabel,
@@ -60,7 +60,7 @@ interface DrawerTrail {
   back: TrailEntry[];
 }
 
-/** X posts without a Gemini translation store the English original as `clean_content`. */
+/** X posts without a Gemini translation (English only, or written in Korean) store the original as `clean_content`. */
 function hasTranslation(detail: ContentDetail): boolean {
   const translated = detail.clean_content.trim();
   return translated.length > 0 && translated !== detail.original_text.trim();
@@ -282,6 +282,8 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
 
   const data = state.data;
   const url = data ? safeExternalUrl(data.url) : null;
+  // Written in Korean: the original is the body, so it is shown once, without the "English only" note.
+  const writtenInKorean = data?.source_type === 'twitter' && !hasTranslation(data) && hasKoreanText(data.original_text);
   const telegram = data?.source_type === 'telegram' ? readTelegramMetadata(data.metadata) : null;
 
   return (
@@ -442,13 +444,20 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
                     <HighlightText text={data.clean_content} terms={terms} />
                   </p>
                 </section>
+              ) : writtenInKorean ? (
+                <section>
+                  <SectionTitle>게시글 전문</SectionTitle>
+                  <p className="whitespace-pre-line text-[15px] leading-8 text-slate-700">
+                    <HighlightText text={joinInlineTags(data.original_text)} terms={terms} />
+                  </p>
+                </section>
               ) : (
                 <p className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500 ring-1 ring-slate-100">
                   <Languages className="size-3.5" aria-hidden />
                   이 게시글은 한국어 번역문 없이 영문 원문만 수집되었습니다.
                 </p>
               )}
-              {data.original_text.trim() && (
+              {!writtenInKorean && data.original_text.trim() && (
                 <section className="rounded-xl bg-slate-900 p-4 text-slate-100">
                   <h3 className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-400">
                     <span className="text-sm font-black text-white">𝕏</span> Original Post
