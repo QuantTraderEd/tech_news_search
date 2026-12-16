@@ -9,11 +9,10 @@ Ticker handling (see ``doc/plans/DEV_PLAN_I1_4_SYNONYM_TICKER_DICT_20261209.md``
 * ``$TICKER`` terms (``$MU``, ``$ARM``) are always >= 3 characters, so they route to the trigram index, which keeps
   ``$`` and therefore matches only cashtag mentions. The unicode61 index drops ``$``, so a 2-character bare ticker
   (``MU``) would degrade into the prefix query ``mu*``; such ASCII terms are rejected by the validator.
-* A bare ticker (``NVDA``) is listed only when it is precise as a substring in the real corpus, or as a whole word
-  when the group lists it under ``whole_word`` (``ANT``, see below). A query ``$NVDA`` resolves to the group that
-  lists the bare ``NVDA``, so a dictionary never lists both ``X`` and ``$X``.
-* Expansion is symmetric inside a group, and the other bare ambiguous tickers (``MU``, ``ARM``) are simply not in any
-  group: ``마이크론`` expands to ``$MU`` but never to ``MU``, and a query ``MU`` is left unexpanded.
+* A bare ticker (``NVDA``) is listed only when it is precise as a substring in the real corpus. A query ``$NVDA``
+  resolves to the group that lists the bare ``NVDA``, so a dictionary never lists both ``X`` and ``$X``.
+* Expansion is symmetric inside a group, and bare ambiguous tickers (``MU``, ``ARM``) are simply not in any group:
+  ``마이크론`` expands to ``$MU`` but never to ``MU``, and a query ``MU`` is left unexpanded.
 
 Whole-word terms (format version 2, see ``doc/plans/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md``):
 
@@ -34,6 +33,16 @@ Excluded forms (format version 3, see ``doc/plans/DEV_PLAN_I1_FOLLOWUP_SEARCH_DI
   ``FedRAMP`` for ``DRAM``). Trigram matching has no word boundaries, so a document with an excluded form still
   matches when it also has a unicode61 token that starts with the term and not with an excluded form.
 * Like ``whole_word`` it is a property of the term and applies whether or not synonym expansion is on.
+
+Input aliases (format version 4, see ``doc/plans/DEV_PLAN_I1_4_ANTHROPIC_ALIASES_TICKER_20261216.md``):
+
+* A group may list ``input_aliases``: words that reach the group when typed but are not group terms, so they never
+  join the expansion of another query and never change its matching or BM25 ranking (``앤스로픽`` expands exactly as
+  without aliases). Rare spellings (``엔쓰로픽``) and bare tickers that are ambiguous as a substring (``ANT``) go here.
+* A non-ASCII alias is searched as typed plus the group: ``엔쓰로픽`` -> ``엔쓰로픽``, ``앤스로픽``, ...
+* An ASCII alias must be a bare ticker ``X`` whose cashtag ``$X`` is a term of the group; a query ``X`` is read as
+  ``$X``, so the bare ``X`` is never searched (``ANT`` would hit ``important``/``Quantum`` as a substring).
+* Aliases apply only with synonym expansion on, and must not collide with any term or other alias.
 """
 
 from __future__ import annotations
@@ -47,9 +56,10 @@ from collections.abc import Mapping
 
 SYNONYMS_PATH = Path(__file__).with_name("synonyms.json")
 
-# Version of the bundled file. Version 1 (no "whole_word") and version 2 (no "exclude") documents are still accepted.
-SUPPORTED_VERSION = 3
-SUPPORTED_VERSIONS = (1, 2, 3)
+# Version of the bundled file. Version 1 (no "whole_word"), version 2 (no "exclude") and version 3 (no "input_aliases")
+# documents are still accepted.
+SUPPORTED_VERSION = 4
+SUPPORTED_VERSIONS = (1, 2, 3, 4)
 VALID_CATEGORIES = frozenset({"company", "product", "technology", "person"})
 MAX_TERM_LENGTH = 64
 
@@ -58,6 +68,7 @@ _GROUP_KEYS_BY_VERSION = {
     1: frozenset({"category", "terms", "note"}),
     2: frozenset({"category", "terms", "note", "whole_word"}),
     3: frozenset({"category", "terms", "note", "whole_word", "exclude"}),
+    4: frozenset({"category", "terms", "note", "whole_word", "exclude", "input_aliases"}),
 }
 # Whole-word terms must be a single unicode61 token (ASCII letters/digits) of >= 3 chars, so the trigram substring
 # match stays a superset of the whole-word match and "$TICKER" terms can never be listed.
@@ -72,6 +83,9 @@ _DICT_TICKER_RE = re.compile(r"\$[A-Z]{2,6}")
 _QUERY_TICKER_RE = re.compile(r"\$[A-Za-z]{2,6}")
 # Short (< 3 chars) terms are only safe as 2-syllable Korean words (unicode61 prefix query, e.g. "삼성*").
 _SHORT_TERM_RE = re.compile(r"[가-힣]{2}")
+# An all-ASCII input alias must be a bare ticker (its cashtag "$X" must be a term of the group).
+_ASCII_ALIAS_RE = re.compile(r"[\x00-\x7f]+")
+_BARE_TICKER_ALIAS_RE = re.compile(r"[A-Za-z]{2,6}")
 _CONTROL_OR_TAB_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Tokenize preserving quoted phrases ("젠슨 황") or single whitespace-separated terms.
@@ -92,6 +106,8 @@ class SynonymDictionary:
     whole_word: frozenset[str] = frozenset()
     # Lower-cased term -> lower-cased longer words whose occurrences of the term do not count (see module docstring).
     exclusions: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Lower-cased input alias -> (cashtag term to search instead, or None to search the typed word; its group).
+    aliases: Mapping[str, tuple[str | None, tuple[str, ...]]] = field(default_factory=dict)
 
     def group_for(self, token: str) -> tuple[str, ...] | None:
         """Return the synonym group for a query token, resolving ``$X`` to the group of bare ``X``."""
@@ -100,6 +116,14 @@ class SynonymDictionary:
         if group is None and _QUERY_TICKER_RE.fullmatch(key):
             group = self.lookup.get(key[1:])
         return group
+
+    def alias_for(self, token: str) -> tuple[str, tuple[str, ...]] | None:
+        """(term to search for the typed token, its group) when ``token`` is an input alias, else None."""
+        entry = self.aliases.get(token.strip().lower())
+        if entry is None:
+            return None
+        rewrite, group = entry
+        return (rewrite if rewrite is not None else token.strip()), group
 
     def is_whole_word(self, term: str) -> bool:
         """True when ``term`` is a dictionary term that must match as a whole word (case-insensitive)."""
@@ -193,6 +217,31 @@ def _validate_exclude(raw: Any, group: tuple[str, ...], whole_word: set[str], wh
     return result
 
 
+def _validate_input_aliases(raw: Any, group: tuple[str, ...], where: str) -> list[tuple[str, str | None]]:
+    """Validate a group's ``input_aliases`` and return [(lower-cased alias, cashtag term or None)]."""
+    if not isinstance(raw, list) or not raw:
+        raise SynonymDictionaryError(f"{where}: 'input_aliases' must be a non-empty list of words")
+    result: list[tuple[str, str | None]] = []
+    for alias in raw:
+        if isinstance(alias, str) and alias.startswith("$"):
+            raise SynonymDictionaryError(
+                f"{where}: input alias {alias!r} must be a bare ticker or a word; a query '$X' already reaches "
+                "the group of '$X' or bare 'X'"
+            )
+        if isinstance(alias, str) and _ASCII_ALIAS_RE.fullmatch(alias):
+            cashtag = "$" + alias.upper()
+            if not _BARE_TICKER_ALIAS_RE.fullmatch(alias) or cashtag not in group:
+                raise SynonymDictionaryError(
+                    f"{where}: ASCII input alias {alias!r} must be a bare ticker whose cashtag {cashtag!r} is a term "
+                    "of the group"
+                )
+            result.append((alias.lower(), cashtag))
+            continue
+        # Searched as typed, so it must be a valid (non-ticker) term.
+        result.append((_validate_term(alias, f"{where}: input_aliases").lower(), None))
+    return result
+
+
 def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> SynonymDictionary:
     """Validate a decoded synonym JSON document and build the lookup table."""
     if not isinstance(data, dict):
@@ -213,6 +262,7 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
     owner: dict[str, tuple[int, str]] = {}
     whole_word: set[str] = set()
     exclusions: dict[str, tuple[str, ...]] = {}
+    raw_aliases: list[tuple[int, str, str | None]] = []
     for index, raw_group in enumerate(raw_groups):
         where = f"{source}: groups[{index}]"
         if not isinstance(raw_group, dict):
@@ -245,6 +295,9 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
         if "exclude" in raw_group:
             for term, forms in _validate_exclude(raw_group["exclude"], group, group_whole_word, where).items():
                 exclusions[term] = tuple(forms)
+        if "input_aliases" in raw_group:
+            for alias, rewrite in _validate_input_aliases(raw_group["input_aliases"], group, where):
+                raw_aliases.append((index, alias, rewrite))
         groups.append(group)
 
     # "$X" and bare "X" must not coexist: bare "X" already matches "$X" as a trigram substring and a query "$X"
@@ -257,9 +310,30 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
                 f"groups[{other_index}]; keep only one form"
             )
 
+    # Aliases are checked after every group is known: an alias must not shadow a term or another alias anywhere.
+    aliases: dict[str, tuple[str | None, tuple[str, ...]]] = {}
+    alias_owner: dict[str, int] = {}
+    for index, alias, rewrite in raw_aliases:
+        where = f"{source}: groups[{index}]"
+        if alias in owner:
+            other_index, other_term = owner[alias]
+            raise SynonymDictionaryError(
+                f"{where}: input alias {alias!r} is already a term of groups[{other_index}] ({other_term!r})"
+            )
+        if alias in alias_owner:
+            raise SynonymDictionaryError(
+                f"{where}: duplicate input alias {alias!r} (also in groups[{alias_owner[alias]}])"
+            )
+        alias_owner[alias] = index
+        aliases[alias] = (rewrite, groups[index])
+
     lookup = {key: groups[index] for key, (index, _term) in owner.items()}
     return SynonymDictionary(
-        groups=tuple(groups), lookup=lookup, whole_word=frozenset(whole_word), exclusions=exclusions
+        groups=tuple(groups),
+        lookup=lookup,
+        whole_word=frozenset(whole_word),
+        exclusions=exclusions,
+        aliases=aliases,
     )
 
 
@@ -343,8 +417,12 @@ def parse_search_query(
 
     for token in unique_tokens:
         group = synonyms.group_for(token) if expand_synonyms else None
+        search_token = token
+        if group is None and expand_synonyms and (alias := synonyms.alias_for(token)) is not None:
+            # Input alias: reaches the group; a bare ticker alias is searched as its cashtag ("ANT" -> "$ANT").
+            search_token, group = alias
         # Keep user's original token first followed by its synonyms.
-        expanded = _dedup_case_preserving([token, *group]) if group is not None else [token]
+        expanded = _dedup_case_preserving([search_token, *group]) if group is not None else [token]
         token_groups.append(tuple(expanded))
         all_expanded.extend(expanded)
 

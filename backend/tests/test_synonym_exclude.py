@@ -59,7 +59,7 @@ def _group(*terms: Any, **extra: Any) -> dict[str, Any]:
 
 def test_shipped_dictionary_declares_measured_exclusions() -> None:
     raw = json.loads(SYNONYMS_PATH.read_text(encoding="utf-8"))
-    assert raw["version"] == 3
+    assert raw["version"] in (3, 4)  # v4 adds "input_aliases"
     assert set(DEFAULT_DICTIONARY.exclusions) == EXPECTED_EXCLUSION_TERMS
     assert DEFAULT_DICTIONARY.exclusions_for("애플")[0] == "애플리"
     assert DEFAULT_DICTIONARY.exclusions_for("인텔") == ("인텔리", "인텔렉")
@@ -70,7 +70,7 @@ def test_shipped_dictionary_declares_measured_exclusions() -> None:
                        ("메타", "메타코드"), ("애플", "애플워치"), ("애플", "애플로부터"), ("인텔", "인텔3")):
         assert not any(kept.startswith(form) for form in DEFAULT_DICTIONARY.exclusions_for(term)), (term, kept)
     # Measured but held back (fewer than 5 group-level false positives): NAND, tickers, other Korean terms.
-    for term in ("NAND", "낸드", "$CLS", "$VRT", "ANT", "$MU", "$BE", "쿠다", "구글", "추론"):
+    for term in ("NAND", "낸드", "$CLS", "$VRT", "$ANT", "$MU", "$BE", "쿠다", "구글", "추론"):
         assert DEFAULT_DICTIONARY.exclusions_for(term) == (), term
 
 

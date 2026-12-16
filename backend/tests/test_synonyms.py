@@ -94,8 +94,9 @@ def test_shipped_dictionary_loads_and_matches_module_constants() -> None:
     assert reloaded.groups == DEFAULT_DICTIONARY.groups == SYNONYM_GROUPS
     assert len(SYNONYM_GROUPS) >= len(LEGACY_GROUPS) + 60
     raw = json.loads(SYNONYMS_PATH.read_text(encoding="utf-8"))
-    # v2 adds "whole_word" (I1-4 follow-up), v3 adds "exclude" (I1 follow-up: search dictionary boundaries)
-    assert raw["version"] == synonyms_module.SUPPORTED_VERSION == 3
+    # v2 adds "whole_word" (I1-4 follow-up), v3 adds "exclude" (I1 follow-up: search dictionary boundaries),
+    # v4 adds "input_aliases" (I1-4 follow-up: Anthropic aliases)
+    assert raw["version"] == synonyms_module.SUPPORTED_VERSION == 4
     assert all(group["category"] in synonyms_module.VALID_CATEGORIES for group in raw["groups"])
 
 
@@ -129,16 +130,11 @@ def test_shipped_dictionary_terms_route_to_safe_fts_indexes() -> None:
 
 
 def test_shipped_dictionary_never_lists_ambiguous_bare_tickers() -> None:
-    ambiguous_bare = {"MU", "ARM", "LITE", "CLS", "VRT", "TSM", "BE", "TER", "STX", "DELL", "AMAT", "IREN"}
+    ambiguous_bare = {"MU", "ARM", "LITE", "CLS", "VRT", "TSM", "BE", "ANT", "TER", "STX", "DELL", "AMAT", "IREN"}
     all_terms = {term.upper() for group in SYNONYM_GROUPS for term in group}
     assert not (ambiguous_bare & all_terms)
     for ticker in ("$MU", "$ARM", "$LITE", "$CLS", "$VRT", "$TSM", "$COHR", "$MRVL"):
         assert DEFAULT_DICTIONARY.group_for(ticker) is not None, ticker
-    # Ambiguous as a substring (want/important/Quantum) but listed bare as a whole-word term only (I1-4 follow-up:
-    # Anthropic aliases). Dropping whole_word would bring the substring false positives back, so it must stay.
-    whole_word_only_bare = {"ANT"}
-    for ticker in whole_word_only_bare & all_terms:
-        assert DEFAULT_DICTIONARY.is_whole_word(ticker), ticker
 
 
 def test_dictionary_is_not_excluded_from_backend_docker_context() -> None:
@@ -177,29 +173,6 @@ def test_cashtag_resolves_to_group_of_precise_bare_ticker() -> None:
     assert _expanded("$엔비디아") == ("$엔비디아",)
 
 
-ANTHROPIC_GROUP = ("앤스로픽", "앤트로픽", "엔트로픽", "엔쓰로픽", "앤쓰로픽", "엔스로픽", "안트로픽", "Anthropic", "ANT")
-
-
-@pytest.mark.parametrize("alias", ["엔트로픽", "엔쓰로픽", "앤쓰로픽", "엔스로픽", "안트로픽"])
-def test_anthropic_spelling_variants_expand_to_the_whole_group(alias: str) -> None:
-    assert DEFAULT_DICTIONARY.group_for(alias) == ANTHROPIC_GROUP
-    assert _expanded(alias) == (alias, *(term for term in ANTHROPIC_GROUP if term != alias))
-    assert _expanded("앤스로픽") == ANTHROPIC_GROUP
-    assert _expanded(alias, expand_synonyms=False) == (alias,)
-
-
-def test_anthropic_bare_ticker_and_cashtag_resolve_to_the_same_group() -> None:
-    assert _expanded("ANT") == ("ANT", *ANTHROPIC_GROUP[:-1])
-    assert _expanded("ant") == ("ant", *ANTHROPIC_GROUP[:-1])
-    # "$ANT" is no longer a dictionary term: it resolves to the group of the bare "ANT" like "$NVDA" -> "NVDA".
-    assert _expanded("$ANT") == ("$ANT", *ANTHROPIC_GROUP)
-    assert _expanded("$ant") == ("$ant", *ANTHROPIC_GROUP)
-    assert DEFAULT_DICTIONARY.lookup.get("$ant") is None
-    assert parse_search_query("ANT").whole_word_terms == frozenset({"ant"})
-    assert parse_search_query("$ANT").whole_word_terms == frozenset({"ant"})
-    assert parse_search_query("엔쓰로픽").whole_word_terms == frozenset({"ant"})
-
-
 def test_new_technology_groups_expand_bilingually() -> None:
     assert "Glass Substrate" in _expanded("유리기판")
     assert "유리기판" in _expanded('"glass substrate"')
@@ -230,7 +203,7 @@ def test_parse_search_query_accepts_custom_dictionary() -> None:
     [
         ([], "top level must be a JSON object"),
         (_doc(_group("가나다", "ABC"), extra=1), "unknown top-level keys"),
-        (_doc(_group("가나다", "ABC"), version=4), "unsupported version"),
+        (_doc(_group("가나다", "ABC"), version=5), "unsupported version"),
         ({"version": 1, "groups": []}, "non-empty list"),
         (_doc("not-an-object"), "group must be an object"),
         (_doc({"category": "company", "terms": ["가나다", "ABC"], "tags": []}), "unknown keys"),
