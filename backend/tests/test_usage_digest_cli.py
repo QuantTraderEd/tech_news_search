@@ -19,12 +19,12 @@ from dataclasses import replace
 
 import pytest
 
-import app.usage_digest_cli as cli
+import app.cli.usage_digest_cli as cli
 from app.main import _APP_LOG_FORMAT
 from app.config import get_settings
 from app.rag.service import RagService, FollowupLog, RagRequestLog, GenerationOutcome
 from app.db.connection import init_db, db_session
-from app.usage_digest_cli import KST
+from app.cli.usage_digest_cli import KST
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 3, 20, 15, 30, tzinfo=KST)  # 고정 시각 (실행 날짜와 무관)
@@ -639,7 +639,7 @@ def test_shell_script_is_executable_and_calls_the_module() -> None:
     assert script.stat().st_mode & 0o111 == 0o111
     text = script.read_text(encoding="utf-8")
     assert text.startswith("#!/usr/bin/env bash\n") and "set -euo pipefail" in text
-    assert '-m app.usage_digest_cli "$@"' in text
+    assert '-m app.cli.usage_digest_cli "$@"' in text
     assert subprocess.run(["bash", "-n", str(script)], capture_output=True, timeout=30).returncode == 0
 
 

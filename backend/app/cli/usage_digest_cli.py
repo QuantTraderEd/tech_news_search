@@ -2,7 +2,7 @@
 
 Cloud Logging 에 이미 있는 운영 로그(최근 N일)에서 검색어와 AI 질문만 뽑아 정리본(md)을 만든다.
 
-    python -m app.usage_digest_cli [--days N] [--no-save] [--no-db] [--db PATH] [--output-dir DIR]
+    python -m app.cli.usage_digest_cli [--days N] [--no-save] [--no-db] [--db PATH] [--output-dir DIR]
 
 - 운영에는 `gcloud logging read` 로 읽기만 한다. 원본 로그는 메모리에서만 다루고 파일로 남기지 않는다.
 - 검색어는 Cloud Run 요청 로그의 주소(`/api/v1/search?q=...`)에서, 질문은 앱 로그 `RAG request:` 줄

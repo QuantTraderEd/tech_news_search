@@ -16,4 +16,4 @@ else
 fi
 
 cd "${BACKEND_DIR}"
-exec "${PYTHON_BIN}" -m app.usage_digest_cli "$@"
+exec "${PYTHON_BIN}" -m app.cli.usage_digest_cli "$@"

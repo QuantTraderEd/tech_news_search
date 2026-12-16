@@ -89,6 +89,7 @@ tech_news_search/
 │   │   ├── config.py             # 환경변수 설정, 매체·X 계정·텔레그램 채널 표시명 매핑
 │   │   ├── main.py               # FastAPI 앱 (CORS, 기동 시 DB 초기화/스냅샷 복원)
 │   │   ├── api/                  # routes.py (/api/v1/*), schemas.py (Pydantic v2)
+│   │   ├── cli/                  # usage_digest_cli.py (운영 검색어·AI 질문 정리, 손으로 실행. 앱은 쓰지 않음)
 │   │   ├── db/                   # connection.py, schema.sql, snapshot.py (GCS 스냅샷)
 │   │   ├── ingestion/            # normalizer, local_loader, gcs_loader, sync_service (+ CLI),
 │   │   │                         # telegram_archive(+_cli, _overrides/) 채널 이관 아카이브 일자 보정
@@ -410,7 +411,7 @@ cd backend
 
 ### 4.10 운영 검색어·AI 질문 정리 (`scripts/usage_digest.sh`)
 
-운영 Cloud Logging에 이미 있는 로그에서 **검색어와 AI 질문만** 뽑아 정리본(md)을 만듭니다. 동의어 사전·검색·RAG를 고칠 근거로 씁니다. 운영은 `gcloud logging read`로 읽기만 하고, 원본 로그는 파일로 남기지 않습니다. 손으로 실행하는 배치이며 `gcloud auth login`과 로그 보기 권한이 필요합니다 (`python -m app.usage_digest_cli`).
+운영 Cloud Logging에 이미 있는 로그에서 **검색어와 AI 질문만** 뽑아 정리본(md)을 만듭니다. 동의어 사전·검색·RAG를 고칠 근거로 씁니다. 운영은 `gcloud logging read`로 읽기만 하고, 원본 로그는 파일로 남기지 않습니다. 손으로 실행하는 배치이며 `gcloud auth login`과 로그 보기 권한이 필요합니다 (`python -m app.cli.usage_digest_cli`).
 
 ```bash
 scripts/usage_digest.sh              # 최근 14일을 정리해 data/usage_digest/ 에 저장
