@@ -9,10 +9,11 @@ Ticker handling (see ``doc/plans/DEV_PLAN_I1_4_SYNONYM_TICKER_DICT_20261209.md``
 * ``$TICKER`` terms (``$MU``, ``$ARM``) are always >= 3 characters, so they route to the trigram index, which keeps
   ``$`` and therefore matches only cashtag mentions. The unicode61 index drops ``$``, so a 2-character bare ticker
   (``MU``) would degrade into the prefix query ``mu*``; such ASCII terms are rejected by the validator.
-* A bare ticker (``NVDA``) is listed only when it is precise as a substring in the real corpus. A query ``$NVDA``
-  resolves to the group that lists the bare ``NVDA``, so a dictionary never lists both ``X`` and ``$X``.
-* Expansion is symmetric inside a group, and bare ambiguous tickers (``MU``, ``ARM``) are simply not in any group:
-  ``마이크론`` expands to ``$MU`` but never to ``MU``, and a query ``MU`` is left unexpanded.
+* A bare ticker (``NVDA``) is listed only when it is precise as a substring in the real corpus, or as a whole word
+  when the group lists it under ``whole_word`` (``ANT``, see below). A query ``$NVDA`` resolves to the group that
+  lists the bare ``NVDA``, so a dictionary never lists both ``X`` and ``$X``.
+* Expansion is symmetric inside a group, and the other bare ambiguous tickers (``MU``, ``ARM``) are simply not in any
+  group: ``마이크론`` expands to ``$MU`` but never to ``MU``, and a query ``MU`` is left unexpanded.
 
 Whole-word terms (format version 2, see ``doc/plans/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md``):
 

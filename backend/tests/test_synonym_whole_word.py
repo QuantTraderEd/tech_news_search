@@ -36,8 +36,9 @@ from app.search.repository import (
     resolve_whole_word_exprs,
 )
 
-# Terms chosen from the real-DB measurement in doc/plans/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md §2.3.
-EXPECTED_WHOLE_WORD = {"Intel", "GOOGL", "Meta", "AWS", "Micron", "AMD", "EUV", "HPE", "Apple"}
+# Terms chosen from the real-DB measurement in doc/plans/DEV_PLAN_I1_4_SYNONYM_FALSE_POSITIVE_20261209.md §2.3,
+# plus the bare Anthropic ticker ANT (doc/plans/DEV_PLAN_I1_4_ANTHROPIC_ALIASES_TICKER_20261216.md).
+EXPECTED_WHOLE_WORD = {"Intel", "GOOGL", "Meta", "AWS", "Micron", "AMD", "EUV", "HPE", "Apple", "ANT"}
 
 
 def _doc(*groups: dict[str, Any], version: int = 2) -> dict[str, Any]:
@@ -150,12 +151,12 @@ _DOCS = [
 ]
 
 
-def _seed(tmp_path: Path) -> tuple[SearchRepository, dict[str, int]]:
+def _seed(tmp_path: Path, docs: list[tuple[str, str, str, str]] = _DOCS) -> tuple[SearchRepository, dict[str, int]]:
     cfg = replace(get_settings(), storage_mode="local", db_path=tmp_path / "whole_word.db")
     init_db(cfg.db_path, settings=cfg)
     ids: dict[str, int] = {}
     with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
-        for idx, (key, source_type, title, body) in enumerate(_DOCS, start=1):
+        for idx, (key, source_type, title, body) in enumerate(docs, start=1):
             cur = conn.execute(
                 """
                 INSERT INTO contents (
@@ -331,3 +332,66 @@ def test_snippet_centres_on_whole_word_occurrence() -> None:
     assert extract_snippet("Intel의 실적", terms=("Intel",)).startswith("Intel의")
     text = "x" * 300 + " 미국Intel " + "y" * 300 + " Intel18A done"
     assert "Intel18A" in extract_snippet(text, terms=("Intel",))
+
+
+# ---------------------------------------------------------------------------
+# Bare Anthropic ticker "ANT" (doc/plans/DEV_PLAN_I1_4_ANTHROPIC_ALIASES_TICKER_20261216.md)
+# ---------------------------------------------------------------------------
+
+_ANT_DOCS = [
+    ("ant_plain", "twitter", "IPO", "ANT shares jumped after the listing."),
+    ("ant_particle", "news", "상장 첫날", "ANT로 자금이 몰렸다."),
+    ("ant_paren", "news", "공모가 확정", "신규 상장 종목(ANT) 공모가가 확정됐다."),
+    ("ant_cashtag", "telegram", "Ticker", "$ANT opened above the IPO price."),
+    ("ensseu", "news", "엔쓰로픽 IPO", "엔쓰로픽이 공모가를 확정했다."),
+    ("entro", "news", "엔트로픽 상장", "엔트로픽이 나스닥에 상장했다."),
+    ("anthropic_en", "twitter", "Model", "Anthropic released a new Claude model."),
+    # Accepted noise: digits after the term still count, like Intel18A (monitor model name in the real DB).
+    ("ant_model", "news", "Monitor", "ANT272TUE monitor review."),
+    ("quantum", "news", "Quantum", "Quantum computing is important for Cognizant."),
+    ("want", "twitter", "Note", "We want more tenants."),
+    ("anta", "twitter", "Ticker", "$ANTA Antalpha rallied."),
+]
+ANTHROPIC_DOCS = {"ant_plain", "ant_particle", "ant_paren", "ant_cashtag", "ensseu", "entro", "anthropic_en", "ant_model"}
+ANT_ONLY_DOCS = {"ant_plain", "ant_particle", "ant_paren", "ant_cashtag", "ant_model"}
+
+
+@pytest.mark.parametrize("query", ["ANT", "ant", "앤스로픽", "Anthropic", "엔쓰로픽", "엔트로픽", "안트로픽"])
+def test_anthropic_queries_match_bare_ant_as_a_whole_word_only(tmp_path: Path, query: str) -> None:
+    repo, _ = _seed(tmp_path, _ANT_DOCS)
+    res = repo.search(SearchFilters(q=query))
+    assert _keys(res) == ANTHROPIC_DOCS
+    assert res["total"] == res["facets"]["all"] == len(ANTHROPIC_DOCS)
+
+
+def test_bare_ant_without_expansion_and_cashtag_query(tmp_path: Path) -> None:
+    repo, _ = _seed(tmp_path, _ANT_DOCS)
+    assert _keys(repo.search(SearchFilters(q="ANT", expand_synonyms=False))) == ANT_ONLY_DOCS
+    assert _keys(repo.search(SearchFilters(q="ANT 공모가"))) == {"ant_paren", "ensseu"}
+    # A typed "$ANT" keeps its own trigram substring match next to the group, so it still reaches "$ANTA"
+    # (search logic is unchanged; the dictionary no longer lists "$ANT", so other Anthropic queries do not).
+    assert _keys(repo.search(SearchFilters(q="$ANT"))) == ANTHROPIC_DOCS | {"anta"}
+    assert _keys(repo.search(SearchFilters(q="$ANT", expand_synonyms=False))) == {"ant_cashtag", "anta"}
+    # Words outside the dictionary keep substring matching.
+    assert _keys(repo.search(SearchFilters(q="quant"))) == {"quantum"}
+
+
+def test_rag_keywords_and_fts_candidates_apply_the_bare_ant_rule(tmp_path: Path) -> None:
+    repo, ids = _seed(tmp_path, _ANT_DOCS)
+    core, expanded = extract_rag_keywords("ANT 주가 전망")
+    assert core[0] == "ANT" and {"앤스로픽", "엔쓰로픽", "Anthropic"} <= set(expanded)
+    core, expanded = extract_rag_keywords("엔쓰로픽은 왜 상장했어?")
+    assert core[0] == "엔쓰로픽" and {"앤스로픽", "Anthropic", "ANT"} <= set(expanded)
+    assert "$ANT" not in expanded
+
+    retriever = HybridRetriever(settings=repo.settings, db_path=repo.db_path, embedder=object(), cache_enabled=False)
+    by_id = {v: k for k, v in ids.items()}
+    with db_session(repo.db_path, settings=repo.settings) as conn:
+        found = {by_id[i] for i in retriever._fts_candidates(conn, expanded[:9], [], [], 20)}
+        assert found == ANTHROPIC_DOCS
+        assert {by_id[i] for i in retriever._fts_candidates(conn, ["ANT"], [], [], 20)} == ANT_ONLY_DOCS
+
+
+def test_snippet_centres_on_whole_word_ant() -> None:
+    body = "We want important Quantum work at Cognizant " + "filler text " * 30 + "ANT shares jumped."
+    assert "ANT shares" in extract_snippet(body, terms=("ANT", "앤스로픽"))
