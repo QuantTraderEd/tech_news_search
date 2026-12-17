@@ -68,6 +68,7 @@ TWITTER_GROUP_2ND: tuple[str, ...] = (
     "sean_________",
     "pequityresearch",
     "semivision_tw",
+    "news2082680",  # TrendForce Insight News
     "kimmonismus",
     "The_AI_Investor",
     "DrNHJ",
