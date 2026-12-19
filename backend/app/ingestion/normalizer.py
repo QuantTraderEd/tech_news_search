@@ -61,6 +61,10 @@ _HANGUL_SYLLABLE_RE = re.compile(r"[가-힣]")
 _LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 KOREAN_MIN_HANGUL = 2
 KOREAN_MIN_RATIO = 0.2
+# X original-text merge (see is_cjk_text): kana, CJK ideographs (with extension A) and Hangul syllables.
+_CJK_LETTER_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff가-힣]")
+CJK_MIN_LETTERS = 2
+CJK_MIN_RATIO = 0.2
 
 _URL_ONLY_RE = re.compile(r"https?://\S+|(?:www\.)?[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/\S*", re.IGNORECASE)
 _TWEET_URL_PATH_RE = re.compile(r"^/([^/]+)/status/(\d+)")
@@ -476,6 +480,25 @@ def _hangul_latin_counts(text: str | None) -> tuple[int, int]:
         return 0, 0
     stripped = _KOREAN_IGNORE_RE.sub(" ", text)
     return len(_HANGUL_SYLLABLE_RE.findall(stripped)), len(_LATIN_LETTER_RE.findall(stripped))
+
+
+def is_cjk_text(text: str | None) -> bool:
+    """True when an X post's text is written in Japanese, Chinese or Korean rather than in a Latin script.
+
+    The collector's browser used to show such posts auto-translated into English, so one post can come with an
+    English ``text`` in one file and its real original in another (see sync_service._prefers_incoming_original).
+    Counts kana, CJK ideographs and Hangul (c) and Latin letters (l) after dropping URLs, @mentions, #hashtags and
+    $tickers, like is_korean_text: CJK when c >= CJK_MIN_LETTERS and c / (c + l) >= CJK_MIN_RATIO. Measured on
+    ``@mems6934`` and ``@semi_journal_jp`` (2026-12-19): Japanese originals are at 0.33 or more, also those full of
+    English names, and English auto-translations that kept a Japanese name are at 0.01 or less.
+    """
+    if not text:
+        return False
+    stripped = _KOREAN_IGNORE_RE.sub(" ", text)
+    cjk, latin = len(_CJK_LETTER_RE.findall(stripped)), len(_LATIN_LETTER_RE.findall(stripped))
+    if cjk < CJK_MIN_LETTERS:
+        return False
+    return cjk / (cjk + latin) >= CJK_MIN_RATIO
 
 
 def clean_tweet_title_or_summary(raw_value: str | None) -> str | None:
