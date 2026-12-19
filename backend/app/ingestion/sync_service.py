@@ -21,6 +21,7 @@ from app.db.connection import init_db, db_session, optimize_fts
 from app.ingestion.gcs_loader import load_gcs_json, discover_gcs_files
 from app.ingestion.normalizer import (
     NormalizedContent,
+    is_cjk_text,
     is_korean_text,
     derive_short_title,
     has_korean_letters,
@@ -434,6 +435,19 @@ def _extract_records_from_payload(item: SourceFileItem, payload: Any) -> tuple[l
     return records, skipped
 
 
+def _prefers_incoming_original(existing: str, incoming: str) -> bool:
+    """Whether an X record's original text replaces the stored one.
+
+    The collector's browser used to show Japanese posts auto-translated into English, so one post can have an English
+    ``text`` in one file and its real, shorter original in another. An original written in Japanese, Chinese or
+    Korean therefore beats a Latin-script one, in either direction. Two originals in the same script keep the older
+    rule: the longer one wins, so a truncated copy never replaces the full text. Together the variants are ranked by
+    (is CJK, length), which makes the stored original independent of the order the files are read in: an old
+    ``summarized_posts.json`` that still has the English text is read after the corrected files of its folder.
+    """
+    return (is_cjk_text(incoming), len(incoming)) > (is_cjk_text(existing), len(existing))
+
+
 def _upsert_content(
     conn: sqlite3.Connection,
     rec: NormalizedContent,
@@ -558,7 +572,7 @@ def _upsert_content(
             merged_source_group = rec.source_group
             merged_url = rec.url
 
-        if len(rec.original_text) > len(existing["original_text"]):
+        if _prefers_incoming_original(existing["original_text"], rec.original_text):
             merged_original_text = rec.original_text
 
         existing_is_translated = bool(
