@@ -10,12 +10,23 @@ import pytest
 
 from app.config import (
     TELEGRAM_CHANNEL_META,
+    DEFAULT_SYNC_FTS_MERGE_PAGES,
+    DEFAULT_SYNC_FTS_MAINTENANCE_MODE,
     get_settings,
     resolve_news_source,
     resolve_twitter_source,
     resolve_telegram_source,
+    _parse_sync_fts_merge_pages,
 )
-from app.db.connection import init_db, db_session, optimize_fts, get_connection, checkpoint_truncate
+from app.db.connection import (
+    init_db,
+    merge_fts,
+    db_session,
+    optimize_fts,
+    get_connection,
+    checkpoint_truncate,
+    maintain_fts_for_sync,
+)
 
 
 def _insert_sample_content(
@@ -638,3 +649,238 @@ def test_read_only_connection_accepts_a_relative_path(tmp_path: Path, monkeypatc
             assert conn.execute("SELECT v FROM t").fetchone()[0] == "real"
         finally:
             conn.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# I5-4 follow-up: bounded incremental FTS5 merge and post-sync maintenance configuration
+# ---------------------------------------------------------------------------------------------
+
+
+def test_sync_fts_maintenance_settings_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("SYNC_FTS_MAINTENANCE_MODE", "SYNC_FTS_MERGE_PAGES"):
+        monkeypatch.delenv(key, raising=False)
+
+    defaults = get_settings()
+    assert defaults.sync_fts_maintenance_mode == DEFAULT_SYNC_FTS_MAINTENANCE_MODE == "merge"
+    assert defaults.sync_fts_merge_pages == DEFAULT_SYNC_FTS_MERGE_PAGES == 256
+
+    # Empty / whitespace values fall back to defaults.
+    monkeypatch.setenv("SYNC_FTS_MAINTENANCE_MODE", "   ")
+    monkeypatch.setenv("SYNC_FTS_MERGE_PAGES", "")
+    empty_cfg = get_settings()
+    assert empty_cfg.sync_fts_maintenance_mode == "merge"
+    assert empty_cfg.sync_fts_merge_pages == 256
+
+    # Case-insensitive modes and inclusive page boundaries (1 and 10000).
+    for raw_mode, expected_mode in (("MERGE", "merge"), (" Optimize ", "optimize"), ("NONE", "none")):
+        monkeypatch.setenv("SYNC_FTS_MAINTENANCE_MODE", raw_mode)
+        assert get_settings().sync_fts_maintenance_mode == expected_mode
+    monkeypatch.setenv("SYNC_FTS_MAINTENANCE_MODE", "merge")
+
+    for raw_pages, expected_pages in (("1", 1), (" 256 ", 256), ("10000", 10000)):
+        monkeypatch.setenv("SYNC_FTS_MERGE_PAGES", raw_pages)
+        assert get_settings().sync_fts_merge_pages == expected_pages
+    monkeypatch.delenv("SYNC_FTS_MERGE_PAGES", raising=False)
+
+    # Unsupported modes are rejected.
+    for bad_mode in ("auto", "full", "incremental"):
+        monkeypatch.setenv("SYNC_FTS_MAINTENANCE_MODE", bad_mode)
+        with pytest.raises(ValueError, match="Unsupported SYNC_FTS_MAINTENANCE_MODE"):
+            get_settings()
+    monkeypatch.delenv("SYNC_FTS_MAINTENANCE_MODE", raising=False)
+
+    # Non-positive, out-of-range, and non-integer page counts are rejected.
+    for bad_pages in ("0", "-1", "-10", "10001", "abc", "12.5", "true"):
+        monkeypatch.setenv("SYNC_FTS_MERGE_PAGES", bad_pages)
+        with pytest.raises(ValueError, match="Unsupported SYNC_FTS_MERGE_PAGES"):
+            get_settings()
+
+    # Direct parser rejects bool even though bool subclasses int in Python.
+    for bad_bool in (True, False):
+        with pytest.raises(ValueError, match="Unsupported SYNC_FTS_MERGE_PAGES"):
+            _parse_sync_fts_merge_pages(bad_bool)
+
+
+def test_merge_fts_empty_single_and_multi_commit_integrity_and_search(tmp_path: Path) -> None:
+    db_file = tmp_path / "merge_fts.db"
+    init_db(db_file)
+
+    with db_session(db_file, commit=False) as conn:
+        # Empty table: no-op without error.
+        with conn:
+            merge_fts(conn, pages=256)
+        _assert_fts_integrity(conn)
+
+        # Single row commit + merge_fts.
+        with conn:
+            first_id = _insert_sample_content(
+                conn,
+                canonical_url="https://example.com/single",
+                source_type="news",
+                source="zdnet",
+                source_label="ZDNet Korea",
+                title="엔비디아 단일 테스트",
+                clean_content="HBM4 단일 문서 본문입니다.",
+            )
+        with conn:
+            merge_fts(conn, pages=256)
+        _assert_fts_integrity(conn)
+        assert _fts_ids(conn, "contents_fts", '"엔비디아"') == [first_id]
+        assert _fts_ids(conn, "contents_fts_word", '"HBM4"') == [first_id]
+
+        # 25 separate transactions to build multiple FTS5 level-0 segments, followed by merge_fts.
+        expected_ids = [first_id]
+        for idx in range(25):
+            with conn:
+                doc_id = _insert_sample_content(
+                    conn,
+                    canonical_url=f"https://example.com/multi/{idx}",
+                    source_type="news",
+                    source="zdnet",
+                    source_label="ZDNet Korea",
+                    title=f"엔비디아 멀티 커밋 {idx}",
+                    clean_content=f"삼성전자 HBM4 파운드리 테스트 문서 {idx}",
+                )
+                expected_ids.append(doc_id)
+        with conn:
+            merge_fts(conn, pages=256)
+
+        _assert_fts_integrity(conn)
+        tri_after_merge = sorted(_fts_ids(conn, "contents_fts", '"엔비디아"'))
+        word_after_merge = sorted(_fts_ids(conn, "contents_fts_word", '"HBM4"'))
+        assert tri_after_merge == sorted(expected_ids)
+        assert word_after_merge == sorted(expected_ids)
+
+        # Search results must match full optimize_fts identically.
+        with conn:
+            optimize_fts(conn)
+        assert sorted(_fts_ids(conn, "contents_fts", '"엔비디아"')) == tri_after_merge
+        assert sorted(_fts_ids(conn, "contents_fts_word", '"HBM4"')) == word_after_merge
+
+
+@pytest.mark.parametrize("bad_pages", [0, -1, -64, True, False, "256", 1.5, None])
+def test_merge_fts_rejects_non_positive_and_non_integer_pages(tmp_path: Path, bad_pages: object) -> None:
+    db_file = tmp_path / "merge_bad_pages.db"
+    init_db(db_file)
+
+    with db_session(db_file) as conn:
+        with pytest.raises(ValueError, match="merge_fts pages must be a positive integer"):
+            merge_fts(conn, pages=bad_pages)  # type: ignore[arg-type]
+
+
+def test_merge_fts_does_not_rewrite_bottom_level_segment_after_optimize(tmp_path: Path) -> None:
+    db_file = tmp_path / "merge_no_rewrite.db"
+    init_db(db_file)
+
+    with db_session(db_file, commit=False) as conn:
+        # Build a multi-level optimized base segment (mirrors production DB after prior optimizes).
+        for batch in range(3):
+            with conn:
+                for idx in range(50):
+                    doc_num = batch * 100 + idx
+                    _insert_sample_content(
+                        conn,
+                        canonical_url=f"https://example.com/base/{doc_num}",
+                        source_type="news",
+                        source="zdnet",
+                        source_label="ZDNet Korea",
+                        title=f"엔비디아 HBM4 베이스 문서 {doc_num}",
+                        clean_content=f"삼성전자 파운드리 AI 메모리 본문 내용 {doc_num} " * 20,
+                    )
+            with conn:
+                optimize_fts(conn)
+
+        base_segments: dict[str, tuple[int, dict[int, bytes]]] = {}
+        for table in ("contents_fts", "contents_fts_word"):
+            segids = [int(r[0]) for r in conn.execute(f"SELECT DISTINCT segid FROM {table}_idx")]
+            pages = {int(r[0]): bytes(r[1]) for r in conn.execute(f"SELECT id, block FROM {table}_data WHERE id > 10")}
+            assert len(segids) == 1
+            assert len(pages) > 0
+            base_segments[table] = (segids[0], pages)
+
+        # 25 incremental commits + merge_fts must keep the bottom-level segment and its pages intact.
+        for step in range(25):
+            with conn:
+                _insert_sample_content(
+                    conn,
+                    canonical_url=f"https://example.com/inc/{step}",
+                    source_type="news",
+                    source="zdnet",
+                    source_label="ZDNet Korea",
+                    title=f"증분 커밋 문서 {step}",
+                    clean_content=f"TSMC CoWoS 증분 테스트 본문 {step}",
+                )
+            with conn:
+                merge_fts(conn, pages=256)
+
+        _assert_fts_integrity(conn)
+        for table, (base_segid, orig_pages) in base_segments.items():
+            cur_segids = {int(r[0]) for r in conn.execute(f"SELECT DISTINCT segid FROM {table}_idx")}
+            cur_pages = {int(r[0]): bytes(r[1]) for r in conn.execute(f"SELECT id, block FROM {table}_data WHERE id > 10")}
+            assert base_segid in cur_segids, f"{table} bottom segment {base_segid} was rewritten by merge_fts"
+            for page_id, block in orig_pages.items():
+                assert cur_pages.get(page_id) == block, f"{table} base page {page_id} changed during merge_fts"
+
+        # Sanity check: full optimize_fts does rewrite the bottom-level segment into a new segid.
+        with conn:
+            optimize_fts(conn)
+        for table, (base_segid, _orig_pages) in base_segments.items():
+            after_opt_segids = {int(r[0]) for r in conn.execute(f"SELECT DISTINCT segid FROM {table}_idx")}
+            assert base_segid not in after_opt_segids
+
+
+def test_maintain_fts_for_sync_dispatches_by_mode_and_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.db as db_pkg
+    from app.db import connection as conn_module
+
+    assert db_pkg.merge_fts is merge_fts
+    assert db_pkg.maintain_fts_for_sync is maintain_fts_for_sync
+
+    db_file = tmp_path / "maintain_dispatch.db"
+    init_db(db_file)
+
+    calls: list[tuple[str, int | None]] = []
+    real_merge = conn_module.merge_fts
+    real_optimize = conn_module.optimize_fts
+
+    def spy_merge(conn: sqlite3.Connection, *, pages: int = DEFAULT_SYNC_FTS_MERGE_PAGES) -> None:
+        calls.append(("merge", pages))
+        real_merge(conn, pages=pages)
+
+    def spy_optimize(conn: sqlite3.Connection) -> None:
+        calls.append(("optimize", None))
+        real_optimize(conn)
+
+    monkeypatch.setattr(conn_module, "merge_fts", spy_merge)
+    monkeypatch.setattr(conn_module, "optimize_fts", spy_optimize)
+
+    with db_session(db_file, commit=False) as conn:
+        with conn:
+            _insert_sample_content(
+                conn,
+                canonical_url="https://example.com/dispatch",
+                source_type="news",
+                source="zdnet",
+                source_label="ZDNet Korea",
+                title="분기 테스트",
+                clean_content="엔비디아 HBM4 본문",
+            )
+
+        with conn:
+            assert maintain_fts_for_sync(conn, mode="merge", merge_pages=128) == "merge"
+        assert calls == [("merge", 128)]
+
+        with conn:
+            assert maintain_fts_for_sync(conn, mode="optimize", merge_pages=128) == "optimize"
+        assert calls == [("merge", 128), ("optimize", None)]
+
+        before_none = _fts_fingerprint(conn)
+        with conn:
+            assert maintain_fts_for_sync(conn, mode="none", merge_pages=128) == "none"
+        assert calls == [("merge", 128), ("optimize", None)]
+        assert _fts_fingerprint(conn) == before_none
+
+        with pytest.raises(ValueError, match="Unsupported FTS maintenance mode"):
+            maintain_fts_for_sync(conn, mode="auto")

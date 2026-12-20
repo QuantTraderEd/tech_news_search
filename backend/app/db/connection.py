@@ -9,7 +9,13 @@ from typing import Iterator
 from pathlib import Path
 from contextlib import contextmanager
 
-from app.config import Settings, get_settings
+from app.config import (
+    SYNC_FTS_MAINTENANCE_MODES,
+    DEFAULT_SYNC_FTS_MERGE_PAGES,
+    DEFAULT_SYNC_FTS_MAINTENANCE_MODE,
+    Settings,
+    get_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +176,40 @@ def optimize_fts(conn: sqlite3.Connection) -> None:
     """Merge fragmented FTS5 b-tree segments on both trigram and unicode61 indexes."""
     conn.execute("INSERT INTO contents_fts(contents_fts) VALUES ('optimize')")
     conn.execute("INSERT INTO contents_fts_word(contents_fts_word) VALUES ('optimize')")
+
+
+def merge_fts(conn: sqlite3.Connection, *, pages: int = DEFAULT_SYNC_FTS_MERGE_PAGES) -> None:
+    """Perform bounded incremental FTS5 segment merges on both trigram and unicode61 indexes.
+
+    Only positive ``pages`` values are accepted: SQLite FTS5 treats a negative ``merge`` argument as a
+    request to start a brand-new cross-level merge on every call, which causes segment and page bloat.
+    A positive value advances any in-progress merge or level at/above ``automerge`` by at most ``pages``
+    leaf pages (~4 KiB each) without rewriting the large bottom-level segment.
+    """
+    if isinstance(pages, bool) or not isinstance(pages, int) or pages <= 0:
+        raise ValueError(f"merge_fts pages must be a positive integer, got {pages!r}")
+    conn.execute("INSERT INTO contents_fts(contents_fts, rank) VALUES ('merge', ?)", (pages,))
+    conn.execute("INSERT INTO contents_fts_word(contents_fts_word, rank) VALUES ('merge', ?)", (pages,))
+
+
+def maintain_fts_for_sync(
+    conn: sqlite3.Connection,
+    *,
+    mode: str = DEFAULT_SYNC_FTS_MAINTENANCE_MODE,
+    merge_pages: int = DEFAULT_SYNC_FTS_MERGE_PAGES,
+) -> str:
+    """Run the configured post-sync FTS5 maintenance step and return the action executed."""
+    if mode == "merge":
+        merge_fts(conn, pages=merge_pages)
+        return "merge"
+    if mode == "optimize":
+        optimize_fts(conn)
+        return "optimize"
+    if mode == "none":
+        return "none"
+    raise ValueError(
+        f"Unsupported FTS maintenance mode '{mode}'. Expected one of {list(SYNC_FTS_MAINTENANCE_MODES)}."
+    )
 
 
 def checkpoint_truncate(conn: sqlite3.Connection) -> tuple[int, int, int]:
