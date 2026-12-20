@@ -4,10 +4,12 @@ from .snapshot import SnapshotStatus, SnapshotManager, SnapshotConflictError, bo
 from .connection import (
     SCHEMA_PATH,
     init_db,
+    merge_fts,
     db_session,
     optimize_fts,
     get_connection,
     checkpoint_truncate,
+    maintain_fts_for_sync,
 )
 
 __all__ = [
@@ -20,5 +22,7 @@ __all__ = [
     "db_session",
     "get_connection",
     "init_db",
+    "maintain_fts_for_sync",
+    "merge_fts",
     "optimize_fts",
 ]

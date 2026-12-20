@@ -185,6 +185,15 @@ SQLITE_PAGE_SIZES: tuple[int, ...] = (4096, 8192, 16384, 32768, 65536)
 # on a copy of the 55,913-row production DB, see doc/plans/DEV_PLAN_I2_2_SQLITE_PAGE_SIZE_20261208.md).
 DEFAULT_SQLITE_PAGE_SIZE = 16384
 
+# I5-4 follow-up: post-sync FTS5 maintenance mode and bounded incremental merge page budget,
+# see doc/plans/DEV_PLAN_I5_4_FOLLOWUP_FTS_OPTIMIZE_20261220.md. Positive page budgets advance in-progress
+# or upper-level automerge work without rewriting the large bottom-level segment; <= 0 is rejected because
+# SQLite FTS5 treats negative merge arguments as starting a new cross-level merge on every call.
+DEFAULT_SYNC_FTS_MAINTENANCE_MODE = "merge"
+SYNC_FTS_MAINTENANCE_MODES: tuple[str, ...] = ("merge", "optimize", "none")
+DEFAULT_SYNC_FTS_MERGE_PAGES = 256
+SYNC_FTS_MERGE_PAGES_RANGE: tuple[int, int] = (1, 10000)
+
 
 def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_SIZE) -> int:
     """Unset/empty -> default, otherwise one of SQLITE_PAGE_SIZES (anything else raises ValueError)."""
@@ -197,6 +206,55 @@ def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_S
     if value not in SQLITE_PAGE_SIZES:
         raise ValueError(
             f"Unsupported SQLITE_PAGE_SIZE '{raw_value}'. Expected one of {list(SQLITE_PAGE_SIZES)}."
+        )
+    return value
+
+
+def _parse_sync_fts_maintenance_mode(
+    raw_value: str | None, default: str = DEFAULT_SYNC_FTS_MAINTENANCE_MODE
+) -> str:
+    """Unset/empty -> default, otherwise one of SYNC_FTS_MAINTENANCE_MODES (case-insensitive)."""
+    if raw_value is None or not raw_value.strip():
+        return default
+    value = raw_value.strip().lower()
+    if value not in SYNC_FTS_MAINTENANCE_MODES:
+        raise ValueError(
+            f"Unsupported SYNC_FTS_MAINTENANCE_MODE '{raw_value}'. "
+            f"Expected one of {list(SYNC_FTS_MAINTENANCE_MODES)}."
+        )
+    return value
+
+
+def _parse_sync_fts_merge_pages(
+    raw_value: str | int | None, default: int = DEFAULT_SYNC_FTS_MERGE_PAGES
+) -> int:
+    """Unset/empty -> default, otherwise an integer within SYNC_FTS_MERGE_PAGES_RANGE (rejects bool and <= 0)."""
+    low, high = SYNC_FTS_MERGE_PAGES_RANGE
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool):
+        raise ValueError(
+            f"Unsupported SYNC_FTS_MERGE_PAGES '{raw_value}'. Expected an integer in [{low}, {high}]."
+        )
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if not stripped:
+            return default
+        try:
+            value = int(stripped)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unsupported SYNC_FTS_MERGE_PAGES '{raw_value}'. Expected an integer in [{low}, {high}]."
+            ) from exc
+    elif isinstance(raw_value, int):
+        value = raw_value
+    else:
+        raise ValueError(
+            f"Unsupported SYNC_FTS_MERGE_PAGES '{raw_value}'. Expected an integer in [{low}, {high}]."
+        )
+    if not low <= value <= high:
+        raise ValueError(
+            f"Unsupported SYNC_FTS_MERGE_PAGES '{raw_value}'. Expected an integer in [{low}, {high}]."
         )
     return value
 
@@ -343,6 +401,9 @@ class Settings:
     # Page size applied when a new database file is created (existing files keep theirs until
     # compact_database() rebuilds them). Defaulted so Settings(...) call sites stay compatible.
     sqlite_page_size: int = DEFAULT_SQLITE_PAGE_SIZE
+    # I5-4 follow-up: post-sync FTS5 maintenance mode ("merge" | "optimize" | "none") and merge page cap.
+    sync_fts_maintenance_mode: str = DEFAULT_SYNC_FTS_MAINTENANCE_MODE
+    sync_fts_merge_pages: int = DEFAULT_SYNC_FTS_MERGE_PAGES
     # I5-4: snapshot upload streams DB pages (sqlite_dbpage) straight into the compressor instead of first writing
     # a full staging copy to /tmp (RAM on Cloud Run). False, or a SQLite build without sqlite_dbpage, keeps the copy.
     snapshot_direct_compress_enabled: bool = True
@@ -480,6 +541,8 @@ def get_settings() -> Settings:
         sqlite_cache_size_kb=_parse_int(os.environ.get("SQLITE_CACHE_SIZE_KB"), 64000),
         sqlite_mmap_size_bytes=_parse_int(os.environ.get("SQLITE_MMAP_SIZE_BYTES"), 268435456),
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
+        sync_fts_maintenance_mode=_parse_sync_fts_maintenance_mode(os.environ.get("SYNC_FTS_MAINTENANCE_MODE")),
+        sync_fts_merge_pages=_parse_sync_fts_merge_pages(os.environ.get("SYNC_FTS_MERGE_PAGES")),
         snapshot_direct_compress_enabled=_parse_bool(
             "SNAPSHOT_DIRECT_COMPRESS_ENABLED", os.environ.get("SNAPSHOT_DIRECT_COMPRESS_ENABLED"), True
         ),
