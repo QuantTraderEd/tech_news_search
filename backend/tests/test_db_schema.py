@@ -818,6 +818,8 @@ def test_merge_fts_does_not_rewrite_bottom_level_segment_after_optimize(tmp_path
             cur_segids = {int(r[0]) for r in conn.execute(f"SELECT DISTINCT segid FROM {table}_idx")}
             cur_pages = {int(r[0]): bytes(r[1]) for r in conn.execute(f"SELECT id, block FROM {table}_data WHERE id > 10")}
             assert base_segid in cur_segids, f"{table} bottom segment {base_segid} was rewritten by merge_fts"
+            # Without merge_fts (no-op), 25 commits leave ~11 unmerged segments; bounded merge compacts upper levels.
+            assert len(cur_segids) <= 4, f"{table} upper-level segments were not merged (segids={sorted(cur_segids)})"
             for page_id, block in orig_pages.items():
                 assert cur_pages.get(page_id) == block, f"{table} base page {page_id} changed during merge_fts"
 

@@ -1481,7 +1481,8 @@ def test_sync_finalize_respects_fts_maintenance_mode_optimize_and_none(
     assert calls == expected_calls
     fts_logs = [r.getMessage() for r in caplog.records if "Sync FTS maintenance:" in r.getMessage()]
     assert len(fts_logs) == 1
-    assert f"mode={mode}, pages=256, upserted=1, elapsed=" in fts_logs[0]
+    assert f"mode={mode}, upserted=1, elapsed=" in fts_logs[0]
+    assert "pages=" not in fts_logs[0]
 
 
 def test_paged_sync_runs_fts_maintenance_once_on_finalize(

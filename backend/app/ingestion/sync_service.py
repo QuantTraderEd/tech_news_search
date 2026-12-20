@@ -1353,13 +1353,21 @@ class SyncService:
                     )
                     fts_elapsed_sec = time.perf_counter() - fts_started
         if content_upserted > 0:
-            logger.info(
-                "Sync FTS maintenance: mode=%s, pages=%d, upserted=%d, elapsed=%.3fs",
-                fts_action,
-                self.settings.sync_fts_merge_pages,
-                content_upserted,
-                fts_elapsed_sec,
-            )
+            if fts_action == "merge":
+                logger.info(
+                    "Sync FTS maintenance: mode=%s, pages=%d, upserted=%d, elapsed=%.3fs",
+                    fts_action,
+                    self.settings.sync_fts_merge_pages,
+                    content_upserted,
+                    fts_elapsed_sec,
+                )
+            else:
+                logger.info(
+                    "Sync FTS maintenance: mode=%s, upserted=%d, elapsed=%.3fs",
+                    fts_action,
+                    content_upserted,
+                    fts_elapsed_sec,
+                )
 
         total_scanned = max(result.scanned_files, prior.scanned_files if prior else 0)
         total_processed = result.processed_files + (prior.processed_files if prior else 0)
