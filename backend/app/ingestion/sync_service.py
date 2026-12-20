@@ -17,7 +17,7 @@ from dataclasses import field, dataclass
 from app.config import NEWS_MEDIA_LABELS, TELEGRAM_CHANNEL_META, Settings, get_settings
 from app.db.snapshot import SnapshotManager, SnapshotConflictError
 from app.db.retention import read_floor
-from app.db.connection import init_db, db_session, optimize_fts
+from app.db.connection import init_db, db_session, maintain_fts_for_sync
 from app.ingestion.gcs_loader import load_gcs_json, discover_gcs_files
 from app.ingestion.normalizer import (
     NormalizedContent,
@@ -1332,8 +1332,11 @@ class SyncService:
             result.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             return result
 
-        # Finalize: label refresh, single FTS optimize, consolidated sync_history row, single snapshot upload.
+        # Finalize: label refresh, bounded FTS maintenance, consolidated sync_history row, single snapshot upload.
         prior = self._plan_store.peek_unfinalized(db_key)
+        content_upserted = result.upserted_count + (prior.upserted_count if prior else 0)
+        fts_action = "skipped"
+        fts_elapsed_sec = 0.0
         with db_session(self.settings.db_path, settings=self.settings, commit=False) as conn:
             with conn:
                 label_updates = refresh_source_labels(conn, scope=scope)
@@ -1341,9 +1344,30 @@ class SyncService:
                     if cnt > 0:
                         result.updated_count += cnt
                         result.by_source_type[st] += cnt
-                total_upserted = result.upserted_count + (prior.upserted_count if prior else 0)
-                if total_upserted > 0:
-                    optimize_fts(conn)
+                if content_upserted > 0:
+                    fts_started = time.perf_counter()
+                    fts_action = maintain_fts_for_sync(
+                        conn,
+                        mode=self.settings.sync_fts_maintenance_mode,
+                        merge_pages=self.settings.sync_fts_merge_pages,
+                    )
+                    fts_elapsed_sec = time.perf_counter() - fts_started
+        if content_upserted > 0:
+            if fts_action == "merge":
+                logger.info(
+                    "Sync FTS maintenance: mode=%s, pages=%d, upserted=%d, elapsed=%.3fs",
+                    fts_action,
+                    self.settings.sync_fts_merge_pages,
+                    content_upserted,
+                    fts_elapsed_sec,
+                )
+            else:
+                logger.info(
+                    "Sync FTS maintenance: mode=%s, upserted=%d, elapsed=%.3fs",
+                    fts_action,
+                    content_upserted,
+                    fts_elapsed_sec,
+                )
 
         total_scanned = max(result.scanned_files, prior.scanned_files if prior else 0)
         total_processed = result.processed_files + (prior.processed_files if prior else 0)

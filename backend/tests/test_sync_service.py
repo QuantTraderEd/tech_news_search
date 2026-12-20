@@ -1397,3 +1397,178 @@ def test_telegram_summaries_feed_has_summary_filter_fts_and_reembedding(tmp_path
     assert second.embedded_count == 1
     assert calls["texts"] - texts_before == 1
     assert embedder.embed_pending(batch_size=10).embedded_count == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# I5-4 follow-up: post-sync FTS5 maintenance (merge / optimize / none, paging, label-only skip)
+# ---------------------------------------------------------------------------------------------
+
+
+def _spy_fts_maintenance(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int | None]]:
+    from app.db import connection as conn_module
+
+    calls: list[tuple[str, int | None]] = []
+    real_merge = conn_module.merge_fts
+    real_optimize = conn_module.optimize_fts
+
+    def spy_merge(conn: sqlite3.Connection, *, pages: int = 256) -> None:
+        calls.append(("merge", pages))
+        real_merge(conn, pages=pages)
+
+    def spy_optimize(conn: sqlite3.Connection) -> None:
+        calls.append(("optimize", None))
+        real_optimize(conn)
+
+    monkeypatch.setattr(conn_module, "merge_fts", spy_merge)
+    monkeypatch.setattr(conn_module, "optimize_fts", spy_optimize)
+    return calls
+
+
+def test_sync_finalize_uses_merge_fts_by_default_and_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls = _spy_fts_maintenance(monkeypatch)
+    cfg = _make_settings(tmp_path)
+    _write_local_news(cfg, "etnews_it_articles.json", "https://etnews.com/fts-1", "HBM4 증분 병합 테스트")
+
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        res = SyncService(cfg).sync_local()
+
+    assert res.errors == []
+    assert res.inserted_count == 1
+    assert calls == [("merge", 256)]
+    fts_logs = [r.getMessage() for r in caplog.records if "Sync FTS maintenance:" in r.getMessage()]
+    assert len(fts_logs) == 1
+    assert "mode=merge, pages=256, upserted=1, elapsed=" in fts_logs[0]
+
+    # Custom sync_fts_merge_pages is forwarded to merge_fts and logged.
+    calls.clear()
+    caplog.clear()
+    custom_cfg = replace(cfg, sync_fts_merge_pages=64)
+    _write_local_news(custom_cfg, "zdnet_semiconductor_articles.json", "https://zdnet.co.kr/view/?no=fts-2", "DDR5 증분")
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        res2 = SyncService(custom_cfg).sync_local()
+    assert res2.inserted_count == 1
+    assert calls == [("merge", 64)]
+    fts_logs = [r.getMessage() for r in caplog.records if "Sync FTS maintenance:" in r.getMessage()]
+    assert len(fts_logs) == 1
+    assert "mode=merge, pages=64, upserted=1, elapsed=" in fts_logs[0]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_calls"),
+    [
+        ("optimize", [("optimize", None)]),
+        ("none", []),
+    ],
+)
+def test_sync_finalize_respects_fts_maintenance_mode_optimize_and_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    expected_calls: list[tuple[str, int | None]],
+) -> None:
+    calls = _spy_fts_maintenance(monkeypatch)
+    cfg = replace(_make_settings(tmp_path), sync_fts_maintenance_mode=mode)
+    _write_local_news(cfg, "etnews_it_articles.json", f"https://etnews.com/{mode}", f"모드 {mode} 테스트")
+
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        res = SyncService(cfg).sync_local()
+
+    assert res.errors == []
+    assert res.inserted_count == 1
+    assert calls == expected_calls
+    fts_logs = [r.getMessage() for r in caplog.records if "Sync FTS maintenance:" in r.getMessage()]
+    assert len(fts_logs) == 1
+    assert f"mode={mode}, upserted=1, elapsed=" in fts_logs[0]
+    assert "pages=" not in fts_logs[0]
+
+
+def test_paged_sync_runs_fts_maintenance_once_on_finalize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from app.ingestion.sync_service import SyncPlanStore
+
+    calls = _spy_fts_maintenance(monkeypatch)
+    cfg = _make_settings(tmp_path)
+    for idx, day in enumerate(("20261001", "20261002", "20261003"), start=1):
+        _write_local_telegram(cfg, day, "d_ticker", [_telegram_msg(6100 + idx, f"페이징 FTS {idx}\n\n본문 {idx}")])
+
+    service = SyncService(cfg, plan_store=SyncPlanStore())
+
+    p1 = service.sync_local(max_files=1, finalize=False, upload_snapshot=False)
+    assert p1.processed_files == 1 and p1.has_more_files is True and p1.next_cursor is not None
+    assert calls == []
+
+    p2 = service.sync_local(
+        max_files=2, cursor=p1.next_cursor, plan_id=p1.plan_id, finalize=False, upload_snapshot=False
+    )
+    assert p2.processed_files == 2 and p2.has_more_files is False
+    assert calls == []
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        fin = service.sync_local(max_files=0, plan_id=p2.plan_id, finalize=True, upload_snapshot=False)
+    assert fin.finalized is True
+    assert calls == [("merge", 256)]
+    fts_logs = [r.getMessage() for r in caplog.records if "Sync FTS maintenance:" in r.getMessage()]
+    assert len(fts_logs) == 1
+    assert "mode=merge, pages=256, upserted=3, elapsed=" in fts_logs[0]
+
+
+@pytest.mark.parametrize("mode", ["merge", "optimize"])
+def test_sync_label_only_update_skips_fts_maintenance_even_in_optimize_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mode: str
+) -> None:
+    calls = _spy_fts_maintenance(monkeypatch)
+    cfg = replace(_make_settings(tmp_path), sync_fts_maintenance_mode=mode)
+    _write_local_telegram(
+        cfg,
+        "20261001",
+        "bornlupin",
+        [
+            {
+                "id": 9101,
+                "date": "2026-10-01T12:00:00+00:00",
+                "text": "표시명 갱신 테스트\n\nHBM4 수요 견조.",
+                "views": 100,
+                "forwards": 1,
+                "url": "https://t.me/bornlupin/9101",
+                "has_media": False,
+                "media_type": None,
+            }
+        ],
+    )
+
+    service = SyncService(cfg)
+    first = service.sync_local(scope="telegram")
+    assert first.inserted_count == 1
+    assert len(calls) == 1
+
+    # Simulate stale source_label without any file change.
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute(
+            "UPDATE contents SET source_label = '@bornlupin' WHERE source_type = 'telegram' AND source = 'bornlupin'"
+        )
+
+    calls.clear()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        second = service.sync_local(scope="telegram")
+
+    assert second.skipped_files == 1
+    assert second.processed_files == 0
+    assert second.updated_count == 1
+    assert second.by_source_type["telegram"] == 1
+    # Display-label-only refresh does not trigger FTS writes (I2-4), so FTS maintenance is skipped.
+    assert calls == []
+    assert not any("Sync FTS maintenance:" in r.getMessage() for r in caplog.records)
+
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        label = conn.execute("SELECT source_label FROM contents WHERE source = 'bornlupin'").fetchone()["source_label"]
+        assert label == "루팡 (@bornlupin)"
+        last_upserted = conn.execute(
+            "SELECT upserted_count FROM sync_history ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+        assert last_upserted == 1
