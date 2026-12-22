@@ -59,10 +59,11 @@ function ContentCardImpl({ item, terms, activeSort, onOpenDetail }: ContentCardP
           <span
             className={
               viewsHighlighted
-                ? 'inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 font-semibold text-sky-700'
-                : 'inline-flex items-center gap-1'
+                ? 'inline-flex items-center gap-1 rounded-md bg-sky-100/70 px-1.5 py-0.5 font-semibold tabular-nums text-sky-800 ring-1 ring-inset ring-sky-200'
+                : 'inline-flex items-center gap-1 tabular-nums'
             }
             title="조회수"
+            aria-label={viewsHighlighted ? `조회수 ${formatNumber(telegram.views)} (현재 정렬 기준)` : `조회수 ${formatNumber(telegram.views)}`}
           >
             <Eye className="size-3.5" aria-hidden />
             {formatNumber(telegram.views)}
@@ -72,10 +73,13 @@ function ContentCardImpl({ item, terms, activeSort, onOpenDetail }: ContentCardP
           <span
             className={
               forwardsHighlighted
-                ? 'inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 font-semibold text-sky-700'
-                : 'inline-flex items-center gap-1'
+                ? 'inline-flex items-center gap-1 rounded-md bg-sky-100/70 px-1.5 py-0.5 font-semibold tabular-nums text-sky-800 ring-1 ring-inset ring-sky-200'
+                : 'inline-flex items-center gap-1 tabular-nums'
             }
             title="공유수"
+            aria-label={
+              forwardsHighlighted ? `공유수 ${formatNumber(telegram.forwards)} (현재 정렬 기준)` : `공유수 ${formatNumber(telegram.forwards)}`
+            }
           >
             <Repeat2 className="size-3.5" aria-hidden />
             {formatNumber(telegram.forwards)}

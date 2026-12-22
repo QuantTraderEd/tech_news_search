@@ -41,6 +41,19 @@ const TELEGRAM_SORT_OPTIONS: Array<{ value: SortOrder; label: string }> = [
   { value: 'forwards', label: '공유수순' },
 ];
 
+/** Mirrors backend fallback: relevance without a query and Telegram-only sorts outside Telegram fall back to autoSort. */
+export function resolveEffectiveSort(
+  sort: SortOrder | null,
+  hasQuery: boolean,
+  sourceType?: SourceTypeFilter,
+): SortOrder {
+  const autoSort: SortOrder = hasQuery ? 'relevance' : 'latest';
+  if ((sort === 'relevance' && !hasQuery) || (isTelegramOnlySort(sort) && sourceType !== 'telegram')) {
+    return autoSort;
+  }
+  return sort ?? autoSort;
+}
+
 /** Period presets (전체/오늘/3일/7일/30일/직접 입력), sort, and "AI 요약 있는 항목만" toggle. */
 export function DateAndSortBar({
   mode,
@@ -69,11 +82,7 @@ export function DateAndSortBar({
   const isTelegramTab = sourceType === 'telegram';
   const sortOptions = isTelegramTab ? [...SORT_OPTIONS, ...TELEGRAM_SORT_OPTIONS] : SORT_OPTIONS;
   const autoSort: SortOrder = hasQuery ? 'relevance' : 'latest';
-  // Mirrors the backend: relevance without a query and Telegram-only sorts outside Telegram fall back to autoSort.
-  const effectiveSort: SortOrder =
-    (sort === 'relevance' && !hasQuery) || (isTelegramOnlySort(sort) && !isTelegramTab)
-      ? autoSort
-      : (sort ?? autoSort);
+  const effectiveSort = resolveEffectiveSort(sort, hasQuery, sourceType);
 
   const selectPreset = (key: DatePresetKey) => {
     if (key === 'custom') {

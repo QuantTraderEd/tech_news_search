@@ -876,6 +876,8 @@ def test_telegram_engagement_sort_scope_fallback_and_implied_telegram_scope(tmp_
         SearchFilters(source_type="news,telegram"),
         SearchFilters(source_type="all", media="zdnet", telegram_channel="bumgore"),
         SearchFilters(source_type="all", telegram_channel="bumgore", category="반도체"),
+        # Bare "@" strips to empty channel -> resolves to all 3 types, not Telegram-only.
+        SearchFilters(source_type="all", telegram_channel="@"),
     ]
     for base_filter in non_telegram_scopes:
         for sort_opt in ("views", "forwards"):

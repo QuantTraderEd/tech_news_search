@@ -96,27 +96,33 @@ describe('ContentCard Telegram AI summary (I3-2)', () => {
 });
 
 describe('ContentCard Telegram engagement metric highlight (F2-4)', () => {
-  it('highlights only the views badge when activeSort is views', () => {
+  it('highlights only the views badge with distinct ring and aria-label when activeSort is views', () => {
     renderCard(item(), 'views');
     const views = screen.getByTitle('조회수');
     const forwards = screen.getByTitle('공유수');
     expect(views.textContent).toContain('6,943');
-    expect(views.className).toContain('bg-sky-50');
+    expect(views.className).toContain('bg-sky-100/70');
+    expect(views.className).toContain('ring-sky-200');
     expect(views.className).toContain('font-semibold');
-    expect(views.className).toContain('text-sky-700');
+    expect(views.className).toContain('text-sky-800');
+    expect(views.getAttribute('aria-label')).toBe('조회수 6,943 (현재 정렬 기준)');
     expect(forwards.textContent).toContain('53');
-    expect(forwards.className).not.toContain('bg-sky-50');
+    expect(forwards.className).not.toContain('bg-sky-100/70');
+    expect(forwards.getAttribute('aria-label')).toBe('공유수 53');
   });
 
-  it('highlights only the forwards badge when activeSort is forwards', () => {
+  it('highlights only the forwards badge with distinct ring and aria-label when activeSort is forwards', () => {
     renderCard(item(), 'forwards');
     const views = screen.getByTitle('조회수');
     const forwards = screen.getByTitle('공유수');
     expect(forwards.textContent).toContain('53');
-    expect(forwards.className).toContain('bg-sky-50');
+    expect(forwards.className).toContain('bg-sky-100/70');
+    expect(forwards.className).toContain('ring-sky-200');
     expect(forwards.className).toContain('font-semibold');
-    expect(forwards.className).toContain('text-sky-700');
-    expect(views.className).not.toContain('bg-sky-50');
+    expect(forwards.className).toContain('text-sky-800');
+    expect(forwards.getAttribute('aria-label')).toBe('공유수 53 (현재 정렬 기준)');
+    expect(views.className).not.toContain('bg-sky-100/70');
+    expect(views.getAttribute('aria-label')).toBe('조회수 6,943');
   });
 
   it('highlights the active badge even when the metric value is 0 (not falsy)', () => {
@@ -124,24 +130,32 @@ describe('ContentCard Telegram engagement metric highlight (F2-4)', () => {
     const { unmount } = renderCard(item({ metadata: zeroMeta }), 'forwards');
     const forwardsZero = screen.getByTitle('공유수');
     expect(forwardsZero.textContent).toContain('0');
-    expect(forwardsZero.className).toContain('bg-sky-50');
+    expect(forwardsZero.className).toContain('bg-sky-100/70');
     expect(forwardsZero.className).toContain('font-semibold');
-    expect(screen.getByTitle('조회수').className).not.toContain('bg-sky-50');
+    expect(forwardsZero.getAttribute('aria-label')).toBe('공유수 0 (현재 정렬 기준)');
+    expect(screen.getByTitle('조회수').className).not.toContain('bg-sky-100/70');
+    expect(screen.getByTitle('조회수').getAttribute('aria-label')).toBe('조회수 0');
     unmount();
 
     renderCard(item({ metadata: zeroMeta }), 'views');
     const viewsZero = screen.getByTitle('조회수');
     expect(viewsZero.textContent).toContain('0');
-    expect(viewsZero.className).toContain('bg-sky-50');
+    expect(viewsZero.className).toContain('bg-sky-100/70');
     expect(viewsZero.className).toContain('font-semibold');
-    expect(screen.getByTitle('공유수').className).not.toContain('bg-sky-50');
+    expect(viewsZero.getAttribute('aria-label')).toBe('조회수 0 (현재 정렬 기준)');
+    expect(screen.getByTitle('공유수').className).not.toContain('bg-sky-100/70');
+    expect(screen.getByTitle('공유수').getAttribute('aria-label')).toBe('공유수 0');
   });
 
-  it('keeps default styling when activeSort is omitted or latest', () => {
+  it('keeps default styling and plain aria-label when activeSort is omitted or latest', () => {
     for (const sort of [undefined, 'latest'] as const) {
       const { unmount } = renderCard(item(), sort);
-      expect(screen.getByTitle('조회수').className).not.toContain('bg-sky-50');
-      expect(screen.getByTitle('공유수').className).not.toContain('bg-sky-50');
+      const views = screen.getByTitle('조회수');
+      const forwards = screen.getByTitle('공유수');
+      expect(views.className).not.toContain('bg-sky-100/70');
+      expect(forwards.className).not.toContain('bg-sky-100/70');
+      expect(views.getAttribute('aria-label')).toBe('조회수 6,943');
+      expect(forwards.getAttribute('aria-label')).toBe('공유수 53');
       unmount();
     }
   });

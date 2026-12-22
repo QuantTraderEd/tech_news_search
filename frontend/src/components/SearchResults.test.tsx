@@ -118,9 +118,10 @@ describe('SearchResults — Telegram engagement sort heading & card highlight (F
 
     const viewsBadge = screen.getByTitle('조회수');
     const forwardsBadge = screen.getByTitle('공유수');
-    expect(viewsBadge.className).toContain('bg-sky-50');
+    expect(viewsBadge.className).toContain('bg-sky-100/70');
+    expect(viewsBadge.className).toContain('ring-sky-200');
     expect(viewsBadge.className).toContain('font-semibold');
-    expect(forwardsBadge.className).not.toContain('bg-sky-50');
+    expect(forwardsBadge.className).not.toContain('bg-sky-100/70');
   });
 
   it('shows 공유수순 콘텐츠 and highlights forwards on cards when sort is forwards', () => {
@@ -129,15 +130,16 @@ describe('SearchResults — Telegram engagement sort heading & card highlight (F
 
     const viewsBadge = screen.getByTitle('조회수');
     const forwardsBadge = screen.getByTitle('공유수');
-    expect(forwardsBadge.className).toContain('bg-sky-50');
+    expect(forwardsBadge.className).toContain('bg-sky-100/70');
+    expect(forwardsBadge.className).toContain('ring-sky-200');
     expect(forwardsBadge.className).toContain('font-semibold');
-    expect(viewsBadge.className).not.toContain('bg-sky-50');
+    expect(viewsBadge.className).not.toContain('bg-sky-100/70');
   });
 
   it('keeps 최신 콘텐츠 for latest sort without highlighting engagement metrics', () => {
     renderWithSort('latest');
     expect(screen.getByText(/최신 콘텐츠/)).toBeTruthy();
-    expect(screen.getByTitle('조회수').className).not.toContain('bg-sky-50');
-    expect(screen.getByTitle('공유수').className).not.toContain('bg-sky-50');
+    expect(screen.getByTitle('조회수').className).not.toContain('bg-sky-100/70');
+    expect(screen.getByTitle('공유수').className).not.toContain('bg-sky-100/70');
   });
 });

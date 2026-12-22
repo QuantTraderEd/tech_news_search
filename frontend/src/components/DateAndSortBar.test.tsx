@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { SortOrder, SourceTypeFilter } from '../types/search';
-import { DateAndSortBar, type DateAndSortBarProps } from './DateAndSortBar';
+import { DateAndSortBar, resolveEffectiveSort, type DateAndSortBarProps } from './DateAndSortBar';
 
 function renderBar(
   sourceType?: SourceTypeFilter,
@@ -88,6 +88,17 @@ describe('DateAndSortBar Telegram engagement sort options (F2-4)', () => {
   });
 
   it('defensively falls back to the auto sort when a Telegram-only sort is passed outside Telegram', () => {
+    expect(resolveEffectiveSort('views', false, 'news')).toBe('latest');
+    expect(resolveEffectiveSort('forwards', true, 'news')).toBe('relevance');
+    expect(resolveEffectiveSort('views', false, 'all')).toBe('latest');
+    expect(resolveEffectiveSort('forwards', true, undefined)).toBe('relevance');
+    expect(resolveEffectiveSort('views', false, 'telegram')).toBe('views');
+    expect(resolveEffectiveSort('forwards', true, 'telegram')).toBe('forwards');
+    expect(resolveEffectiveSort('relevance', false, 'telegram')).toBe('latest');
+    expect(resolveEffectiveSort('oldest', true, 'news')).toBe('oldest');
+    expect(resolveEffectiveSort(null, true, 'news')).toBe('relevance');
+    expect(resolveEffectiveSort(null, false, 'telegram')).toBe('latest');
+
     const { unmount } = renderBar('news', { sort: 'views', hasQuery: false });
     expect(sortSelect().value).toBe('latest');
     unmount();
