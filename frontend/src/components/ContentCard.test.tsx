@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
-import type { SearchItem } from '../types/search';
+import type { SearchItem, SortOrder } from '../types/search';
 import { TELEGRAM_SUMMARY_NOTE } from '../utils/sources';
 import { ContentCard } from './ContentCard';
 
@@ -47,8 +47,8 @@ const NEWS_ITEM: Partial<SearchItem> = {
   metadata: {},
 };
 
-function renderCard(data: SearchItem) {
-  return render(<ContentCard item={data} terms={[]} onOpenDetail={vi.fn()} />);
+function renderCard(data: SearchItem, activeSort?: SortOrder) {
+  return render(<ContentCard item={data} terms={[]} activeSort={activeSort} onOpenDetail={vi.fn()} />);
 }
 
 describe('ContentCard Telegram AI summary (I3-2)', () => {
@@ -90,6 +90,40 @@ describe('ContentCard Telegram AI summary (I3-2)', () => {
       fireEvent.click(screen.getByRole('button', { name: /AI 3줄 요약/ }));
       expect(screen.getAllByRole('listitem')).toHaveLength(3);
       expect(container.textContent).not.toContain(TELEGRAM_SUMMARY_NOTE);
+      unmount();
+    }
+  });
+});
+
+describe('ContentCard Telegram engagement metric highlight (F2-4)', () => {
+  it('highlights only the views badge when activeSort is views', () => {
+    renderCard(item(), 'views');
+    const views = screen.getByTitle('조회수');
+    const forwards = screen.getByTitle('공유수');
+    expect(views.textContent).toContain('6,943');
+    expect(views.className).toContain('bg-sky-50');
+    expect(views.className).toContain('font-semibold');
+    expect(views.className).toContain('text-sky-700');
+    expect(forwards.textContent).toContain('53');
+    expect(forwards.className).not.toContain('bg-sky-50');
+  });
+
+  it('highlights only the forwards badge when activeSort is forwards', () => {
+    renderCard(item(), 'forwards');
+    const views = screen.getByTitle('조회수');
+    const forwards = screen.getByTitle('공유수');
+    expect(forwards.textContent).toContain('53');
+    expect(forwards.className).toContain('bg-sky-50');
+    expect(forwards.className).toContain('font-semibold');
+    expect(forwards.className).toContain('text-sky-700');
+    expect(views.className).not.toContain('bg-sky-50');
+  });
+
+  it('keeps default styling when activeSort is omitted or latest', () => {
+    for (const sort of [undefined, 'latest'] as const) {
+      const { unmount } = renderCard(item(), sort);
+      expect(screen.getByTitle('조회수').className).not.toContain('bg-sky-50');
+      expect(screen.getByTitle('공유수').className).not.toContain('bg-sky-50');
       unmount();
     }
   });

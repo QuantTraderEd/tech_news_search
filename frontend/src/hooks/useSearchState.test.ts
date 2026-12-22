@@ -281,3 +281,81 @@ describe('useSearchState (URL two-way sync)', () => {
     expect(window.history.length).toBe(before);
   });
 });
+
+describe('Telegram engagement sort URL & state sync (F2-4)', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('round-trips views and forwards when source_type is telegram', () => {
+    for (const sort of ['views', 'forwards'] as const) {
+      const parsed = parseSearchState(`?source_type=telegram&sort=${sort}`);
+      expect(parsed.source_type).toBe('telegram');
+      expect(parsed.sort).toBe(sort);
+      expect(serializeSearchState(parsed)).toBe(`source_type=telegram&sort=${sort}`);
+    }
+  });
+
+  it('normalizes views and forwards to null outside the telegram tab', () => {
+    expect(parseSearchState('?source_type=news&sort=views').sort).toBeNull();
+    expect(parseSearchState('?sort=forwards').sort).toBeNull();
+    expect(parseSearchState('?source_type=twitter&sort=views').sort).toBeNull();
+
+    // Defensive serialization also strips Telegram-only sorts outside telegram.
+    expect(serializeSearchState(makeState({ source_type: 'news', sort: 'views' }))).toBe('source_type=news');
+    expect(serializeSearchState(makeState({ source_type: 'all', sort: 'forwards' }))).toBe('');
+  });
+
+  it('resets sort and page when leaving telegram, and preserves sort across intra-tab filter edits', () => {
+    const prev = makeState({ source_type: 'telegram', sort: 'views', page: 3, telegram_channel: ['bumgore'] });
+
+    expect(applySearchStatePatch(prev, { source_type: 'news' })).toMatchObject({
+      source_type: 'news',
+      sort: null,
+      page: 1,
+    });
+
+    expect(applySearchStatePatch(prev, { q: 'HBM' })).toMatchObject({ source_type: 'telegram', sort: 'views', page: 1 });
+    expect(applySearchStatePatch(prev, { date_from: '2026-11-01' })).toMatchObject({
+      source_type: 'telegram',
+      sort: 'views',
+      page: 1,
+    });
+    expect(applySearchStatePatch(prev, { telegram_channel: ['d_ticker'] })).toMatchObject({
+      source_type: 'telegram',
+      sort: 'views',
+      page: 1,
+    });
+
+    const cleared = clearFilters({ ...prev, date_from: '2026-11-01', has_summary: true });
+    expect(cleared).toMatchObject({ source_type: 'telegram', sort: 'views', page: 1, telegram_channel: [] });
+  });
+
+  it('keeps getRagRunKey invariant across views and forwards sorts', () => {
+    const base = makeState({ mode: 'rag', q: 'DRAM 수급', source_type: 'telegram' });
+    expect(getRagRunKey({ ...base, sort: 'views' })).toBe(getRagRunKey(base));
+    expect(getRagRunKey({ ...base, sort: 'forwards' })).toBe(getRagRunKey(base));
+  });
+
+  it('clears Telegram sort when switching to news and restores it on popstate', () => {
+    window.history.replaceState(null, '', '/?source_type=telegram&sort=views&page=3');
+    const { result } = renderHook(() => useSearchState());
+    expect(result.current.state).toMatchObject({ source_type: 'telegram', sort: 'views', page: 3 });
+
+    act(() => {
+      result.current.update({ source_type: 'news' });
+    });
+    expect(result.current.state).toMatchObject({ source_type: 'news', sort: null, page: 1 });
+    expect(window.location.search).toBe('?source_type=news');
+
+    // Simulate browser Back landing back on the previous Telegram views-sorted page.
+    act(() => {
+      window.history.replaceState(null, '', '/?source_type=telegram&sort=views&page=3');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(result.current.state).toMatchObject({ source_type: 'telegram', sort: 'views', page: 3 });
+  });
+});

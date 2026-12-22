@@ -139,4 +139,39 @@ describe('App mode tabs', () => {
     render(<App />);
     expect(toggle().hasAttribute('title')).toBe(false);
   });
+
+  it('selects Telegram views sort, clears it when switching to news, and restores on Back (F2-4)', () => {
+    window.history.replaceState(null, '', '/?source_type=telegram');
+    render(<App />);
+
+    const sortSelect = () => screen.getByRole<HTMLSelectElement>('combobox', { name: '정렬' });
+    fireEvent.change(sortSelect(), { target: { value: 'views' } });
+
+    expect(window.location.search).toBe('?source_type=telegram&sort=views');
+    expect(api.searchContents.mock.calls.at(-1)?.[0]).toMatchObject({
+      source_type: 'telegram',
+      sort: 'views',
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /뉴스 기사/ }));
+
+    expect(window.location.search).toBe('?source_type=news');
+    expect(api.searchContents.mock.calls.at(-1)?.[0]).toMatchObject({
+      source_type: 'news',
+      sort: null,
+    });
+    expect(screen.queryByRole('option', { name: '조회수순' })).toBeNull();
+
+    // Browser Back returns to the Telegram views-sorted view.
+    act(() => {
+      window.history.replaceState(null, '', '/?source_type=telegram&sort=views');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(sortSelect().value).toBe('views');
+    expect(api.searchContents.mock.calls.at(-1)?.[0]).toMatchObject({
+      source_type: 'telegram',
+      sort: 'views',
+    });
+  });
 });

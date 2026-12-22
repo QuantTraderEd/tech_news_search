@@ -2,7 +2,7 @@ import { ArrowUpDown, CalendarDays, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 
 import type { AppMode, SearchState } from '../hooks/useSearchState';
-import type { RetentionInfo, SortOrder, SourceTypeFilter } from '../types/search';
+import { isTelegramOnlySort, type RetentionInfo, type SortOrder, type SourceTypeFilter } from '../types/search';
 import { DATE_PRESETS, detectDatePreset, getPresetRange, isValidIsoDate, type DatePresetKey } from '../utils/date';
 import { TELEGRAM_SUMMARY_FILTER_HINT } from '../utils/sources';
 import { Chip } from './Chip';
@@ -36,6 +36,11 @@ const SORT_OPTIONS: Array<{ value: SortOrder; label: string }> = [
   { value: 'oldest', label: '오래된순' },
 ];
 
+const TELEGRAM_SORT_OPTIONS: Array<{ value: SortOrder; label: string }> = [
+  { value: 'views', label: '조회수순' },
+  { value: 'forwards', label: '공유수순' },
+];
+
 /** Period presets (전체/오늘/3일/7일/30일/직접 입력), sort, and "AI 요약 있는 항목만" toggle. */
 export function DateAndSortBar({
   mode,
@@ -61,9 +66,14 @@ export function DateAndSortBar({
   }, [detected]);
 
   const activePreset: DatePresetKey = customOpen ? 'custom' : detected;
+  const isTelegramTab = sourceType === 'telegram';
+  const sortOptions = isTelegramTab ? [...SORT_OPTIONS, ...TELEGRAM_SORT_OPTIONS] : SORT_OPTIONS;
   const autoSort: SortOrder = hasQuery ? 'relevance' : 'latest';
-  // Mirrors the backend: relevance without a query falls back to latest.
-  const effectiveSort: SortOrder = sort === 'relevance' && !hasQuery ? 'latest' : (sort ?? autoSort);
+  // Mirrors the backend: relevance without a query and Telegram-only sorts outside Telegram fall back to autoSort.
+  const effectiveSort: SortOrder =
+    (sort === 'relevance' && !hasQuery) || (isTelegramOnlySort(sort) && !isTelegramTab)
+      ? autoSort
+      : (sort ?? autoSort);
 
   const selectPreset = (key: DatePresetKey) => {
     if (key === 'custom') {
@@ -147,7 +157,7 @@ export function DateAndSortBar({
                 }}
                 className="h-full cursor-pointer rounded-lg bg-transparent pr-2 font-medium text-slate-700 outline-none"
               >
-                {SORT_OPTIONS.map((opt) => (
+                {sortOptions.map((opt) => (
                   <option key={opt.value} value={opt.value} disabled={opt.value === 'relevance' && !hasQuery}>
                     {opt.label}
                     {opt.value === 'relevance' && !hasQuery ? ' (검색어 필요)' : ''}

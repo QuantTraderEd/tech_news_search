@@ -1,7 +1,7 @@
 import { ChevronDown, ExternalLink, Eye, FileText, ImageIcon, Repeat2, Sparkles, UserRound } from 'lucide-react';
 import { memo, useState } from 'react';
 
-import { readTelegramMetadata, type SearchItem } from '../types/search';
+import { readTelegramMetadata, type SearchItem, type SortOrder } from '../types/search';
 import { formatDateTime, formatNumber, splitSummaryLines } from '../utils/format';
 import { TELEGRAM_SUMMARY_NOTE, sourceAccentClass, telegramMediaLabel, twitterGroupLabel } from '../utils/sources';
 import { safeExternalUrl } from '../utils/url';
@@ -11,11 +11,12 @@ import { SourceBadge } from './SourceBadge';
 export interface ContentCardProps {
   item: SearchItem;
   terms: string[];
+  activeSort?: SortOrder;
   onOpenDetail: (id: number) => void;
 }
 
 /** Source-differentiated result card (news / X / Telegram) with highlight, AI summary, and links. */
-function ContentCardImpl({ item, terms, onOpenDetail }: ContentCardProps) {
+function ContentCardImpl({ item, terms, activeSort, onOpenDetail }: ContentCardProps) {
   const [summaryOpen, setSummaryOpen] = useState(false);
   const url = safeExternalUrl(item.url);
   const summaryLines = splitSummaryLines(item.summary);
@@ -23,6 +24,8 @@ function ContentCardImpl({ item, terms, onOpenDetail }: ContentCardProps) {
   const groupLabel = item.source_type === 'twitter' ? twitterGroupLabel(item.source_group) : null;
   const mediaLabel = telegram ? telegramMediaLabel(telegram.media_type) : null;
   const when = formatDateTime(item.published_at || item.published_date);
+  const viewsHighlighted = activeSort === 'views';
+  const forwardsHighlighted = activeSort === 'forwards';
 
   return (
     <article
@@ -53,13 +56,27 @@ function ContentCardImpl({ item, terms, onOpenDetail }: ContentCardProps) {
         )}
 
         {telegram && telegram.views !== null && (
-          <span className="inline-flex items-center gap-1" title="조회수">
+          <span
+            className={
+              viewsHighlighted
+                ? 'inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 font-semibold text-sky-700'
+                : 'inline-flex items-center gap-1'
+            }
+            title="조회수"
+          >
             <Eye className="size-3.5" aria-hidden />
             {formatNumber(telegram.views)}
           </span>
         )}
         {telegram && telegram.forwards !== null && (
-          <span className="inline-flex items-center gap-1" title="공유수">
+          <span
+            className={
+              forwardsHighlighted
+                ? 'inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 font-semibold text-sky-700'
+                : 'inline-flex items-center gap-1'
+            }
+            title="공유수"
+          >
             <Repeat2 className="size-3.5" aria-hidden />
             {formatNumber(telegram.forwards)}
           </span>

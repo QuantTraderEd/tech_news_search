@@ -14,11 +14,16 @@
 
 export type SourceType = 'news' | 'twitter' | 'telegram';
 export type SourceTypeFilter = 'all' | SourceType;
-export type SortOrder = 'relevance' | 'latest' | 'oldest';
+export type SortOrder = 'relevance' | 'latest' | 'oldest' | 'views' | 'forwards';
 export type SyncSource = 'local' | 'gcs';
 export type SyncScope = 'all' | SourceType;
 
 export const SOURCE_TYPES: readonly SourceType[] = ['news', 'twitter', 'telegram'] as const;
+
+/** True for engagement sort options that only apply to the Telegram tab (F2-4). */
+export function isTelegramOnlySort(sort: SortOrder | null | undefined): boolean {
+  return sort === 'views' || sort === 'forwards';
+}
 
 // ---------------------------------------------------------------------------------------------
 // GET /api/v1/health
