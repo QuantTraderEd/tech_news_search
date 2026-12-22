@@ -572,3 +572,69 @@ def test_sync_reload_releases_rag_db_handles_or_falls_back_to_invalidate(tmp_pat
         assert third.status_code == 200
         assert third.json()["snapshot_reload"] is None
         assert releasing.calls == ["invalidate_cache"]
+
+
+def test_search_api_telegram_engagement_sort_and_validation(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    # Add two more Telegram messages to the existing fixture directory so views #1 != forwards #1.
+    tg_file = tmp_path / "telegram_data" / "20261001" / "telegram_d_ticker_20261001.json"
+    tg_file.write_text(
+        json.dumps(
+            [
+                {
+                    "id": 9001,
+                    "date": "2026-10-01T10:00:00+00:00",
+                    "text": "조회수 1위 속보\n\nDRAM 수급 타이트 이슈",
+                    "views": 25000,
+                    "forwards": 80,
+                    "url": "https://t.me/d_ticker/9001",
+                    "has_media": False,
+                    "media_type": None,
+                },
+                {
+                    "id": 9002,
+                    "date": "2026-10-01T12:00:00+00:00",
+                    "text": "공유수 1위 심층 정리\n\nDRAM HBM4 사이클 정리",
+                    "views": 12000,
+                    "forwards": 420,
+                    "url": "https://t.me/d_ticker/9002",
+                    "has_media": False,
+                    "media_type": None,
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/v1/sync", json={"source": "local"}).status_code == 200
+
+        # Telegram views sort
+        v_res = client.get("/api/v1/search", params={"source_type": "telegram", "sort": "views"})
+        assert v_res.status_code == 200
+        v_data = v_res.json()
+        assert v_data["query"]["sort"] == "views"
+        assert [item["metadata"]["views"] for item in v_data["items"]] == [25000, 12000, 4360]
+
+        # Telegram forwards sort
+        f_res = client.get("/api/v1/search", params={"source_type": "telegram", "sort": "forwards"})
+        assert f_res.status_code == 200
+        f_data = f_res.json()
+        assert f_data["query"]["sort"] == "forwards"
+        assert [item["metadata"]["forwards"] for item in f_data["items"]] == [420, 80, 54]
+
+        # Non-Telegram scope falls back cleanly (empty q -> latest, non-empty q -> relevance)
+        news_fallback = client.get("/api/v1/search", params={"source_type": "news", "sort": "views"})
+        assert news_fallback.status_code == 200
+        assert news_fallback.json()["query"]["sort"] == "latest"
+
+        all_q_fallback = client.get(
+            "/api/v1/search", params={"source_type": "all", "q": "DRAM", "sort": "forwards"}
+        )
+        assert all_q_fallback.status_code == 200
+        assert all_q_fallback.json()["query"]["sort"] == "relevance"
+
+        # Invalid sort parameter still rejected with 422
+        bad_res = client.get("/api/v1/search", params={"source_type": "telegram", "sort": "invalid"})
+        assert bad_res.status_code == 422

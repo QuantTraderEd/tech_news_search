@@ -460,7 +460,7 @@ Base URL: 로컬 `http://localhost:8080`, 배포 `https://<firebase-domain>` (Sw
 | `category` | `all` | 뉴스 섹션 (`반도체`, `컴퓨팅`, `자동차`, `배터리`, `전자`, `SW`, `IT`) |
 | `date_from` / `date_to` | — | 발행일 범위 (`YYYY-MM-DD`) |
 | `has_summary` / `expand_synonyms` | `false` / `true` | AI 요약 보유 항목만 / 한·영 동의어 확장 |
-| `sort` | 자동 | `relevance`(검색어 있을 때) · `latest`(없을 때) · `oldest` |
+| `sort` | 자동 | `relevance`(검색어 있을 때) · `latest`(없을 때) · `oldest` · `views`(조회수순) · `forwards`(공유수순, 텔레그램 전용) |
 | `page` / `size` | `1` / `20` | 페이지 (size 최대 100) |
 
 ```bash
