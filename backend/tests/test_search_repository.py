@@ -677,6 +677,10 @@ def test_telegram_engagement_sort_guards_zero_null_non_numeric_and_malformed_jso
         repo, msg_id="3", published_date="2026-10-03", published_at="2026-10-03T00:00:00Z",
         metadata_raw=json.dumps({"views": 0, "forwards": 0}),
     )
+    id_neg = _insert_telegram_post(
+        repo, msg_id="3b", published_date="2026-10-03", published_at="2026-10-03T01:00:00Z",
+        metadata_raw=json.dumps({"views": -5, "forwards": -2}),
+    )
     # All non-numeric / missing / malformed rows must sort NULLS LAST, ordered by published_date DESC, id DESC.
     id_str = _insert_telegram_post(
         repo, msg_id="4", published_date="2026-10-04", published_at="2026-10-04T00:00:00Z",
@@ -702,11 +706,27 @@ def test_telegram_engagement_sort_guards_zero_null_non_numeric_and_malformed_jso
         repo, msg_id="9", published_date="2026-10-09", published_at="2026-10-09T00:00:00Z",
         metadata_raw="not-json",
     )
+    id_array = _insert_telegram_post(
+        repo, msg_id="10", published_date="2026-10-10", published_at="2026-10-10T00:00:00Z",
+        metadata_raw="[]",
+    )
+    id_scalar = _insert_telegram_post(
+        repo, msg_id="11", published_date="2026-10-11", published_at="2026-10-11T00:00:00Z",
+        metadata_raw="123",
+    )
+    id_nested = _insert_telegram_post(
+        repo, msg_id="12", published_date="2026-10-12", published_at="2026-10-12T00:00:00Z",
+        metadata_raw=json.dumps({"views": {}, "forwards": {}}),
+    )
 
     expected_order = [
         id_int,
         id_float,
         id_zero,
+        id_neg,
+        id_nested,
+        id_scalar,
+        id_array,
         id_malformed,
         id_empty,
         id_missing,
@@ -796,23 +816,31 @@ def test_telegram_engagement_sort_with_fts_modes_and_filters(tmp_path: Path) -> 
     )
 
     # 1. Trigram mode (q="DRAM"): matches seeded bumgore/55036 (views=4360), id_a (12000), id_b (25000)
+    tri_latest = repo.search(SearchFilters(q="DRAM", source_type="telegram", sort="latest"))
     tri_views = repo.search(SearchFilters(q="DRAM", source_type="telegram", sort="views"))
     assert tri_views["query"]["sort"] == "views"
     assert [item["metadata"]["views"] for item in tri_views["items"]] == [25000, 12000, 4360]
+    assert tri_views["facets"] == tri_latest["facets"]
     tri_fwd = repo.search(SearchFilters(q="DRAM", source_type="telegram", sort="forwards"))
     assert [item["metadata"]["forwards"] for item in tri_fwd["items"]] == [300, 54, 40]
+    assert tri_fwd["facets"] == tri_latest["facets"]
 
     # 2. Unicode61 mode (q="AI"): matches seeded d_ticker/3941 (views=8429), id_a (12000), id_b (25000)
+    uni_latest = repo.search(SearchFilters(q="AI", source_type="telegram", sort="latest"))
     uni_views = repo.search(SearchFilters(q="AI", source_type="telegram", sort="views"))
     assert uni_views["query"]["sort"] == "views"
     assert [item["metadata"]["views"] for item in uni_views["items"]] == [25000, 12000, 8429]
+    assert uni_views["facets"] == uni_latest["facets"]
 
     # 3. Mixed mode (q="AI DRAM"): matches id_a and id_b
+    mix_latest = repo.search(SearchFilters(q="AI DRAM", source_type="telegram", sort="latest"))
     mix_views = repo.search(SearchFilters(q="AI DRAM", source_type="telegram", sort="views"))
     assert mix_views["query"]["sort"] == "views"
     assert [item["id"] for item in mix_views["items"]] == [id_b, id_a]
+    assert mix_views["facets"] == mix_latest["facets"]
     mix_fwd = repo.search(SearchFilters(q="AI DRAM", source_type="telegram", sort="forwards"))
     assert [item["id"] for item in mix_fwd["items"]] == [id_b, id_a]
+    assert mix_fwd["facets"] == mix_latest["facets"]
 
     # 4. Channel + date range + has_summary combinations
     ch_res = repo.search(SearchFilters(source_type="telegram", telegram_channel="bumgore", sort="views"))
@@ -842,10 +870,12 @@ def test_telegram_engagement_sort_scope_fallback_and_implied_telegram_scope(tmp_
 
     non_telegram_scopes = [
         SearchFilters(source_type="all"),
+        SearchFilters(source_type="unknown"),
         SearchFilters(source_type="news"),
         SearchFilters(source_type="twitter"),
         SearchFilters(source_type="news,telegram"),
         SearchFilters(source_type="all", media="zdnet", telegram_channel="bumgore"),
+        SearchFilters(source_type="all", telegram_channel="bumgore", category="반도체"),
     ]
     for base_filter in non_telegram_scopes:
         for sort_opt in ("views", "forwards"):
@@ -870,3 +900,11 @@ def test_telegram_engagement_sort_scope_fallback_and_implied_telegram_scope(tmp_
     stale_media_tg = repo.search(SearchFilters(source_type="telegram", media="zdnet", sort="views"))
     assert stale_media_tg["query"]["sort"] == "views"
     assert [i["metadata"]["views"] for i in stale_media_tg["items"]] == [50000, 8429, 4360]
+
+    # Case-insensitive duplicate source_type='TELEGRAM,telegram' deduplicates to ['telegram'] and IS allowed.
+    dup_tg_views = repo.search(SearchFilters(source_type="TELEGRAM,telegram", sort="views"))
+    assert dup_tg_views["query"]["sort"] == "views"
+    assert [i["metadata"]["views"] for i in dup_tg_views["items"]] == [50000, 8429, 4360]
+    dup_tg_fwd = repo.search(SearchFilters(source_type="TELEGRAM,telegram", sort="forwards"))
+    assert dup_tg_fwd["query"]["sort"] == "forwards"
+    assert [i["metadata"]["forwards"] for i in dup_tg_fwd["items"]] == [800, 101, 54]

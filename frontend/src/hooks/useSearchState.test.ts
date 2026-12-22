@@ -357,5 +357,12 @@ describe('Telegram engagement sort URL & state sync (F2-4)', () => {
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
     expect(result.current.state).toMatchObject({ source_type: 'telegram', sort: 'views', page: 3 });
+
+    // Simulate browser Forward returning to the news tab without sort.
+    act(() => {
+      window.history.replaceState(null, '', '/?source_type=news');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(result.current.state).toMatchObject({ source_type: 'news', sort: null, page: 1 });
   });
 });

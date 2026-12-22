@@ -119,6 +119,24 @@ describe('ContentCard Telegram engagement metric highlight (F2-4)', () => {
     expect(views.className).not.toContain('bg-sky-50');
   });
 
+  it('highlights the active badge even when the metric value is 0 (not falsy)', () => {
+    const zeroMeta = { views: 0, forwards: 0, has_media: false, media_type: null };
+    const { unmount } = renderCard(item({ metadata: zeroMeta }), 'forwards');
+    const forwardsZero = screen.getByTitle('공유수');
+    expect(forwardsZero.textContent).toContain('0');
+    expect(forwardsZero.className).toContain('bg-sky-50');
+    expect(forwardsZero.className).toContain('font-semibold');
+    expect(screen.getByTitle('조회수').className).not.toContain('bg-sky-50');
+    unmount();
+
+    renderCard(item({ metadata: zeroMeta }), 'views');
+    const viewsZero = screen.getByTitle('조회수');
+    expect(viewsZero.textContent).toContain('0');
+    expect(viewsZero.className).toContain('bg-sky-50');
+    expect(viewsZero.className).toContain('font-semibold');
+    expect(screen.getByTitle('공유수').className).not.toContain('bg-sky-50');
+  });
+
   it('keeps default styling when activeSort is omitted or latest', () => {
     for (const sort of [undefined, 'latest'] as const) {
       const { unmount } = renderCard(item(), sort);

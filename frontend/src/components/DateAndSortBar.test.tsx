@@ -73,6 +73,20 @@ describe('DateAndSortBar Telegram engagement sort options (F2-4)', () => {
     }
   });
 
+  it('emits latest (not null) when switching from views to latest with a query, and null for relevance', () => {
+    const { onChange, unmount } = renderBar('telegram', { sort: 'views', hasQuery: true });
+    fireEvent.change(sortSelect(), { target: { value: 'latest' } });
+    expect(onChange).toHaveBeenLastCalledWith({ sort: 'latest' });
+
+    fireEvent.change(sortSelect(), { target: { value: 'relevance' } });
+    expect(onChange).toHaveBeenLastCalledWith({ sort: null });
+    unmount();
+
+    const { onChange: onChangeEmpty } = renderBar('telegram', { sort: 'views', hasQuery: false });
+    fireEvent.change(sortSelect(), { target: { value: 'latest' } });
+    expect(onChangeEmpty).toHaveBeenLastCalledWith({ sort: null });
+  });
+
   it('defensively falls back to the auto sort when a Telegram-only sort is passed outside Telegram', () => {
     const { unmount } = renderBar('news', { sort: 'views', hasQuery: false });
     expect(sortSelect().value).toBe('latest');

@@ -174,4 +174,35 @@ describe('App mode tabs', () => {
       sort: 'views',
     });
   });
+
+  it('preserves Telegram views sort across RAG mode round-trip and 필터 초기화 (F2-4)', () => {
+    window.history.replaceState(null, '', '/?source_type=telegram&sort=views&has_summary=true');
+    render(<App />);
+
+    // Round-trip to AI 분석 질의(rag) and back to 키워드 검색(search)
+    fireEvent.click(modeTab(/AI 분석 질의/));
+    expect(window.location.search).toBe('?mode=rag&source_type=telegram&has_summary=true&sort=views');
+    fireEvent.click(modeTab(/키워드 검색/));
+    expect(window.location.search).toBe('?source_type=telegram&has_summary=true&sort=views');
+
+    // 필터 초기화 clears narrowing filters but keeps Telegram views sort
+    fireEvent.click(screen.getByRole('button', { name: /필터 초기화/ }));
+    expect(window.location.search).toBe('?source_type=telegram&sort=views');
+    expect(api.searchContents.mock.calls.at(-1)?.[0]).toMatchObject({
+      source_type: 'telegram',
+      has_summary: false,
+      sort: 'views',
+    });
+  });
+
+  it('normalizes an initial non-Telegram URL carrying a Telegram-only sort on mount (F2-4)', () => {
+    window.history.replaceState(null, '', '/?source_type=news&sort=views');
+    render(<App />);
+
+    expect(window.location.search).toBe('?source_type=news');
+    expect(api.searchContents.mock.calls.at(-1)?.[0]).toMatchObject({
+      source_type: 'news',
+      sort: null,
+    });
+  });
 });
