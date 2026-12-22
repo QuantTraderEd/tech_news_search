@@ -26,7 +26,11 @@ from app.search.synonyms import DEFAULT_DICTIONARY, ParsedQuery, SynonymDictiona
 
 logger = logging.getLogger(__name__)
 
-SortOption = Literal["relevance", "latest", "oldest"]
+SortOption = Literal["relevance", "latest", "oldest", "views", "forwards"]
+_TELEGRAM_ENGAGEMENT_JSON_PATHS: Mapping[str, str] = {
+    "views": "$.views",
+    "forwards": "$.forwards",
+}
 
 _VALID_SOURCE_TYPES = ("news", "twitter", "telegram")
 _WORD_CHAR_RE = re.compile(r"[\w가-힣]+", re.UNICODE)
@@ -517,6 +521,35 @@ def _build_type_branch(
     return "(" + " AND ".join(parts) + ")", params
 
 
+def _resolve_target_types(filters: SearchFilters) -> list[str]:
+    """Resolve the effective source_type list for a search request (single source of truth for WHERE and sort)."""
+    explicit_types = _parse_filter_csv(filters.source_type, lower=True)
+    selected_types = [t for t in explicit_types if t in _VALID_SOURCE_TYPES]
+    if selected_types:
+        return selected_types
+
+    # In 'all' mode: if user chose specific sub-filters, narrow to the union of those filtered types.
+    implied: list[str] = []
+    if _parse_filter_csv(filters.media, lower=True) or _parse_filter_csv(filters.category, lower=False):
+        implied.append("news")
+    if _parse_filter_csv(filters.twitter_user, lower=True, strip_at=True):
+        implied.append("twitter")
+    if _parse_filter_csv(filters.telegram_channel, lower=True, strip_at=True):
+        implied.append("telegram")
+    return implied if implied else list(_VALID_SOURCE_TYPES)
+
+
+def _build_engagement_order_sql(sort_key: Literal["views", "forwards"]) -> str:
+    """Build a safe SQLite ORDER BY clause for numeric Telegram engagement metrics (F2-4)."""
+    json_path = _TELEGRAM_ENGAGEMENT_JSON_PATHS[sort_key]
+    metric_expr = (
+        "CASE WHEN json_valid(c.metadata) "
+        f"AND json_type(c.metadata, '{json_path}') IN ('integer', 'real') "
+        f"THEN json_extract(c.metadata, '{json_path}') END"
+    )
+    return f"ORDER BY {metric_expr} DESC NULLS LAST, c.published_date DESC, c.published_at DESC, c.id DESC"
+
+
 def _build_source_where(
     filters: SearchFilters,
     *,
@@ -530,22 +563,9 @@ def _build_source_where(
     twitter_list = _parse_filter_csv(filters.twitter_user, lower=True, strip_at=True)
     telegram_list = _parse_filter_csv(filters.telegram_channel, lower=True, strip_at=True)
     category_list = _parse_filter_csv(filters.category, lower=False)
-    explicit_types = _parse_filter_csv(filters.source_type, lower=True)
-    selected_types = [t for t in explicit_types if t in _VALID_SOURCE_TYPES]
 
     if apply_source_type_filter:
-        if selected_types:
-            target_types = selected_types
-        else:
-            # In 'all' mode: if user chose specific sub-filters, narrow to the union of those filtered types.
-            implied: list[str] = []
-            if media_list or category_list:
-                implied.append("news")
-            if twitter_list:
-                implied.append("twitter")
-            if telegram_list:
-                implied.append("telegram")
-            target_types = implied if implied else list(_VALID_SOURCE_TYPES)
+        target_types = _resolve_target_types(filters)
     else:
         # For cross-tab facet counts, evaluate all 3 types while keeping each type's own sub-filters.
         target_types = list(_VALID_SOURCE_TYPES)
@@ -860,9 +880,13 @@ class SearchRepository:
                 parsed, whole_word_exprs, exclusion_exprs
             )
 
-            effective_sort: SortOption = filters.sort or ("latest" if parsed.is_empty else "relevance")
+            is_telegram_only = _resolve_target_types(filters) == ["telegram"]
+            default_sort: SortOption = "latest" if parsed.is_empty else "relevance"
+            effective_sort: SortOption = filters.sort or default_sort
             if parsed.is_empty and effective_sort == "relevance":
                 effective_sort = "latest"
+            if effective_sort in _TELEGRAM_ENGAGEMENT_JSON_PATHS and not is_telegram_only:
+                effective_sort = default_sort
 
             page = max(int(filters.page), 1)
             size = min(max(int(filters.size), 1), 100)
@@ -897,9 +921,11 @@ class SearchRepository:
             facet_full_params = base_query_params + facet_params
             facet_where_sql = ("WHERE " + " AND ".join(facet_full_where)) if facet_full_where else ""
 
-            # Build ORDER BY clause
+            # Build ORDER BY clause (engagement branches precede latest/parsed.is_empty so empty-q Telegram sorts hold)
             order_params: list[Any] = []
-            if effective_sort == "oldest":
+            if effective_sort in ("views", "forwards"):
+                order_sql = _build_engagement_order_sql(effective_sort)
+            elif effective_sort == "oldest":
                 order_sql = "ORDER BY c.published_date ASC, c.published_at ASC, c.id ASC"
             elif effective_sort == "latest" or parsed.is_empty:
                 order_sql = "ORDER BY c.published_date DESC, c.published_at DESC, c.id DESC"

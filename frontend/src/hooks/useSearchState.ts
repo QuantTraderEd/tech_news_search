@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { RagAskRequest, SearchParams, SortOrder, SourceTypeFilter } from '../types/search';
+import { isTelegramOnlySort, type RagAskRequest, type SearchParams, type SortOrder, type SourceTypeFilter } from '../types/search';
 import { isValidIsoDate } from '../utils/date';
 
 export type AppMode = 'search' | 'rag';
@@ -58,7 +58,7 @@ export const DEFAULT_SEARCH_STATE: Readonly<SearchState> = Object.freeze({
 } satisfies SearchState);
 
 const SOURCE_TYPE_VALUES: readonly SourceTypeFilter[] = ['all', 'news', 'twitter', 'telegram'];
-const SORT_VALUES: readonly SortOrder[] = ['relevance', 'latest', 'oldest'];
+const SORT_VALUES: readonly SortOrder[] = ['relevance', 'latest', 'oldest', 'views', 'forwards'];
 
 /** Ordered query-string keys (stable, readable URLs). */
 export const URL_KEYS = [
@@ -127,12 +127,16 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
     [dateFrom, dateTo] = [dateTo, dateFrom];
   }
 
+  const sourceType: SourceTypeFilter = (SOURCE_TYPE_VALUES as readonly string[]).includes(sourceTypeRaw)
+    ? (sourceTypeRaw as SourceTypeFilter)
+    : 'all';
+  const parsedSort = (SORT_VALUES as readonly string[]).includes(sortRaw) ? (sortRaw as SortOrder) : null;
+  const sort = parsedSort && (sourceType === 'telegram' || !isTelegramOnlySort(parsedSort)) ? parsedSort : null;
+
   return {
     mode: modeRaw === 'rag' ? 'rag' : 'search',
     q: (params.get('q') ?? '').trim().slice(0, MAX_QUERY_LENGTH),
-    source_type: (SOURCE_TYPE_VALUES as readonly string[]).includes(sourceTypeRaw)
-      ? (sourceTypeRaw as SourceTypeFilter)
-      : 'all',
+    source_type: sourceType,
     media: normalizeList(params.get('media'), 'media'),
     twitter_user: normalizeList(params.get('twitter_user'), 'twitter_user'),
     telegram_channel: normalizeList(params.get('telegram_channel'), 'telegram_channel'),
@@ -141,7 +145,7 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
     date_to: dateTo,
     has_summary: parseBool(params.get('has_summary'), DEFAULT_SEARCH_STATE.has_summary),
     expand_synonyms: parseBool(params.get('expand_synonyms'), DEFAULT_SEARCH_STATE.expand_synonyms),
-    sort: (SORT_VALUES as readonly string[]).includes(sortRaw) ? (sortRaw as SortOrder) : null,
+    sort,
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.min(pageRaw, MAX_PAGE) : 1,
   };
 }
@@ -183,7 +187,9 @@ export function serializeSearchState(state: SearchState): string {
         if (!state.expand_synonyms) params.set(key, 'false');
         break;
       case 'sort':
-        if (state.sort) params.set(key, state.sort);
+        if (state.sort && (state.source_type === 'telegram' || !isTelegramOnlySort(state.sort))) {
+          params.set(key, state.sort);
+        }
         break;
       case 'page':
         if (state.page > 1) params.set(key, String(state.page));

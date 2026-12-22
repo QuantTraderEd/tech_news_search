@@ -149,7 +149,10 @@ async def search_contents(
     date_to: str | None = Query(default=None, description="End published_date (YYYY-MM-DD)"),
     has_summary: bool = Query(default=False, description="Only items with AI summary"),
     expand_synonyms: bool = Query(default=True, description="Enable Korean/English synonym expansion"),
-    sort: Literal["relevance", "latest", "oldest"] | None = Query(default=None),
+    sort: Literal["relevance", "latest", "oldest", "views", "forwards"] | None = Query(
+        default=None,
+        description="Sort order: relevance | latest | oldest | views | forwards (views/forwards apply to Telegram-only scope)",
+    ),
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=100),
     repo: SearchRepository = Depends(_get_repository),

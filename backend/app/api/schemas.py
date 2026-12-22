@@ -41,7 +41,7 @@ class SearchQueryEcho(BaseModel):
     date_to: str | None = None
     has_summary: bool
     expand_synonyms: bool
-    sort: Literal["relevance", "latest", "oldest"]
+    sort: Literal["relevance", "latest", "oldest", "views", "forwards"]
 
 
 class SearchItem(BaseModel):

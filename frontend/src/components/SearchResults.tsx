@@ -94,6 +94,12 @@ export function SearchResults({
 
   const queryTokens = new Set(query.toLowerCase().split(/\s+/).filter(Boolean));
   const synonyms = data.query.expanded_terms.filter((t) => !queryTokens.has(t.toLowerCase()));
+  const emptyQueryHeading =
+    data.query.sort === 'views'
+      ? '조회수순 콘텐츠 '
+      : data.query.sort === 'forwards'
+        ? '공유수순 콘텐츠 '
+        : '최신 콘텐츠 ';
 
   return (
     <div className="space-y-3">
@@ -104,7 +110,7 @@ export function SearchResults({
               <b className="text-slate-900">“{data.query.q}”</b> 검색 결과{' '}
             </>
           ) : (
-            '최신 콘텐츠 '
+            emptyQueryHeading
           )}
           <b className="tabular-nums text-slate-900">{formatNumber(data.total)}</b>건
         </span>
@@ -177,7 +183,7 @@ export function SearchResults({
         <ul className={`space-y-3 transition-opacity ${loading ? 'opacity-60' : ''}`}>
           {data.items.map((item) => (
             <li key={item.id}>
-              <ContentCard item={item} terms={terms} onOpenDetail={onOpenDetail} />
+              <ContentCard item={item} terms={terms} activeSort={data.query.sort} onOpenDetail={onOpenDetail} />
             </li>
           ))}
         </ul>
