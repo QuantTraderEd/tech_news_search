@@ -24,6 +24,7 @@ from app.main import _APP_LOG_FORMAT
 from app.config import get_settings
 from app.rag.service import RagService, FollowupLog, RagRequestLog, GenerationOutcome
 from app.db.connection import init_db, db_session
+from app.search.repository import SearchFilters
 from app.cli.usage_digest_cli import KST
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -252,6 +253,15 @@ def test_parser_reads_the_apps_real_log_line(caplog: pytest.LogCaptureFixture) -
     assert event.question == "x" * cli.QUESTION_LOG_CHARS and event.maybe_cut
     assert (event.status, event.turn) == ("error", 2)
     assert cli.review_reasons(event) == ["오류"]
+
+
+def test_parser_reads_the_apps_real_log_line_with_filters(caplog: pytest.LogCaptureFixture) -> None:
+    hostile = SearchFilters(media="x status=error turn=9 question='가짜'", telegram_channel="a, turn=7 ,b")
+    log = RagRequestLog(mode="stream", question="필터 가상 질문", started=0.0, status="ok", filters=hostile)
+    log.retrieved_count, log.cited_count = 12, 3
+    event = cli.parse_question_entry({"timestamp": _ts("2026-03-18 10:00"), "textPayload": _real_log_text(log, caplog)})
+    assert event is not None
+    assert (event.question, event.status, event.docs, event.cited, event.turn) == ("필터 가상 질문", "ok", 12, 3, None)
 
 
 # ---------------------------------------------------------------- 거르기와 묶기
