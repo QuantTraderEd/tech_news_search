@@ -41,7 +41,7 @@ from app.rag.followup import (
     build_followup_user_prompt,
 )
 from app.rag.retriever import RetrievedDoc, HybridRetriever, strip_time_phrases, extract_rag_keywords
-from app.search.repository import SearchFilters
+from app.search.repository import SearchFilters, _parse_filter_csv
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +243,53 @@ class FollowupLog:
         return " " + " ".join(parts)
 
 
+# I5-10: caps on the filter fields of the request summary line (the API puts no length limit on filter strings).
+FILTER_LOG_MAX_ITEMS = 10  # values shown per list field, the rest becomes `+K`
+FILTER_LOG_ITEM_CHARS = 40  # characters shown per value
+FILTER_LOG_SCAN_CHARS = FILTER_LOG_ITEM_CHARS * 8  # characters examined per value
+
+
+def _filter_log_token(value: str) -> str:
+    """One filter value cut to ``FILTER_LOG_ITEM_CHARS``, each run of whitespace / unprintable characters as ``_``.
+
+    Unprintable covers control and format (bidi, zero-width) characters and lone surrogates, which UTF-8 log output
+    cannot encode.
+    """
+    head = value[:FILTER_LOG_SCAN_CHARS]  # the API has no length limit: never scan the whole value
+    spaced = "".join(" " if ch.isspace() or not ch.isprintable() else ch for ch in head)
+    token = re.sub(" +", "_", spaced)
+    if len(token) <= FILTER_LOG_ITEM_CHARS and len(value) == len(head):
+        return token
+    return token[:FILTER_LOG_ITEM_CHARS] + "…"
+
+
+def render_filter_fields(filters: SearchFilters | None) -> str:
+    """`` filters=N`` plus the N non-default request filters as `` name=value`` (API field names, values as sent).
+
+    Runs in the ``finally`` of the answer path, so it never raises: anything unexpected becomes `` filters=?``.
+    """
+    try:
+        filters = SearchFilters() if filters is None else filters
+        fields: list[str] = []
+        for name in ("source_type", "media", "twitter_user", "telegram_channel", "category"):
+            items = _parse_filter_csv(getattr(filters, name))
+            if not items:
+                continue
+            shown = [_filter_log_token(item) for item in items[:FILTER_LOG_MAX_ITEMS]]
+            if len(items) > FILTER_LOG_MAX_ITEMS:
+                shown.append(f"+{len(items) - FILTER_LOG_MAX_ITEMS}")
+            fields.append(f"{name}={','.join(shown)}")
+        for name in ("date_from", "date_to"):
+            value = (getattr(filters, name) or "").strip()
+            if value:
+                fields.append(f"{name}={_filter_log_token(value)}")
+        if filters.has_summary:
+            fields.append("has_summary=True")
+        return "".join(f" {part}" for part in (f"filters={len(fields)}", *fields))
+    except Exception:
+        return " filters=?"
+
+
 @dataclass
 class RagRequestLog:
     """Per-request summary written as one log line when a RAG request finishes (any outcome)."""
@@ -260,6 +307,8 @@ class RagRequestLog:
     error: BaseException | None = None
     # F1-1: only set for requests that carry `conversation` (the log line of other requests is unchanged).
     followup: FollowupLog | None = None
+    # I5-10: the filters the request sent (a `reanalyze` follow-up does not search, so it does not use them).
+    filters: SearchFilters | None = None
 
     def ms_since_start(self) -> float:
         return round((time.perf_counter() - self.started) * 1000.0, 1)
@@ -469,7 +518,7 @@ class RagService:
             level,
             "RAG request: status=%s mode=%s finish_reason=%s truncated=%s docs=%d cited=%d answer_chars=%d "
             "prompt_tokens=%s thoughts_tokens=%s output_tokens=%s retrieve_ms=%s first_delta_ms=%s elapsed_ms=%s "
-            "model=%s thinking_level=%s max_output_tokens=%s%s%s question=%r",
+            "model=%s thinking_level=%s max_output_tokens=%s%s%s%s question=%r",
             log.status,
             log.mode,
             outcome.finish_reason,
@@ -486,6 +535,7 @@ class RagService:
             self.settings.gemini_rag_model,
             self.settings.gemini_rag_thinking_level or "model-default",
             self.settings.gemini_rag_max_output_tokens,
+            render_filter_fields(log.filters),
             f" error={type(log.error).__name__}: {log.error}" if log.error is not None else "",
             log.followup.render() if log.followup is not None else "",
             log.question[:120],
@@ -554,7 +604,7 @@ class RagService:
         if not cleaned_q:
             raise ValueError("질문(question)을 입력해 주세요.")
 
-        log = RagRequestLog(mode="json", question=cleaned_q, started=started)
+        log = RagRequestLog(mode="json", question=cleaned_q, started=started, filters=filters)
         try:
             docs, expanded_keywords = self.retriever.retrieve(
                 cleaned_q,
@@ -627,7 +677,7 @@ class RagService:
         if not cleaned_q:
             raise ValueError("질문(question)을 입력해 주세요.")
 
-        log = RagRequestLog(mode="stream", question=cleaned_q, started=started)
+        log = RagRequestLog(mode="stream", question=cleaned_q, started=started, filters=filters)
         collected_chunks: list[str] = []
         try:
             docs, expanded_keywords = self.retriever.retrieve(
@@ -921,7 +971,7 @@ class RagService:
             raise ValueError("질문(question)을 입력해 주세요.")
 
         flog = FollowupLog(turn=conversation.turn, requested_mode=conversation.mode)
-        log = RagRequestLog(mode="json", question=cleaned_q, started=started, followup=flog)
+        log = RagRequestLog(mode="json", question=cleaned_q, started=started, followup=flog, filters=filters)
         try:
             plan = self._plan_turn(cleaned_q, filters, top_k, conversation, flog)
             log.retrieve_ms = log.ms_since_start()
@@ -997,7 +1047,7 @@ class RagService:
             raise ValueError("질문(question)을 입력해 주세요.")
 
         flog = FollowupLog(turn=conversation.turn, requested_mode=conversation.mode)
-        log = RagRequestLog(mode="stream", question=cleaned_q, started=started, followup=flog)
+        log = RagRequestLog(mode="stream", question=cleaned_q, started=started, followup=flog, filters=filters)
         collected_chunks: list[str] = []
         try:
             plan = self._plan_turn(cleaned_q, filters, top_k, conversation, flog)

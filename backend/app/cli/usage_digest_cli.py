@@ -142,6 +142,7 @@ class QuestionEvent:
     cited: int | None = None
     truncated: bool = False
     turn: int | None = None
+    filters: str | None = None  # "name=value ..." as logged, "" for no filters, None when not readable
 
     @property
     def key(self) -> str:
@@ -217,6 +218,23 @@ def parse_search_entry(entry: dict[str, Any]) -> SearchEvent | None:
 
 _QUESTION_MARK_RE = re.compile(r" question=(?=['\"])")
 _FIELD_RE = re.compile(r"(?<!\S)(status|docs|cited|truncated|turn)=(\S+)")
+_LOG_FILTER_NAMES = "|".join((*_LIST_FILTERS, "date_from", "date_to", "has_summary"))
+_LOG_FILTERS_RE = re.compile(
+    rf"(?<!\S)max_output_tokens=\S+(?: filters=(\d+)((?: (?:{_LOG_FILTER_NAMES})=\S+)*)(?!\S))?"
+)
+
+
+def parse_filter_fields(head: str) -> str | None:
+    """Request filters (I5-10) of the log text before ``question=``: "name=value ...", "" for none, None if unreadable.
+
+    Only `` filters=N`` right after the first ``max_output_tokens=`` counts, followed by exactly N filter fields. Lines
+    logged before I5-10 have no such field, and their ``error=`` text may hold look-alikes further on.
+    """
+    match = _LOG_FILTERS_RE.search(head)
+    if match is None or match.group(1) is None:
+        return None
+    fields = match.group(2).split()
+    return " ".join(fields) if match.group(1) == str(len(fields)) else None
 
 
 def parse_question_text(text: str) -> tuple[str, dict[str, str]] | None:
@@ -246,6 +264,9 @@ def parse_question_text(text: str) -> tuple[str, dict[str, str]] | None:
             # status·docs·cited·truncated come before error= (first wins); turn= comes right before question=.
             if name == "turn" or name not in fields:
                 fields[name] = raw
+        filters = parse_filter_fields(head)
+        if filters is not None:
+            fields["filters"] = filters
         return value, fields
     return None
 
@@ -267,6 +288,7 @@ def parse_question_entry(entry: dict[str, Any]) -> QuestionEvent | None:
         cited=_parse_int(fields.get("cited")),
         truncated=fields.get("truncated") == "True",
         turn=_parse_int(fields.get("turn")),
+        filters=fields.get("filters"),
     )
 
 
@@ -837,7 +859,10 @@ class Digest:
 
     def _section_review(self) -> list[str]:
         lines = ["## 확인이 필요한 질문", ""]
-        lines.append("오류·문서 없음·답변 잘림·중단(사용자가 멈춤)·인용 0건인 요청. 리트리벌과 프롬프트 개선 후보다.")
+        lines.append(
+            "오류·문서 없음·답변 잘림·중단(사용자가 멈춤)·인용 0건인 요청. 리트리벌과 프롬프트 개선 후보다. "
+            "`필터`의 `-`는 필터를 읽지 못한 줄이다(대부분 필터를 남기기 전의 줄)."
+        )
         lines.append("")
         rows = [
             [
@@ -847,12 +872,13 @@ class Digest:
                 "-" if event.docs is None else event.docs,
                 "-" if event.cited is None else event.cited,
                 "-" if event.turn is None else event.turn,
+                "-" if event.filters is None else md_cell(event.filters) if event.filters else "없음",
             ]
             for event, reasons in self.review_events
         ]
         if not rows:
             return [*lines, "없음.", ""]
-        return [*lines, *_table(["시각", "질문", "이유", "문서", "인용", "차례"], rows, right=(3, 4, 5)), ""]
+        return [*lines, *_table(["시각", "질문", "이유", "문서", "인용", "차례", "필터"], rows, right=(3, 4, 5)), ""]
 
     def render(self) -> str:
         next_run = (self.end + timedelta(days=DEFAULT_DAYS)).strftime("%Y-%m-%d")
