@@ -74,8 +74,10 @@ def _sidecars(db_path: Path) -> list[Path]:
     return [Path(f"{db_path}{suffix}") for suffix in SIDECAR_SUFFIXES]
 
 
+# as_uri() percent-encodes the path: a raw "%20", "#" or "?" in it would otherwise be decoded or cut by SQLite's
+# URI parser and open (or create) a different file.
 def _connect_ro(db_path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    return sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
 
 
 def fetch_remote(settings: Settings, storage_client: Any) -> RemoteSnapshot:
