@@ -621,7 +621,7 @@ class HybridRetriever:
         # CROSS JOIN keeps the FTS table as the outer loop in both statements: SQLite never reorders the tables of a
         # CROSS JOIN. With a plain JOIN, a filter on exactly one outlet / account / channel plus a date bound is planned
         # with idx_contents_type_source_date as the outer loop, which re-runs the MATCH once per row of that source and
-        # period (tens of seconds for a busy channel).
+        # period: for a busy source from a few seconds with rarer terms to minutes with common ones ("AI").
         if tri_terms:
             expr = " OR ".join(_escape_fts_literal(t) for t in tri_terms)
             guard = dictionary_term_guard(conn, tri_terms)

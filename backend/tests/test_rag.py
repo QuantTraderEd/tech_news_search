@@ -463,26 +463,32 @@ _FTS_PLAN_FILTER_CASES: dict[str, dict[str, Any]] = {
         "date_from": "2026-10-01",
         "date_to": "2026-12-22",
     },
+    "one medium + category + dates": {
+        "media": "thelec",
+        "category": "배터리",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+    },
+    "one channel + dates + has_summary": {
+        "telegram_channel": "bumgore",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+        "has_summary": True,
+    },
 }
 
 
-@pytest.mark.parametrize(("question", "fts_table"), [("HBM", "contents_fts"), ("AI", "contents_fts_word")])
-@pytest.mark.parametrize("filter_kwargs", _FTS_PLAN_FILTER_CASES.values(), ids=_FTS_PLAN_FILTER_CASES.keys())
-def test_fts_candidate_statements_scan_the_fts_table_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str, fts_table: str, filter_kwargs: dict[str, Any]
-) -> None:
-    """The keyword candidate query must drive from the FTS table, whatever filters ``retrieve()`` is given.
-
-    With ``contents`` as the outer loop SQLite re-runs the MATCH once per row of the filtered source and period.
-    """
-    cfg = _seed_rag_db(tmp_path)
-    first_steps: list[str] = []
+def _fts_candidate_plans(
+    cfg, monkeypatch: pytest.MonkeyPatch, question: str, filter_kwargs: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """Run ``retrieve()`` and return (sql, first query plan step) of every keyword candidate statement it executed."""
+    recorded: list[tuple[str, str]] = []
 
     class _Recording(sqlite3.Connection):
         def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
             if "ORDER BY bm25(" in sql:
                 plan = super().execute("EXPLAIN QUERY PLAN " + sql, parameters).fetchone()
-                first_steps.append(plan["detail"])
+                recorded.append((sql, plan["detail"]))
             return super().execute(sql, parameters)
 
     @contextmanager
@@ -498,9 +504,48 @@ def test_fts_candidate_statements_scan_the_fts_table_first(
     # No API key: the embedder is not configured, so retrieve() answers from the keyword candidates alone.
     retriever = HybridRetriever(settings=cfg, embedder=GeminiEmbedder(settings=cfg))
     retriever.retrieve(question, filters=SearchFilters(**filter_kwargs))
+    return recorded
 
-    assert len(first_steps) == 1
-    assert first_steps[0].startswith(f"SCAN {fts_table} VIRTUAL TABLE"), first_steps[0]
+
+@pytest.mark.parametrize(("question", "fts_table"), [("HBM", "contents_fts"), ("AI", "contents_fts_word")])
+@pytest.mark.parametrize("filter_kwargs", _FTS_PLAN_FILTER_CASES.values(), ids=_FTS_PLAN_FILTER_CASES.keys())
+def test_fts_candidate_statements_scan_the_fts_table_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str, fts_table: str, filter_kwargs: dict[str, Any]
+) -> None:
+    """The keyword candidate query drives from the FTS table under each filter combination listed above.
+
+    With ``contents`` as the outer loop SQLite re-runs the MATCH once per row of the filtered source and period; a
+    plain JOIN is planned that way for exactly one outlet / account / channel plus a date bound. These terms get no
+    dictionary guard clause; the guarded statements are covered by the next test.
+    """
+    cfg = _seed_rag_db(tmp_path)
+    plans = _fts_candidate_plans(cfg, monkeypatch, question, filter_kwargs)
+
+    assert len(plans) == 1
+    assert plans[0][1].startswith(f"SCAN {fts_table} VIRTUAL TABLE"), plans[0][1]
+
+
+@pytest.mark.parametrize("case", ["one channel + dates", "one medium + category + dates"])
+def test_guarded_fts_candidate_statements_scan_the_fts_table_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Same plan when a dictionary guard (whole-word / excluded forms) adds its own FTS subquery to the statement.
+
+    "Intel" expands to a whole-word trigram term (Intel) and a short term with excluded forms (인텔, not 인텔리전스),
+    so both statements run and both are guarded.
+    """
+    cfg = _seed_rag_db(tmp_path)
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        # The guards are built from the tokens present in the index; without these they collapse to a constant.
+        conn.execute("UPDATE contents SET clean_content = clean_content || ' Intel 인텔' WHERE source = 'bumgore'")
+    plans = _fts_candidate_plans(cfg, monkeypatch, "Intel", _FTS_PLAN_FILTER_CASES[case])
+
+    assert len(plans) == 2
+    (trigram_sql, trigram_step), (word_sql, word_step) = plans
+    assert "c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)" in trigram_sql
+    assert "c.id NOT IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)" in word_sql
+    assert trigram_step.startswith("SCAN contents_fts VIRTUAL TABLE"), (trigram_step, word_step)
+    assert word_step.startswith("SCAN contents_fts_word VIRTUAL TABLE"), (trigram_step, word_step)
 
 
 def test_rag_service_citation_parsing_and_strict_db_url_integrity(tmp_path: Path) -> None:
