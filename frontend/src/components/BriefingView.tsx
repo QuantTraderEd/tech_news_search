@@ -8,6 +8,9 @@ import { formatNumber } from '../utils/format';
 import { BriefingIssueCard } from './BriefingIssueCard';
 
 export interface BriefingViewProps {
+  /** Owned by the app, so leaving the briefing and coming back keeps it. */
+  period: BriefingPeriod;
+  onPeriodChange: (period: BriefingPeriod) => void;
   /** Changes when a sync finished or tokens were saved: the briefing is loaded again. */
   refreshToken: number;
   onOpenDetail: (id: number) => void;
@@ -77,8 +80,7 @@ function RetryButton({ onClick, className }: { onClick: () => void; className: s
 }
 
 /** Trend briefing (F1-3): issues several sources covered in the last 2 / 7 calendar days, each with an AI summary. */
-export function BriefingView({ refreshToken, onOpenDetail, onAsk, onAuthHelp }: BriefingViewProps) {
-  const [period, setPeriod] = useState<BriefingPeriod>('daily');
+export function BriefingView({ period, onPeriodChange, refreshToken, onOpenDetail, onAsk, onAuthHelp }: BriefingViewProps) {
   const { phase, data, summaries, retry, retrySummary } = useBriefing(period, true, refreshToken);
   const loading = phase === 'loading';
 
@@ -109,7 +111,7 @@ export function BriefingView({ refreshToken, onOpenDetail, onAsk, onAuthHelp }: 
                 type="button"
                 role="tab"
                 aria-selected={period === value}
-                onClick={() => setPeriod(value)}
+                onClick={() => onPeriodChange(value)}
                 className={`rounded-lg px-4 py-1.5 text-[13px] font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:text-sm ${
                   period === value ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'
                 }`}

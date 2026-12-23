@@ -2,9 +2,19 @@ import { act, renderHook } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { issueKey, makeBriefing, makeEmptyBriefing, makeNoSummary, makeSummary, stubFetch, type FetchStub } from '../test/briefing';
+import {
+  advance,
+  fakeBriefingTimers,
+  issueKey,
+  makeBriefing,
+  makeEmptyBriefing,
+  makeNoSummary,
+  makeSummary,
+  stubFetch,
+  type FetchStub,
+} from '../test/briefing';
 import type { BriefingPeriod } from '../types/search';
-import { BRIEFING_SUMMARY_CONCURRENCY, useBriefing } from './useBriefing';
+import { BRIEFING_SUMMARY_CONCURRENCY, BRIEFING_SUMMARY_DELAY_MS, useBriefing } from './useBriefing';
 
 interface Props {
   period: BriefingPeriod;
@@ -17,9 +27,11 @@ const DEFAULTS: Props = { period: 'daily', enabled: true, refreshToken: 0 };
 let api: FetchStub;
 
 beforeEach(() => {
+  fakeBriefingTimers();
   api = stubFetch();
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -46,7 +58,7 @@ describe('useBriefing', () => {
     expect(api.briefings()[0]!.params.toString()).toBe('period=daily');
     expect(api.summaries()).toHaveLength(0);
 
-    await api.briefings()[0]!.respond(makeBriefing(3));
+    await api.loadBriefing(makeBriefing(3));
     expect(result.current.phase).toBe('ready');
     expect(result.current.data?.issues).toHaveLength(3);
 
@@ -59,7 +71,7 @@ describe('useBriefing', () => {
 
   it('F4: keeps at most two summary requests in flight and starts them in rank order', async () => {
     const { result } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(5));
+    await api.loadBriefing(makeBriefing(5));
     expect(BRIEFING_SUMMARY_CONCURRENCY).toBe(2);
     expect(requestedKeys()).toEqual([1, 2].map(issueKey));
     expect([1, 2, 3].map((r) => result.current.summaries[issueKey(r)]?.phase)).toEqual(['loading', 'loading', 'queued']);
@@ -73,9 +85,35 @@ describe('useBriefing', () => {
     expect(requestedKeys()).toEqual([1, 2, 3, 4, 5].map(issueKey));
   });
 
+  it('F4: shows the issues at once but starts the summaries only after a pause', async () => {
+    const { result } = renderBriefing();
+    await api.briefings()[0]!.respond(makeBriefing(3));
+    expect(result.current.phase).toBe('ready');
+    expect(result.current.summaries[issueKey(1)]?.phase).toBe('queued');
+    expect(BRIEFING_SUMMARY_DELAY_MS).toBe(400);
+    advance(BRIEFING_SUMMARY_DELAY_MS - 1);
+    expect(api.summaries()).toHaveLength(0);
+    advance(1);
+    expect(requestedKeys()).toEqual([1, 2].map(issueKey));
+  });
+
+  it('F7: flipping the period quickly, or leaving, never starts a summary', async () => {
+    const { rerender, unmount } = renderBriefing();
+    for (const period of ['weekly', 'daily', 'weekly', 'daily'] as const) {
+      await api.briefings().at(-1)!.respond(makeBriefing(3));
+      advance(BRIEFING_SUMMARY_DELAY_MS - 1);
+      rerender({ ...DEFAULTS, period });
+    }
+    await api.briefings().at(-1)!.respond(makeBriefing(3));
+    unmount();
+    advance(BRIEFING_SUMMARY_DELAY_MS * 5);
+    expect(api.briefings()).toHaveLength(5);
+    expect(api.summaries()).toHaveLength(0);
+  });
+
   it('F5: sends no summary request when summaries are switched off', async () => {
     const { result } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(2, { summary_enabled: false }));
+    await api.loadBriefing(makeBriefing(2, { summary_enabled: false }));
     expect(result.current.phase).toBe('ready');
     expect(api.summaries()).toHaveLength(0);
     expect([1, 2].map((r) => result.current.summaries[issueKey(r)]?.phase)).toEqual(['off', 'off']);
@@ -110,7 +148,7 @@ describe('useBriefing', () => {
     expect(result.current.phase).toBe('error');
 
     act(() => result.current.retry());
-    await api.briefings()[2]!.respond(makeBriefing(1));
+    await api.loadBriefing(makeBriefing(1));
     expect(result.current.phase).toBe('ready');
     expect(api.briefings()).toHaveLength(3);
   });
@@ -122,7 +160,7 @@ describe('useBriefing', () => {
     expect(daily!.signal.aborted).toBe(true);
     expect(weekly!.params.get('period')).toBe('weekly');
 
-    await weekly!.respond(makeBriefing(1, { period: 'weekly' }));
+    await api.loadBriefing(makeBriefing(1, { period: 'weekly' }));
     await daily!.respond(makeBriefing(4));
     expect(result.current.data?.period).toBe('weekly');
     expect(requestedKeys()).toEqual([issueKey(1)]);
@@ -130,7 +168,7 @@ describe('useBriefing', () => {
 
   it('F7: a period change aborts running summaries, ignores late ones and starts no queued ones', async () => {
     const { result, rerender } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(4));
+    await api.loadBriefing(makeBriefing(4));
     const old = api.summaries();
     expect(old).toHaveLength(2);
 
@@ -147,12 +185,12 @@ describe('useBriefing', () => {
 
   it('F7: refreshToken loads the briefing again; unmounting aborts everything', async () => {
     const { rerender, unmount } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(3));
+    await api.loadBriefing(makeBriefing(3));
     rerender({ ...DEFAULTS, refreshToken: 1 });
     expect(api.briefings()).toHaveLength(2);
     expect(api.summaries().every((c) => c.signal.aborted)).toBe(true);
 
-    await api.briefings()[1]!.respond(makeBriefing(3));
+    await api.loadBriefing(makeBriefing(3));
     unmount();
     expect(api.calls.every((c) => c.signal.aborted)).toBe(true);
   });
@@ -162,12 +200,13 @@ describe('useBriefing', () => {
     const live = () => api.briefings().filter((c) => !c.signal.aborted);
     expect(live()).toHaveLength(1);
     for (const call of api.briefings()) await call.respond(makeBriefing(2));
+    advance(BRIEFING_SUMMARY_DELAY_MS);
     expect(requestedKeys()).toEqual([1, 2].map(issueKey));
   });
 
   it('F8: a failed summary touches only its issue, and retrySummary requests only that one', async () => {
     const { result } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(4));
+    await api.loadBriefing(makeBriefing(4));
     await api.summaryFor(issueKey(1)).respond(makeNoSummary(issueKey(1), 'failed'));
     await api.summaryFor(issueKey(2)).respond({ detail: 'x' }, 500);
     await api.summaryFor(issueKey(3)).respond(makeNoSummary(issueKey(3), 'unavailable'));
@@ -188,7 +227,7 @@ describe('useBriefing', () => {
 
   it('F8: a disabled answer or a 404 turns the summary off', async () => {
     const { result } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(2));
+    await api.loadBriefing(makeBriefing(2));
     await api.summaryFor(issueKey(1)).respond(makeNoSummary(issueKey(1), 'disabled'));
     await api.summaryFor(issueKey(2)).respond({ detail: 'Not Found' }, 404);
     expect([1, 2].map((r) => result.current.summaries[issueKey(r)]?.phase)).toEqual(['off', 'off']);
@@ -196,7 +235,7 @@ describe('useBriefing', () => {
 
   it('F8: drops an answer for another key and an ok answer without text', async () => {
     const { result } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(2));
+    await api.loadBriefing(makeBriefing(2));
     await api.summaryFor(issueKey(1)).respond(makeSummary(issueKey(2)));
     await api.summaryFor(issueKey(2)).respond(makeSummary(issueKey(2), { overview: null }));
     expect(result.current.summaries[issueKey(1)]).toEqual({ phase: 'failed', data: null });
@@ -205,13 +244,13 @@ describe('useBriefing', () => {
 
   it('F9: a stale summary reloads the briefing once; a second stale fails that issue only', async () => {
     const { result } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(3));
+    await api.loadBriefing(makeBriefing(3));
     const other = api.summaryFor(issueKey(2));
     await api.summaryFor(issueKey(1)).respond(makeNoSummary(issueKey(1), 'stale'));
     expect(api.briefings()).toHaveLength(2);
     expect(other.signal.aborted).toBe(true);
 
-    await api.briefings()[1]!.respond(makeBriefing(3));
+    await api.loadBriefing(makeBriefing(3));
     await api.summaryFor(issueKey(1)).respond(makeNoSummary(issueKey(1), 'stale'));
     await api.summaryFor(issueKey(2)).respond(makeSummary(issueKey(2)));
     await api.summaryFor(issueKey(3)).respond(makeNoSummary(issueKey(3), 'stale'));
@@ -221,7 +260,7 @@ describe('useBriefing', () => {
 
   it('F9: two stale answers of the same briefing cause one reload', async () => {
     renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(2));
+    await api.loadBriefing(makeBriefing(2));
     const [first, second] = api.summaries();
     await first!.respond(makeNoSummary(issueKey(1), 'stale'));
     await second!.respond(makeNoSummary(issueKey(2), 'stale'));
@@ -230,9 +269,9 @@ describe('useBriefing', () => {
 
   it('F9: a manual retry may reload once more, so a page left open never gets stuck', async () => {
     const { result } = renderBriefing();
-    await api.briefings()[0]!.respond(makeBriefing(1));
+    await api.loadBriefing(makeBriefing(1));
     await api.summaryFor(issueKey(1)).respond(makeNoSummary(issueKey(1), 'stale'));
-    await api.briefings()[1]!.respond(makeBriefing(1));
+    await api.loadBriefing(makeBriefing(1));
     await api.summaryFor(issueKey(1)).respond(makeNoSummary(issueKey(1), 'stale'));
     expect(result.current.summaries[issueKey(1)]?.phase).toBe('failed');
 

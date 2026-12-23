@@ -3,6 +3,7 @@
 import { act } from '@testing-library/react';
 import { vi } from 'vitest';
 
+import { BRIEFING_SUMMARY_DELAY_MS } from '../hooks/useBriefing';
 import type { BriefingDoc, BriefingIssue, BriefingResponse, BriefingSummaryResponse } from '../types/search';
 
 export function makeDoc(number: number, patch: Partial<BriefingDoc> = {}): BriefingDoc {
@@ -91,6 +92,13 @@ export interface FetchCall {
   fail: () => Promise<void>;
 }
 
+/**
+ * Fake only the timers the briefing uses, so promises, `waitFor` and React keep running. Undo with vi.useRealTimers().
+ */
+export const fakeBriefingTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+export const advance = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
+
 /** Replace `fetch` with a double whose calls stay pending until the test answers them. */
 export function stubFetch() {
   const calls: FetchCall[] = [];
@@ -124,7 +132,12 @@ export function stubFetch() {
     on,
     briefings: () => on('/briefing'),
     summaries: () => on('/briefing/summary'),
-    /** Unanswered, unaborted summary requests are counted by the caller; this is the latest call for a key. */
+    /** Answer the latest briefing request and let the pause before the summary requests pass (needs fake timers). */
+    loadBriefing: async (body: BriefingResponse) => {
+      await on('/briefing').at(-1)!.respond(body);
+      advance(BRIEFING_SUMMARY_DELAY_MS);
+    },
+    /** Latest summary request for a key. */
     summaryFor: (key: string) => on('/briefing/summary').filter((c) => c.body?.key === key).at(-1)!,
   };
 }

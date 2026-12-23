@@ -1,14 +1,28 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { issueKey, makeBriefing, makeDoc, makeEmptyBriefing, makeIssue, makeNoSummary, makeSummary, stubFetch, type FetchStub } from '../test/briefing';
-import type { BriefingResponse } from '../types/search';
+import {
+  advance,
+  fakeBriefingTimers,
+  issueKey,
+  makeBriefing,
+  makeDoc,
+  makeEmptyBriefing,
+  makeIssue,
+  makeNoSummary,
+  makeSummary,
+  stubFetch,
+  type FetchStub,
+} from '../test/briefing';
+import type { BriefingPeriod, BriefingResponse } from '../types/search';
 import { BRIEFING_SKELETON_DELAY_MS, BriefingView } from './BriefingView';
 
 let api: FetchStub;
 const handlers = { onOpenDetail: vi.fn(), onAsk: vi.fn(), onAuthHelp: vi.fn() };
 
 beforeEach(() => {
+  fakeBriefingTimers();
   api = stubFetch();
   for (const handler of Object.values(handlers)) handler.mockReset();
 });
@@ -17,11 +31,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const renderView = () => render(<BriefingView refreshToken={0} {...handlers} />);
+/** The app owns the period. */
+function Harness() {
+  const [period, setPeriod] = useState<BriefingPeriod>('daily');
+  return <BriefingView period={period} onPeriodChange={setPeriod} refreshToken={0} {...handlers} />;
+}
+const renderView = () => render(<Harness />);
 
 async function renderBriefing(body: BriefingResponse) {
   const view = renderView();
-  await api.briefings()[0]!.respond(body);
+  await api.loadBriefing(body);
   return view;
 }
 
@@ -183,12 +202,11 @@ describe('BriefingView', () => {
   });
 
   it('is busy at once but shows the three placeholder cards only after a delay', () => {
-    vi.useFakeTimers();
     const { container } = renderView();
     const busy = container.querySelector('[aria-busy="true"]')!;
     expect(busy).toBeTruthy();
     expect(busy.children).toHaveLength(0);
-    act(() => vi.advanceTimersByTime(BRIEFING_SKELETON_DELAY_MS));
+    advance(BRIEFING_SKELETON_DELAY_MS);
     expect(busy.children).toHaveLength(3);
   });
 });

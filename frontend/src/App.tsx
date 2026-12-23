@@ -30,7 +30,7 @@ import {
   type AppMode,
   type SearchState,
 } from './hooks/useSearchState';
-import type { SearchFacets, SourceTypeFilter } from './types/search';
+import type { BriefingPeriod, SearchFacets, SourceTypeFilter } from './types/search';
 import { normalizeHighlightTerms, termsFromQuery } from './utils/highlight';
 import { NEWS_MEDIA_OPTIONS } from './utils/sources';
 
@@ -56,6 +56,7 @@ export default function App() {
   } = useRagStream();
 
   const [refreshToken, setRefreshToken] = useState(0);
+  const [briefingPeriod, setBriefingPeriod] = useState<BriefingPeriod>('daily');
   const [detail, setDetail] = useState<DetailTarget | null>(null);
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncSection, setSyncSection] = useState<SyncModalSection>('sync');
@@ -231,6 +232,8 @@ export default function App() {
       <main className="mx-auto max-w-6xl space-y-4 px-4 py-5 sm:px-6 sm:py-6">
         {isBriefing ? (
           <BriefingView
+            period={briefingPeriod}
+            onPeriodChange={setBriefingPeriod}
             refreshToken={refreshToken}
             onOpenDetail={openBriefingDetail}
             onAsk={handleBriefingAsk}

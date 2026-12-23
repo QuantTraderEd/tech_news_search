@@ -36,6 +36,12 @@ export interface BriefingState {
 /** Every uncached summary is one Gemini generation: two at a time fill the top cards first without a burst of seven. */
 export const BRIEFING_SUMMARY_CONCURRENCY = 2;
 
+/**
+ * Pause between the briefing and its first summary request. Aborting a request does not stop the generation on the
+ * server, so flipping through the periods would otherwise leave a pile of busy server threads behind.
+ */
+export const BRIEFING_SUMMARY_DELAY_MS = 400;
+
 type InnerState = Pick<BriefingState, 'phase' | 'data' | 'summaries'>;
 
 const IDLE: InnerState = { phase: 'idle', data: null, summaries: {} };
@@ -134,7 +140,8 @@ export function useBriefing(period: BriefingPeriod, enabled: boolean, refreshTok
         setSummary(key, { phase: 'queued', data: null });
         pump();
       };
-      pump();
+      const timer = window.setTimeout(pump, BRIEFING_SUMMARY_DELAY_MS);
+      signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
     };
 
     const startRound = () => {

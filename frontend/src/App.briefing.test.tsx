@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
-import { makeBriefing, stubFetch, type FetchStub } from './test/briefing';
+import { fakeBriefingTimers, makeBriefing, stubFetch, type FetchStub } from './test/briefing';
 
 let api: FetchStub;
 const scrollTo = vi.fn();
@@ -14,12 +14,14 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/');
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   window.history.replaceState(null, '', '/');
 });
 
 const briefingButton = () => screen.getByRole('button', { name: '트렌드 브리핑' });
 const briefingHeading = () => screen.queryByRole('heading', { name: '트렌드 브리핑' });
+/** jsdom moves through the history in a timer: this needs the real ones. */
 const goBack = () => act(() => window.history.back());
 
 describe('App trend briefing (F1-3)', () => {
@@ -70,7 +72,7 @@ describe('App trend briefing (F1-3)', () => {
   it('F13: a document opens in the detail drawer without highlight terms; closing it keeps the briefing', async () => {
     render(<App />);
     fireEvent.click(briefingButton());
-    await api.briefings()[0]!.respond(makeBriefing(1));
+    await api.briefings().at(-1)!.respond(makeBriefing(1));
     fireEvent.click(screen.getByText('이슈 1 대표 글 2'));
     const drawer = screen.getByRole('dialog');
     expect(api.on('/contents/1002')).toHaveLength(1);
@@ -86,8 +88,10 @@ describe('App trend briefing (F1-3)', () => {
     window.history.replaceState(null, '', '/?q=HBM&source_type=telegram&sort=views');
     render(<App />);
     fireEvent.click(briefingButton());
-    await api.briefings()[0]!.respond(makeBriefing(1));
+    fakeBriefingTimers();
+    await api.loadBriefing(makeBriefing(1));
     const summary = api.summaries()[0]!;
+    vi.useRealTimers();
     fireEvent.click(screen.getByRole('button', { name: 'AI 분석으로 이어 묻기' }));
 
     const question = '임시 제목 1 관련 핵심 내용과 시사점을 정리해줘';
@@ -118,6 +122,27 @@ describe('App trend briefing (F1-3)', () => {
     expect(briefingButton().querySelector('svg')).toBeTruthy();
   });
 
+  it('F15: keeps the last period when the briefing is left and opened again, but not in the URL', async () => {
+    window.history.replaceState(null, '', '/?mode=briefing');
+    render(<App />);
+    const selected = () => within(screen.getByRole('tablist', { name: '기간' })).getByRole('tab', { selected: true }).textContent;
+    expect(selected()).toBe('일간');
+    fireEvent.click(screen.getByRole('tab', { name: '주간' }));
+    expect(window.location.search).toBe('?mode=briefing');
+    await api.briefings().at(-1)!.respond(makeBriefing(1, { period: 'weekly' }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI 분석으로 이어 묻기' }));
+
+    goBack();
+    await waitFor(() => expect(briefingHeading()).toBeTruthy());
+    expect(selected()).toBe('주간');
+    expect(api.briefings().at(-1)!.params.get('period')).toBe('weekly');
+
+    fireEvent.click(briefingButton());
+    fireEvent.click(briefingButton());
+    expect(selected()).toBe('주간');
+    expect(api.briefings().map((c) => c.params.get('period'))).toEqual(['daily', 'weekly', 'weekly', 'weekly']);
+  });
+
   describe('scroll position', () => {
     const TOP = [[{ top: 0, behavior: 'instant' }]];
 
@@ -135,7 +160,7 @@ describe('App trend briefing (F1-3)', () => {
     it('starts the AI screen at its top, and leaves the position to the browser on Back', async () => {
       window.history.replaceState(null, '', '/?mode=briefing');
       render(<App />);
-      await api.briefings()[0]!.respond(makeBriefing(7));
+      await api.briefings().at(-1)!.respond(makeBriefing(7));
       // The browser stores the position of the page being left on pushState, so the jump must come after it.
       let urlAtScroll = '';
       scrollTo.mockImplementation(() => (urlAtScroll = window.location.search));
