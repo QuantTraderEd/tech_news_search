@@ -75,6 +75,16 @@ def test_hostile_values_stay_one_token_each() -> None:
     assert pieces[3:] == ["telegram_channel=a,turn=7,b", "date_from=2026-12-01_turn=5"]
 
 
+def test_unprintable_characters_are_replaced() -> None:
+    value = "a\x00b\x1bc\x7fd\x9be\u202ef\u200bg\ud800h\u00a0i"
+    rendered = render_filter_fields(SearchFilters(media=value))
+    assert rendered == " filters=1 media=a_b_c_d_e_f_g_h_i"
+    rendered.encode("utf-8")  # no lone surrogate left
+    assert render_filter_fields(SearchFilters(telegram_channel="한글채널,ch\x00\x1b\x9bx", date_from="2026\x9b12")) == (
+        " filters=2 telegram_channel=한글채널,ch_x date_from=2026_12"
+    )
+
+
 @pytest.mark.parametrize("bad", [SearchFilters(media=["a", "b"]), object()])  # 문자열이 아닌 값, 필터가 아닌 객체
 def test_render_never_raises(bad) -> None:
     assert render_filter_fields(bad) == " filters=?"

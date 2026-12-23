@@ -247,12 +247,15 @@ class FollowupLog:
 FILTER_LOG_MAX_ITEMS = 10  # values shown per list field, the rest becomes `+K`
 FILTER_LOG_ITEM_CHARS = 40  # characters shown per value
 
-_FILTER_LOG_GAP_RE = re.compile(r"[\s\x00-\x1f\x7f]+")
-
 
 def _filter_log_token(value: str) -> str:
-    """One filter value without whitespace / control characters, cut to ``FILTER_LOG_ITEM_CHARS``."""
-    token = _FILTER_LOG_GAP_RE.sub("_", value)
+    """One filter value cut to ``FILTER_LOG_ITEM_CHARS``, each run of whitespace / unprintable characters as ``_``.
+
+    Unprintable covers control and format (bidi, zero-width) characters and lone surrogates, which UTF-8 log output
+    cannot encode.
+    """
+    spaced = "".join(" " if ch.isspace() or not ch.isprintable() else ch for ch in value)
+    token = re.sub(" +", "_", spaced)
     return token if len(token) <= FILTER_LOG_ITEM_CHARS else token[:FILTER_LOG_ITEM_CHARS] + "…"
 
 
