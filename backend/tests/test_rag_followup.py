@@ -675,7 +675,7 @@ def test_b10_abort_while_suggesting_keeps_status_ok(tmp_path: Path, caplog) -> N
 DEVELOP_LOG_RE = re.compile(
     r"^RAG request: status=\S+ mode=\S+ finish_reason=\S+ truncated=\S+ docs=\d+ cited=\d+ answer_chars=\d+ "
     r"prompt_tokens=\S+ thoughts_tokens=\S+ output_tokens=\S+ retrieve_ms=\S+ first_delta_ms=\S+ elapsed_ms=\S+ "
-    r"model=\S+ thinking_level=\S+ max_output_tokens=\S+ question='[^']*'$"
+    r"model=\S+ thinking_level=\S+ max_output_tokens=\S+ filters=0 question='[^']*'$"
 )
 
 

@@ -24,6 +24,7 @@ from app.main import _APP_LOG_FORMAT
 from app.config import get_settings
 from app.rag.service import RagService, FollowupLog, RagRequestLog, GenerationOutcome
 from app.db.connection import init_db, db_session
+from app.search.repository import SearchFilters
 from app.cli.usage_digest_cli import KST
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -70,6 +71,7 @@ def rag_line(
     docs: int = 12,
     finish_reason: str = "STOP",
     truncated: bool = False,
+    filters: str = "",
     error: str = "",
     followup: str = "",
 ) -> str:
@@ -77,7 +79,7 @@ def rag_line(
         f"2026-03-18 01:00:00,000 [INFO] app.rag.service: RAG request: status={status} mode=stream "
         f"finish_reason={finish_reason} truncated={truncated} docs={docs} cited={cited} answer_chars=100 "
         "prompt_tokens=1 thoughts_tokens=None output_tokens=2 retrieve_ms=1.0 first_delta_ms=2.0 elapsed_ms=3.0 "
-        f"model=m thinking_level=low max_output_tokens=8192{error}{followup} question={question[:120]!r}"
+        f"model=m thinking_level=low max_output_tokens=8192{filters}{error}{followup} question={question[:120]!r}"
     )
 
 
@@ -252,6 +254,50 @@ def test_parser_reads_the_apps_real_log_line(caplog: pytest.LogCaptureFixture) -
     assert event.question == "x" * cli.QUESTION_LOG_CHARS and event.maybe_cut
     assert (event.status, event.turn) == ("error", 2)
     assert cli.review_reasons(event) == ["오류"]
+
+
+def test_parser_reads_the_apps_real_log_line_with_filters(caplog: pytest.LogCaptureFixture) -> None:
+    hostile = SearchFilters(media="x status=error turn=9 question='가짜'", telegram_channel="a, turn=7 ,b")
+    log = RagRequestLog(mode="stream", question="필터 가상 질문", started=0.0, status="ok", filters=hostile)
+    log.retrieved_count, log.cited_count = 12, 3
+    event = cli.parse_question_entry({"timestamp": _ts("2026-03-18 10:00"), "textPayload": _real_log_text(log, caplog)})
+    assert event is not None
+    assert (event.question, event.status, event.docs, event.cited, event.turn) == ("필터 가상 질문", "ok", 12, 3, None)
+    assert event.filters == "media=x_status=error_turn=9_question='가짜' telegram_channel=a,turn=7,b"
+
+
+def test_digest_reads_every_filter_field_the_app_writes(caplog: pytest.LogCaptureFixture) -> None:
+    """Fails when the app's filter names and the digest's reader drift apart."""
+    every = SearchFilters(
+        source_type="news", media="etnews", twitter_user="a", telegram_channel="b", category="반도체",
+        date_from="2026-12-01", date_to="2026-12-23", has_summary=True,
+    )
+    log = RagRequestLog(mode="json", question="모든 필터 질문", started=0.0, status="ok", filters=every)
+    event = cli.parse_question_entry({"timestamp": _ts("2026-03-18 10:00"), "textPayload": _real_log_text(log, caplog)})
+    assert event is not None
+    assert event.filters == (
+        "source_type=news media=etnews twitter_user=a telegram_channel=b category=반도체 "
+        "date_from=2026-12-01 date_to=2026-12-23 has_summary=True"
+    )
+
+
+def test_filters_are_read_only_right_after_max_output_tokens() -> None:
+    def fields(text: str) -> dict[str, str]:
+        parsed = cli.parse_question_text(text)
+        assert parsed is not None
+        return parsed[1]
+
+    new = rag_line("필터 가상 질문", filters=" filters=2 telegram_channel=bumgore date_from=2026-12-16")
+    assert fields(new)["filters"] == "telegram_channel=bumgore date_from=2026-12-16"
+    assert fields(rag_line("필터 없는 질문", filters=" filters=0"))["filters"] == ""
+    old = rag_line("옛 형식 질문", status="error", error=" error=Boom: max_output_tokens=1 filters=1 media=fake")
+    assert "filters" not in fields(old)
+    assert "filters" not in fields(rag_line("실패한 줄", filters=" filters=?"))
+    assert "filters" not in fields(rag_line("개수가 다른 줄", filters=" filters=3 media=etnews"))
+    assert "filters" not in fields(rag_line("모르는 이름", filters=" filters=1 top_k=12"))
+    assert "filters" not in fields(rag_line("필드가 더 많은 줄", filters=" filters=0 media=etnews"))
+    followed = rag_line("뒤에 오류가 있는 줄", filters=" filters=1 media=etnews", error=" error=Boom: media=fake")
+    assert fields(followed)["filters"] == "media=etnews"
 
 
 # ---------------------------------------------------------------- 거르기와 묶기
@@ -531,6 +577,24 @@ def test_digest_markdown_sections_and_counts(tmp_path: Path) -> None:
     # 개인정보: IP·브라우저 정보 원문이 없다. 원본 로그도 남지 않았다.
     assert SECRET_IP not in text and "SecretAgent" not in text and "curl" not in text.replace("curl 등", "")
     assert _files(tmp_path) == {"news.db", "out", "out/usage_digest_20260306_20260320.md"}
+
+
+def test_review_table_shows_request_filters(tmp_path: Path) -> None:
+    def no_docs(question: str, **kwargs: Any) -> str:
+        return rag_line(question, status="no_docs", docs=0, cited=0, **kwargs)
+
+    questions = [
+        rag("2026-03-18 13:10", no_docs("필터 건 질문", filters=" filters=2 telegram_channel=chan_b date_from=2026-03-15")),
+        rag("2026-03-18 13:20", no_docs("필터 없는 질문", filters=" filters=0")),
+        rag("2026-03-18 13:30", no_docs("옛 형식 질문")),
+    ]
+    out = tmp_path / "out"
+    code = cli.main(["--days", "14", "--no-db", "--output-dir", str(out)], now=NOW, runner=FakeRunner([], questions))
+    assert code == 0
+    text = (out / "usage_digest_20260306_20260320.md").read_text(encoding="utf-8")
+    assert "| 시각 | 질문 | 이유 | 문서 | 인용 | 차례 | 필터 |" in text
+    rows = _table_rows(text, "확인이 필요한 질문")
+    assert [row[-1] for row in rows] == ["telegram\\_channel=chan\\_b date\\_from=2026-03-15", "없음", "-"]
 
 
 def test_md_cell_keeps_one_line_and_escapes_markup() -> None:
