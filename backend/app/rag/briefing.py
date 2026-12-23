@@ -15,24 +15,94 @@ The rule (never a Gemini call) was calibrated on the real corpus, see
 from __future__ import annotations
 
 import hashlib
-from datetime import date
-from collections.abc import Iterable, Sequence
+import sqlite3
+import weakref
+import threading
+from typing import Literal
+from pathlib import Path
+from datetime import UTC, date, datetime, timedelta
+from collections import Counter, OrderedDict
+from dataclasses import replace, dataclass
+from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 
-from app.rag.similar import _within
+from app.config import Settings
+from app.rag.similar import _within, text_chars, _parse_date
+from app.db.connection import db_session
+from app.rag.retriever import normalize_title
+from app.rag.vector_cache import VectorIndex, VectorPartition, VectorIndexCache
+from app.search.repository import SearchFilters
+
+# ``disabled`` is answered by the API route, before anything here runs.
+BriefingStatus = Literal["ok", "empty", "unavailable", "disabled"]
 
 PERIOD_DAYS = {"daily": 2, "weekly": 7}
 # These values were chosen together by reading real issues, so they are constants instead of settings.
 ISSUE_SIMILARITY = 0.84
 SAME_SOURCE_SIMILARITY = 0.90
 MIN_SOURCES = 3
+# Shorter posts ("breaking", a bare link) match each other without being about the same thing.
+MIN_DOC_CHARS = 40
+ELIGIBILITY_PREFIX_CHARS = 600
 FOLD_SIMILARITY = 0.93
 MAX_CANDIDATE_ISSUES = 40
 DOCS_PER_TYPE = 3
+# The cosine matrix grows with the square of the window (100 MB at 5,000 documents).
+MAX_WINDOW_DOCS = 5_000
+DEFAULT_LIMIT = 7
+MAX_LIMIT = 10
+MAX_CACHED_BRIEFINGS = 32  # any ``date`` can be asked for, so the results need a bound
 TYPE_ORDER = ("news", "twitter", "telegram")
 # Part of every issue key: change it when the meaning of a key changes.
 KEY_VERSION = "v1"
+
+_WINDOW_SQL = f"""
+SELECT id, source_type, source, source_label, published_date, published_at, title, url,
+       substr(clean_content, 1, {ELIGIBILITY_PREFIX_CHARS}) AS head
+FROM contents
+WHERE published_date BETWEEN ? AND ?
+"""
+
+
+@dataclass(frozen=True)
+class BriefingDoc:
+    number: int  # 1-based citation number inside the issue
+    id: int
+    source_type: str
+    source: str
+    source_label: str
+    published_date: str
+    published_at: str
+    title: str
+    url: str
+    score: float  # cosine to the seed
+
+
+@dataclass(frozen=True)
+class BriefingIssue:
+    key: str
+    rank: int
+    title: str  # the seed's title, until a summary brings a better one
+    source_count: int
+    doc_count: int
+    type_counts: dict[str, int]
+    first_date: str
+    last_date: str
+    docs: tuple[BriefingDoc, ...]
+
+
+@dataclass(frozen=True)
+class Briefing:
+    status: BriefingStatus
+    period: str
+    date: str | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+    doc_count: int = 0  # embedded documents of the window, including those beyond MAX_WINDOW_DOCS
+    eligible_count: int = 0
+    truncated: bool = False
+    issues: tuple[BriefingIssue, ...] = ()
 
 
 def window_for(period: str, anchor: date) -> tuple[date, date]:
@@ -156,3 +226,195 @@ def issue_key(doc_ids: Iterable[int]) -> str:
     """Stable id of an issue: the same representative documents give the same key in any period or window."""
     joined = ",".join(str(i) for i in sorted(int(doc_id) for doc_id in doc_ids))
     return hashlib.sha256(f"{KEY_VERSION}|{joined}".encode()).hexdigest()[:12]
+
+
+def _dated(status: BriefingStatus, period: str, anchor: date | None) -> Briefing:
+    """A briefing without issues; the window is filled in when its anchor day is known."""
+    if anchor is None:
+        return Briefing(status, period)
+    date_from, date_to = window_for(period, anchor)
+    return Briefing(status, period, date_to.isoformat(), date_from.isoformat(), date_to.isoformat())
+
+
+def _utc_today() -> date:
+    return datetime.now(UTC).date()
+
+
+def _resolve_anchor(partition: VectorPartition | None, anchor: date | None, today: date) -> date | None:
+    """The requested day, or the latest day with an embedded document (None when there is none)."""
+    if anchor is not None or partition is None:
+        return anchor
+    # One document with a wrong future date must not move the window; one day of slack covers sources ahead of UTC.
+    return _parse_date(partition.max_date((today + timedelta(days=1)).isoformat()))
+
+
+def _compute(
+    partition: VectorPartition | None, db_path: Path | str, settings: Settings, period: str, anchor: date | None
+) -> Briefing:
+    """The briefing (up to ``MAX_LIMIT`` issues) of the window ending on ``anchor``."""
+    base = _dated("empty", period, anchor)
+    if partition is None or anchor is None:
+        return base
+    mask = partition.mask(SearchFilters(date_from=base.date_from, date_to=base.date_to))
+    index_rows = np.flatnonzero(mask)
+    if index_rows.size == 0:
+        return base
+    with db_session(db_path, settings=settings, read_only=True) as conn:
+        by_id = {int(row["id"]): row for row in conn.execute(_WINDOW_SQL, (base.date_from, base.date_to))}
+
+    # The index can be older than the DB: a document that is gone by now is left out.
+    found = [(int(i), by_id[doc_id]) for i, doc_id in zip(index_rows, partition.ids[index_rows].tolist(), strict=True)
+             if doc_id in by_id]
+    doc_count = len(found)
+    truncated = doc_count > MAX_WINDOW_DOCS
+    if truncated:
+        found.sort(key=lambda item: (item[1]["published_date"], item[1]["id"]), reverse=True)
+        found = sorted(found[:MAX_WINDOW_DOCS], key=lambda item: item[0])  # back to id order (cluster_issues)
+    rows = [row for _, row in found]
+    eligible = np.array([text_chars(row["head"]) >= MIN_DOC_CHARS for row in rows], dtype=bool)
+    # Stored vectors are unit length up to float16 rounding; they are not normalized again.
+    matrix = partition.matrix[[i for i, _ in found]].astype(np.float32, copy=False)
+    issues = _select_issues(rows, matrix, eligible, settings)
+    return replace(
+        base,
+        status="ok" if issues else "empty",
+        doc_count=doc_count,
+        eligible_count=int(np.count_nonzero(eligible)),
+        truncated=truncated,
+        issues=issues,
+    )
+
+
+def _select_issues(
+    rows: list[sqlite3.Row], matrix: np.ndarray, eligible: np.ndarray, settings: Settings
+) -> tuple[BriefingIssue, ...]:
+    if not eligible.any():
+        return ()
+    source_types = [row["source_type"] for row in rows]
+    sources = [row["source"] for row in rows]
+    code_of: dict[tuple[str, str], int] = {}
+    codes = np.array([code_of.setdefault(pair, len(code_of)) for pair in zip(source_types, sources, strict=True)])
+    sims = matrix @ matrix.T
+
+    def rank_key(members: np.ndarray) -> tuple[int, int, int, int]:
+        n_types = len({source_types[i] for i in members})
+        return -len(set(codes[members].tolist())), -n_types, -len(members), rows[members[0]]["id"]
+
+    candidates = cluster_issues(sims, codes, eligible)
+    ranked = fold_similar(candidates, matrix, [rank_key(members) for members in candidates])[:MAX_LIMIT]
+    dates = [_parse_date(row["published_date"]) for row in rows]
+    titles = [normalize_title(row["title"]) for row in rows]
+    issues: list[BriefingIssue] = []
+    for rank, members in enumerate(ranked, start=1):
+        picked = pick_documents(
+            members,
+            source_types,
+            sources,
+            dates,
+            titles,
+            sims,
+            similarity=settings.rag_dedup_similarity,
+            title_similarity=settings.rag_dedup_title_similarity,
+            window_days=settings.rag_dedup_window_days,
+        )
+        seed = int(members[0])
+        type_counts = Counter(source_types[i] for i in members)
+        published = [rows[i]["published_date"] for i in members]
+        issues.append(
+            BriefingIssue(
+                key=issue_key(rows[i]["id"] for i in picked),
+                rank=rank,
+                title=rows[seed]["title"],
+                source_count=len(set(codes[members].tolist())),
+                doc_count=len(members),
+                type_counts={kind: type_counts[kind] for kind in TYPE_ORDER if type_counts[kind]},
+                first_date=min(published),
+                last_date=max(published),
+                docs=tuple(
+                    _briefing_doc(number, rows[i], float(sims[seed, i])) for number, i in enumerate(picked, start=1)
+                ),
+            )
+        )
+    return tuple(issues)
+
+
+def _briefing_doc(number: int, row: sqlite3.Row, score: float) -> BriefingDoc:
+    return BriefingDoc(
+        number=number,
+        id=int(row["id"]),
+        source_type=row["source_type"],
+        source=row["source"],
+        source_label=row["source_label"],
+        published_date=row["published_date"],
+        published_at=row["published_at"],
+        title=row["title"],
+        url=row["url"],
+        score=min(round(score, 4), 1.0),
+    )
+
+
+def build_briefing(
+    cache: VectorIndexCache,
+    db_path: Path | str,
+    settings: Settings,
+    *,
+    period: str,
+    anchor: date | None = None,
+    today: date | None = None,
+) -> Briefing:
+    """Compute one briefing without any result cache (up to ``MAX_LIMIT`` issues)."""
+    index = cache.get_index()  # the only snapshot used below
+    if index is None:
+        return _dated("unavailable", period, anchor)
+    partition = index.partition(settings.gemini_embedding_dim)
+    return _compute(partition, db_path, settings, period, _resolve_anchor(partition, anchor, today or _utc_today()))
+
+
+class BriefingService:
+    """Briefings cached per (period, anchor day) for as long as the vector cache serves the same index."""
+
+    def __init__(
+        self,
+        cache: VectorIndexCache,
+        db_path: Path | str,
+        settings: Settings,
+        *,
+        today_fn: Callable[[], date] | None = None,
+    ) -> None:
+        self._cache = cache
+        self._db_path = db_path
+        self._settings = settings
+        self._today = today_fn or _utc_today
+        # Serializes computations, so simultaneous requests for one briefing compute it once.
+        self._lock = threading.Lock()
+        self._results: OrderedDict[tuple[str, date], Briefing] = OrderedDict()
+        # Weak: a strong reference would keep hundreds of MB of the previous index alive after a reload.
+        self._index_ref: weakref.ref[VectorIndex] | None = None
+
+    def get(self, period: str, anchor: date | None = None, limit: int = DEFAULT_LIMIT) -> Briefing:
+        """The briefing of ``period`` ending on ``anchor`` (default: the latest day) with its top ``limit`` issues."""
+        index = self._cache.get_index()  # before taking our lock: this one waits on the vector cache's own locks
+        if index is None:
+            return _dated("unavailable", period, anchor)
+        partition = index.partition(self._settings.gemini_embedding_dim)
+        anchor = _resolve_anchor(partition, anchor, self._today())
+        if anchor is None:
+            return _dated("empty", period, None)
+        with self._lock:
+            if self._index_ref is None or self._index_ref() is not index:
+                self._results.clear()
+                self._index_ref = weakref.ref(index)
+            briefing = self._results.get((period, anchor))
+            if briefing is None:
+                briefing = _compute(partition, self._db_path, self._settings, period, anchor)
+                self._results[(period, anchor)] = briefing
+                if len(self._results) > MAX_CACHED_BRIEFINGS:
+                    self._results.popitem(last=False)
+            else:
+                self._results.move_to_end((period, anchor))
+        return replace(briefing, issues=briefing.issues[:limit])
+
+    def find_issue(self, period: str, anchor: date | None, key: str) -> BriefingIssue | None:
+        """The issue with ``key`` in the current briefing, None when there is none (any more)."""
+        issues = self.get(period, anchor, MAX_LIMIT).issues
+        return next((issue for issue in issues if issue.key == key), None)

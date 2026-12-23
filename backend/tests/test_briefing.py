@@ -1,4 +1,4 @@
-"""F1-3 trend briefing: issue clustering rules (no Gemini call, no embedding call).
+"""F1-3 trend briefing: issue clustering rules and the briefing computed from a DB (no Gemini, no embedding call).
 
 The rule tests feed hand-made similarity matrices, so a boundary value is compared exactly as written. The document
 values around the thresholds are neighbouring float16 numbers (the storage type of the embeddings): 0.83984375 /
@@ -7,24 +7,35 @@ values around the thresholds are neighbouring float16 numbers (the storage type 
 
 from __future__ import annotations
 
+import gc
 import math
 import random
-from datetime import date
+import weakref
+import threading
+from typing import Any
+from pathlib import Path
+from datetime import date, timedelta
 
 import numpy as np
 import pytest
 
+from app.rag import briefing as briefing_module
 from app.rag.briefing import (
+    MAX_LIMIT,
     MIN_SOURCES,
     ISSUE_SIMILARITY,
     MAX_CANDIDATE_ISSUES,
     SAME_SOURCE_SIMILARITY,
+    Briefing,
+    BriefingService,
     issue_key,
     window_for,
     fold_similar,
+    build_briefing,
     cluster_issues,
     pick_documents,
 )
+from tests.briefing_corpus import TODAY, CountingCache, BriefingCorpus
 
 BELOW_ISSUE, ABOVE_ISSUE = 0.83984375, 0.84033203125
 BELOW_SAME, ABOVE_SAME = 0.89990234375, 0.900390625
@@ -282,3 +293,304 @@ def test_issue_key_ignores_order_and_is_stable() -> None:  # B8
     assert issue_key(ids) == issue_key(reversed(ids)) == "8db2a2629494"  # value of the plan's reference output
     assert issue_key(ids[:-1]) != issue_key(ids)
     assert issue_key(np.array([2, 10])) == issue_key([10, 2])
+
+
+# ----------------------------------------------------------------------------------------------
+# B9-B12: briefing from a DB
+# ----------------------------------------------------------------------------------------------
+
+
+def _build(corpus: BriefingCorpus, period: str = "daily", anchor: date | None = None, **kwargs: Any) -> Briefing:
+    kwargs.setdefault("today", TODAY)
+    return build_briefing(corpus.cache(), corpus.db_path, corpus.settings, period=period, anchor=anchor, **kwargs)
+
+
+def _doc_ids(briefing: Briefing) -> list[list[int]]:
+    return [[doc.id for doc in issue.docs] for issue in briefing.issues]
+
+
+def test_default_anchor_is_the_latest_embedded_day_and_daily_covers_the_day_before(tmp_path: Path) -> None:  # B9
+    corpus = BriefingCorpus(tmp_path)
+    yesterday = corpus.issue(0, days=-1)
+    corpus.issue(1, days=-2)  # outside the daily window
+    corpus.add(2, "early_bird")  # the only document of the anchor day
+    corpus.add(3, "no_vector", days=1, embed=False)
+    briefing = _build(corpus)
+    assert briefing.status == "ok"
+    assert (briefing.period, briefing.date, briefing.date_from, briefing.date_to) == (
+        "daily", "2026-12-23", "2026-12-22", "2026-12-23",
+    )
+    assert briefing.doc_count == briefing.eligible_count == 4
+    assert briefing.truncated is False
+    assert _doc_ids(briefing) == [yesterday]
+    assert len(_build(corpus, "weekly").issues) == 2
+
+
+def test_documents_dated_in_the_future_do_not_move_the_anchor(tmp_path: Path) -> None:  # B9
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    corpus.issue(1, days=2)
+    assert _build(corpus).date == "2026-12-23"
+    corpus.add(2, "ahead_of_utc", days=1)  # tomorrow is allowed: sources ahead of UTC
+    assert _build(corpus).date == "2026-12-24"
+    # Without `today` the bound is the UTC clock: a corpus entirely in the far future has no anchor.
+    corpus.execute("UPDATE contents SET published_date = '2999-01-01'")
+    assert _build(corpus, today=None).status == "empty"
+
+
+def test_explicit_anchor_selects_its_own_window(tmp_path: Path) -> None:  # B9
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    old = corpus.issue(1, days=-5)
+    briefing = _build(corpus, anchor=TODAY - timedelta(days=5))
+    assert (briefing.date, briefing.date_from, briefing.date_to) == ("2026-12-18", "2026-12-17", "2026-12-18")
+    assert _doc_ids(briefing) == [old]
+
+
+def test_empty_and_unavailable(tmp_path: Path) -> None:  # B10
+    corpus = BriefingCorpus(tmp_path)
+    assert _build(corpus) == Briefing("empty", "daily")  # no embedding at all
+    corpus.add(0, "a", embed=False)
+    assert _build(corpus) == Briefing("empty", "daily")
+
+    corpus.issue(0, sources=2)
+    briefing = _build(corpus)
+    assert (briefing.status, briefing.doc_count, briefing.issues) == ("empty", 2, ())
+    assert briefing.date == "2026-12-23"
+
+    quiet = _build(corpus, anchor=date(2026, 11, 1))  # no document in the window
+    assert (quiet.status, quiet.doc_count, quiet.date, quiet.date_from) == ("empty", 0, "2026-11-01", "2026-10-31")
+
+    cache = corpus.cache(force_none=True)
+    unavailable = build_briefing(cache, corpus.db_path, corpus.settings, period="daily", today=TODAY)
+    assert unavailable == Briefing("unavailable", "daily")
+    assert cache.get_index_calls == 1
+
+
+def test_oversized_window_keeps_the_latest_documents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B11
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(1)  # the smallest ids, but the latest day
+    corpus.issue(0, sources=4, days=-1)
+    corpus.issue(2, days=-1)
+    monkeypatch.setattr(briefing_module, "MAX_WINDOW_DOCS", 10)
+    full = _build(corpus)
+    assert (full.truncated, full.doc_count, len(full.issues)) == (False, 10, 3)
+    # The day before gives up its smallest ids first: topic 0 keeps only two of its four documents.
+    monkeypatch.setattr(briefing_module, "MAX_WINDOW_DOCS", 8)
+    cut = _build(corpus)
+    assert (cut.truncated, cut.doc_count, cut.eligible_count) == (True, 10, 8)
+    assert _doc_ids(cut) == [[1, 2, 3], [8, 9, 10]]
+
+
+def test_missing_rows_and_short_texts_are_left_out(tmp_path: Path) -> None:  # B12
+    corpus = BriefingCorpus(tmp_path)
+    ids = corpus.issue(0, sources=3)
+    exact = corpus.add(0, "exact", text="가" * 40)
+    corpus.add(0, "short", text="가" * 39)
+    corpus.add(0, "links_only", text="https://t.co/abcdefghijklmnopqrstuvwxyz0123456789 @someone 짧은 글입니다")
+    corpus.add(0, "late_text", text=" " * 600 + "가" * 100)  # only the first 600 characters count
+    briefing = _build(corpus)
+    assert (briefing.doc_count, briefing.eligible_count) == (7, 4)
+    assert briefing.issues[0].doc_count == 4
+    assert {doc.id for doc in briefing.issues[0].docs} <= {*ids, exact}
+
+    # The index was loaded before a document disappeared from the DB.
+    cache = corpus.cache()
+    index = cache.get_index()
+    corpus.execute("DELETE FROM contents WHERE id = ?", (ids[0],))
+
+    class _OldIndex(CountingCache):
+        def get_index(self):  # type: ignore[override]
+            return index
+
+    stale = build_briefing(_OldIndex(corpus.db_path), corpus.db_path, corpus.settings, period="daily", today=TODAY)
+    assert (stale.doc_count, stale.issues[0].doc_count) == (6, 3)
+    assert ids[0] not in _doc_ids(stale)[0]
+
+
+# ----------------------------------------------------------------------------------------------
+# B13: the per-index result cache
+# ----------------------------------------------------------------------------------------------
+
+
+def _count_row_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    reads: list[int] = []
+    original = briefing_module.db_session
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs.get("read_only") is True
+        reads.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(briefing_module, "db_session", counting)
+    return reads
+
+
+def _service(corpus: BriefingCorpus, cache: CountingCache | None = None) -> BriefingService:
+    return BriefingService(cache or corpus.cache(), corpus.db_path, corpus.settings, today_fn=lambda: TODAY)
+
+
+def test_service_computes_once_per_index_period_and_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B13
+    corpus = BriefingCorpus(tmp_path)
+    for topic in range(5):
+        corpus.issue(topic, sources=3 + topic)
+    corpus.add(9, "day_before", days=-1)
+    reads = _count_row_reads(monkeypatch)
+    cache = corpus.cache()
+    service = _service(corpus, cache)
+    first = service.get("daily")
+    assert len(first.issues) == 5 and len(reads) == 1
+    assert service.get("daily") == first
+    assert service.get("daily", TODAY) == first  # the resolved day is the cache key
+    top = service.get("daily", limit=3)
+    assert top.issues == first.issues[:3]
+    assert (top.status, top.doc_count) == ("ok", first.doc_count)
+    assert len(reads) == 1
+    assert service.get("weekly").period == "weekly"
+    assert service.get("daily", TODAY - timedelta(days=1)).date == "2026-12-22"
+    assert len(reads) == 3
+
+    corpus.issue(6, sources=9)  # a committed write gives a new index
+    assert service.get("daily").issues[0].source_count == 9
+    cache.invalidate()
+    service.get("daily")
+    assert len(reads) == 5
+
+
+def test_service_keeps_no_strong_reference_to_the_index(tmp_path: Path) -> None:  # B13
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    cache = corpus.cache()
+    service = _service(corpus, cache)
+    assert service.get("daily").status == "ok"
+    index = cache.get_index()
+    assert index is not None
+    index_ref, partition_ref = weakref.ref(index), weakref.ref(next(iter(index.partitions.values())))
+    del index
+    cache.invalidate()
+    gc.collect()
+    assert index_ref() is None and partition_ref() is None
+    assert service.get("daily").status == "ok"
+
+
+def test_service_does_not_cache_unavailable(tmp_path: Path) -> None:  # B13
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    cache = corpus.cache(force_none=True)
+    service = _service(corpus, cache)
+    assert service.get("daily") == Briefing("unavailable", "daily")
+    cache.force_none = False
+    assert service.get("daily").status == "ok"
+
+
+def test_service_cache_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B13 (any ?date= is accepted)
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    reads = _count_row_reads(monkeypatch)
+    service = _service(corpus)
+    service.get("daily")
+    for days in range(1, briefing_module.MAX_CACHED_BRIEFINGS + 5):
+        service.get("daily")  # recently used: stays
+        service.get("daily", TODAY - timedelta(days=days))
+    computed = len(reads)
+    service.get("daily")
+    assert len(reads) == computed
+    assert len(service._results) == briefing_module.MAX_CACHED_BRIEFINGS
+
+
+def test_concurrent_requests_compute_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B13
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    reads = _count_row_reads(monkeypatch)
+    service = _service(corpus)
+    barrier, results = threading.Barrier(6), []
+
+    def run() -> None:
+        barrier.wait()
+        results.append(service.get("daily"))
+
+    threads = [threading.Thread(target=run) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert len(results) == 6 and all(result == results[0] for result in results)
+    assert len(reads) == 1
+
+
+# ----------------------------------------------------------------------------------------------
+# B14: order and fields
+# ----------------------------------------------------------------------------------------------
+
+
+def test_rank_fields_and_find_issue(tmp_path: Path) -> None:  # B14
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0, sources=3)
+    wide = corpus.issue(1, sources=4, days=-1)
+    seed_title = "마이크론 1분기 실적 발표"
+    corpus.execute("UPDATE contents SET title = ? WHERE id = ?", (seed_title, wide[0]))
+    news = corpus.add(1, "etnews", source_type="news", days=0)
+    telegram = [corpus.add(1, "bumgore", source_type="telegram", days=-1) for _ in range(2)]
+    service = _service(corpus)
+    briefing = service.get("daily", limit=MAX_LIMIT)
+    assert [issue.rank for issue in briefing.issues] == [1, 2]
+    first, second = briefing.issues
+    assert (first.source_count, first.doc_count) == (6, 7)
+    assert list(first.type_counts.items()) == [("news", 1), ("twitter", 4), ("telegram", 2)]
+    assert (first.title, first.first_date, first.last_date) == (seed_title, "2026-12-22", "2026-12-23")
+    assert [doc.id for doc in first.docs] == [news, *wide[:3], *telegram]
+    assert [doc.number for doc in first.docs] == [1, 2, 3, 4, 5, 6]
+    assert first.key == issue_key(doc.id for doc in first.docs)
+    for doc in first.docs:
+        assert doc.score == round(doc.score, 4) <= 1.0
+    assert first.docs[1].score > 0.999 and first.docs[0].score == pytest.approx(0.88, abs=0.002)
+    doc = first.docs[0]
+    assert (doc.source_type, doc.source, doc.source_label, doc.published_date, doc.published_at, doc.url) == (
+        "news", "etnews", "etnews label", "2026-12-23", "2026-12-23T01:02:03+00:00", "https://example.com/7",
+    )
+    assert (second.source_count, second.type_counts) == (3, {"twitter": 3})
+
+    assert service.find_issue("daily", None, second.key) == second
+    assert service.find_issue("daily", TODAY, first.key) == first
+    assert service.find_issue("daily", None, "0" * 12) is None
+
+
+def test_ties_rank_by_type_count_then_documents_then_seed_id(tmp_path: Path) -> None:  # B14
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    corpus.issue(1)
+    corpus.add(1, "x1_0", closeness=0.95)  # fourth document, no fourth source
+    corpus.add(2, "a"), corpus.add(2, "b"), corpus.add(2, "c", source_type="news")
+    corpus.issue(3)
+    briefing = _build(corpus)
+    assert [(issue.source_count, len(issue.type_counts), issue.doc_count) for issue in briefing.issues] == [
+        (3, 2, 3), (3, 1, 4), (3, 1, 3), (3, 1, 3),
+    ]
+    assert _doc_ids(briefing)[2:] == [[1, 2, 3], [11, 12, 13]]
+
+
+def test_score_is_clamped_to_one(tmp_path: Path) -> None:  # B14
+    corpus = BriefingCorpus(tmp_path)
+    ids = corpus.issue(0)
+    # float16 rounding can leave a stored vector slightly longer than 1.
+    corpus.execute(
+        "UPDATE content_embeddings SET embedding = ? WHERE content_id = ?",
+        ((np.eye(1, 128, 0, dtype=np.float16)[0] * np.float16(1.001)).tobytes(), ids[0]),
+    )
+    assert {doc.id: doc.score for doc in _build(corpus).issues[0].docs}[ids[0]] == 1.0
+
+
+def test_look_alike_issue_is_folded_and_ranks_stay_consecutive(tmp_path: Path) -> None:  # B14
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0, sources=5, closeness=0.845)
+    corpus.issue(1, sources=4)
+    corpus.issue(2, sources=3)
+    # Centroid of topic 1 turned to within 0.93 of topic 0 while the documents stay below 0.84 to it.
+    for k, doc_id in enumerate(range(6, 10)):
+        vector = np.zeros(128, dtype=np.float16)
+        vector[0], vector[1], vector[100 + k] = 0.91, 0.1414, 0.39
+        corpus.execute(
+            "UPDATE content_embeddings SET embedding = ? WHERE content_id = ?", (vector.tobytes(), doc_id)
+        )
+    briefing = _build(corpus)
+    assert [(issue.rank, issue.source_count) for issue in briefing.issues] == [(1, 5), (2, 3)]
