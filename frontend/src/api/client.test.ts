@@ -5,9 +5,11 @@ import {
   ApiError,
   buildApiUrl,
   buildHeaders,
+  fetchBriefing,
   fetchContentDetail,
   getStoredToken,
   isAbortError,
+  requestBriefingSummary,
   resolveApiBase,
   searchContents,
   setStoredToken,
@@ -373,5 +375,31 @@ describe('streamRagAnswer', () => {
     controller.abort();
     const error = await promise.catch((e: unknown) => e);
     expect(isAbortError(error)).toBe(true);
+  });
+});
+
+describe('trend briefing endpoints (F1-3)', () => {
+  it('F2: fetchBriefing sends the period, and the date only when given', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ status: 'empty' })));
+    const { signal } = new AbortController();
+    await fetchBriefing('weekly', signal);
+    await fetchBriefing('daily', undefined, '2026-12-22');
+    await fetchBriefing('daily', undefined, null);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/v1/briefing?period=weekly',
+      '/api/v1/briefing?period=daily&date=2026-12-22',
+      '/api/v1/briefing?period=daily',
+    ]);
+    expect(fetchMock.mock.calls[0]![1]).toMatchObject({ method: 'GET', signal });
+  });
+
+  it('F2: requestBriefingSummary posts period, date and key', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ status: 'stale' })));
+    const { signal } = new AbortController();
+    await requestBriefingSummary({ period: 'daily', date: '2026-12-23', key: 'ad23fd482fa5' }, signal);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('/api/v1/briefing/summary');
+    expect(init).toMatchObject({ method: 'POST', signal });
+    expect(JSON.parse(String(init!.body))).toEqual({ period: 'daily', date: '2026-12-23', key: 'ad23fd482fa5' });
   });
 });
