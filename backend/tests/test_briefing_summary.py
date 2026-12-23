@@ -239,10 +239,11 @@ def test_cache_keeps_the_most_recently_used_summaries(tmp_path: Path) -> None:  
 
 def test_prompt_rules_and_their_version_in_the_cache_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B22
     rules = SUMMARY_SYSTEM.split("\n규칙:\n")[1].splitlines()
-    assert [rule.split(".")[0] for rule in rules] == [str(n) for n in range(1, 9)]
-    for rule, words in zip(
-        rules, ("인과", "정도를 나타내는", "근거 문서 번호", "되풀이", "반어", "본문을 따르세요", "단서", "URL"), strict=True
-    ):
+    assert [rule.split(".")[0] for rule in rules] == [str(n) for n in range(1, 11)]
+    topics = (
+        "인과", "정도를 나타내는", "근거 문서 번호", "되풀이", "반어", "본문을 따르세요", "단서", "누가 말했는지", "결론을 그대로", "URL",
+    )
+    for rule, words in zip(rules, topics, strict=True):
         assert words in rule
     assert briefing_summary.PROMPT_VERSION == "v2"
 
