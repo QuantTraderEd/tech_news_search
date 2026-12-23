@@ -6,10 +6,10 @@ import hmac
 import json
 import asyncio
 import datetime as dt
-from typing import Literal, Iterator
+from typing import Literal, Iterator, Annotated
 from dataclasses import asdict
 
-from fastapi import Query, Header, Depends, Request, APIRouter, HTTPException, status
+from fastapi import Path, Query, Header, Depends, Request, APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -35,6 +35,14 @@ from app.rag.similar import find_similar
 from app.rag.followup import ConversationError, validate_conversation
 from app.search.repository import SearchFilters, SearchRepository
 from app.ingestion.sync_service import SyncService
+
+# Integers outside SQLite's signed 64-bit INTEGER raise OverflowError when bound, so they are rejected with 422 here.
+_SQLITE_INT_MIN = -(2**63)
+_SQLITE_INT_MAX = 2**63 - 1
+_MAX_PAGE_SIZE = 100
+_MAX_PAGE = _SQLITE_INT_MAX // _MAX_PAGE_SIZE  # keeps OFFSET = (page - 1) * size inside SQLite INTEGER
+# No ge=1: an in-range id that does not exist (0 and negatives included) stays a 404.
+ContentId = Annotated[int, Path(ge=_SQLITE_INT_MIN, le=_SQLITE_INT_MAX)]
 
 router = APIRouter(prefix="/api/v1", tags=["search"])
 
@@ -153,8 +161,8 @@ async def search_contents(
         default=None,
         description="Sort order: relevance | latest | oldest | views | forwards (views/forwards apply to Telegram-only scope)",
     ),
-    page: int = Query(default=1, ge=1),
-    size: int = Query(default=20, ge=1, le=100),
+    page: int = Query(default=1, ge=1, le=_MAX_PAGE),
+    size: int = Query(default=20, ge=1, le=_MAX_PAGE_SIZE),
     repo: SearchRepository = Depends(_get_repository),
 ) -> SearchResponse:
     """Search across News, X(Twitter), and Telegram with 2-tier source filters and facet counts."""
@@ -191,7 +199,7 @@ async def search_contents(
     dependencies=[Depends(verify_app_access)],
 )
 async def get_content_detail(
-    content_id: int,
+    content_id: ContentId,
     repo: SearchRepository = Depends(_get_repository),
 ) -> ContentDetail:
     """Fetch full normalized content detail for a News, X, or Telegram item."""
@@ -210,7 +218,7 @@ async def get_content_detail(
     dependencies=[Depends(verify_app_access)],
 )
 async def get_similar_contents(
-    content_id: int,
+    content_id: ContentId,
     request: Request,
     limit: int = Query(6, ge=1, le=10),
     cross_source: bool = Query(True),
