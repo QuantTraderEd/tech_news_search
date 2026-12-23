@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from types import SimpleNamespace
+from typing import Any, Iterator
 from pathlib import Path
+from contextlib import contextmanager
 from dataclasses import replace
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -433,6 +437,115 @@ def test_hybrid_retriever_semantic_plus_fts_and_filters(tmp_path: Path) -> None:
     assert len(dram_docs) == 1
     assert dram_docs[0].source == "bumgore"
     assert dram_docs[0].url == "https://t.me/bumgore/55036"
+
+
+_FTS_PLAN_FILTER_CASES: dict[str, dict[str, Any]] = {
+    "no filter": {},
+    "one source type": {"source_type": "telegram"},
+    "one source type + dates": {"source_type": "telegram", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "dates": {"date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one medium": {"media": "thelec"},
+    "one X account": {"twitter_user": "artificialanlys"},
+    "one channel": {"telegram_channel": "bumgore"},
+    "one medium + dates": {"media": "thelec", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one X account + dates": {"twitter_user": "artificialanlys", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one channel + dates": {"telegram_channel": "bumgore", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one channel + date_from": {"telegram_channel": "bumgore", "date_from": "2026-10-01"},
+    "one channel + date_to": {"telegram_channel": "bumgore", "date_to": "2026-12-22"},
+    "two channels + dates": {
+        "telegram_channel": "bumgore,d_ticker",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+    },
+    "channel and medium + dates": {
+        "telegram_channel": "bumgore",
+        "media": "thelec",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+    },
+    "one medium + category + dates": {
+        "media": "thelec",
+        "category": "배터리",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+    },
+    "one channel + dates + has_summary": {
+        "telegram_channel": "bumgore",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+        "has_summary": True,
+    },
+}
+
+
+def _fts_candidate_plans(
+    cfg, monkeypatch: pytest.MonkeyPatch, question: str, filter_kwargs: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """Run ``retrieve()`` and return (sql, first query plan step) of every keyword candidate statement it executed."""
+    recorded: list[tuple[str, str]] = []
+
+    class _Recording(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            if "ORDER BY bm25(" in sql:
+                plan = super().execute("EXPLAIN QUERY PLAN " + sql, parameters).fetchone()
+                recorded.append((sql, plan["detail"]))
+            return super().execute(sql, parameters)
+
+    @contextmanager
+    def _recording_session(*_args: Any, **_kwargs: Any) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(cfg.db_path, factory=_Recording)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    monkeypatch.setattr("app.rag.retriever.db_session", _recording_session)
+    # No API key: the embedder is not configured, so retrieve() answers from the keyword candidates alone.
+    retriever = HybridRetriever(settings=cfg, embedder=GeminiEmbedder(settings=cfg))
+    retriever.retrieve(question, filters=SearchFilters(**filter_kwargs))
+    return recorded
+
+
+@pytest.mark.parametrize(("question", "fts_table"), [("HBM", "contents_fts"), ("AI", "contents_fts_word")])
+@pytest.mark.parametrize("filter_kwargs", _FTS_PLAN_FILTER_CASES.values(), ids=_FTS_PLAN_FILTER_CASES.keys())
+def test_fts_candidate_statements_scan_the_fts_table_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str, fts_table: str, filter_kwargs: dict[str, Any]
+) -> None:
+    """The keyword candidate query drives from the FTS table under each filter combination listed above.
+
+    With ``contents`` as the outer loop SQLite re-runs the MATCH once per row of the filtered source and period; a
+    plain JOIN is planned that way for exactly one outlet / account / channel plus a date bound. These terms get no
+    dictionary guard clause; the guarded statements are covered by the next test.
+    """
+    cfg = _seed_rag_db(tmp_path)
+    plans = _fts_candidate_plans(cfg, monkeypatch, question, filter_kwargs)
+
+    assert len(plans) == 1
+    assert plans[0][1].startswith(f"SCAN {fts_table} VIRTUAL TABLE"), plans[0][1]
+
+
+@pytest.mark.parametrize("case", ["one channel + dates", "one medium + category + dates"])
+def test_guarded_fts_candidate_statements_scan_the_fts_table_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Same plan when a dictionary guard (whole-word / excluded forms) adds its own FTS subquery to the statement.
+
+    "Intel" expands to a whole-word trigram term (Intel) and a short term with excluded forms (인텔, not 인텔리전스),
+    so both statements run and both are guarded.
+    """
+    cfg = _seed_rag_db(tmp_path)
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        # The guards are built from the tokens present in the index; without these they collapse to a constant.
+        conn.execute("UPDATE contents SET clean_content = clean_content || ' Intel 인텔' WHERE source = 'bumgore'")
+    plans = _fts_candidate_plans(cfg, monkeypatch, "Intel", _FTS_PLAN_FILTER_CASES[case])
+
+    assert len(plans) == 2
+    (trigram_sql, trigram_step), (word_sql, word_step) = plans
+    assert "c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)" in trigram_sql
+    assert "c.id NOT IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)" in word_sql
+    assert trigram_step.startswith("SCAN contents_fts VIRTUAL TABLE"), (trigram_step, word_step)
+    assert word_step.startswith("SCAN contents_fts_word VIRTUAL TABLE"), (trigram_step, word_step)
 
 
 def test_rag_service_citation_parsing_and_strict_db_url_integrity(tmp_path: Path) -> None:
