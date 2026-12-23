@@ -246,6 +246,7 @@ class FollowupLog:
 # I5-10: caps on the filter fields of the request summary line (the API puts no length limit on filter strings).
 FILTER_LOG_MAX_ITEMS = 10  # values shown per list field, the rest becomes `+K`
 FILTER_LOG_ITEM_CHARS = 40  # characters shown per value
+FILTER_LOG_SCAN_CHARS = FILTER_LOG_ITEM_CHARS * 8  # characters examined per value
 
 
 def _filter_log_token(value: str) -> str:
@@ -254,9 +255,12 @@ def _filter_log_token(value: str) -> str:
     Unprintable covers control and format (bidi, zero-width) characters and lone surrogates, which UTF-8 log output
     cannot encode.
     """
-    spaced = "".join(" " if ch.isspace() or not ch.isprintable() else ch for ch in value)
+    head = value[:FILTER_LOG_SCAN_CHARS]  # the API has no length limit: never scan the whole value
+    spaced = "".join(" " if ch.isspace() or not ch.isprintable() else ch for ch in head)
     token = re.sub(" +", "_", spaced)
-    return token if len(token) <= FILTER_LOG_ITEM_CHARS else token[:FILTER_LOG_ITEM_CHARS] + "…"
+    if len(token) <= FILTER_LOG_ITEM_CHARS and len(value) == len(head):
+        return token
+    return token[:FILTER_LOG_ITEM_CHARS] + "…"
 
 
 def render_filter_fields(filters: SearchFilters | None) -> str:

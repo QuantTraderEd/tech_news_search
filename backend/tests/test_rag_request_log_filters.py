@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.test_rag import _seed_rag_db, _topic_embed_fn
-from app.rag.service import RagService, render_filter_fields
+from app.rag.service import FILTER_LOG_SCAN_CHARS, RagService, render_filter_fields
 from app.rag.embedder import GeminiEmbedder
 from app.search.repository import SearchFilters
 from tests.test_rag_followup import TURN1, DRAM_Q, LEDGER, _conv, _events, _service, _summaries
@@ -58,6 +58,26 @@ def test_long_lists_and_tokens_are_capped() -> None:
         date_from="9" * 99, date_to="9" * 99, has_summary=True,
     )
     assert len(render_filter_fields(worst)) < 2500
+
+
+def test_exactly_ten_items_have_no_rest_marker() -> None:
+    users = [f"user{i:02d}" for i in range(11)]
+    assert render_filter_fields(SearchFilters(twitter_user=",".join(users[:10]))) == (
+        " filters=1 twitter_user=" + ",".join(users[:10])
+    )
+    assert render_filter_fields(SearchFilters(twitter_user=",".join(users))) == (
+        " filters=1 twitter_user=" + ",".join(users[:10]) + ",+1"
+    )
+
+
+def test_long_values_are_scanned_only_at_the_head() -> None:
+    assert render_filter_fields(SearchFilters(media="a" * 5_000_000)) == " filters=1 media=" + "a" * 40 + "…"
+    # a run of spaces that reaches past the scanned head: the rest is dropped and marked, not read
+    past = "ab" + " " * FILTER_LOG_SCAN_CHARS + "cd"
+    assert render_filter_fields(SearchFilters(media=past)) == " filters=1 media=ab_…"
+    # a value of exactly the scanned length is still read whole
+    whole = "ab" + " " * (FILTER_LOG_SCAN_CHARS - 4) + "cd"
+    assert render_filter_fields(SearchFilters(media=whole)) == " filters=1 media=ab_cd"
 
 
 def test_hostile_values_stay_one_token_each() -> None:

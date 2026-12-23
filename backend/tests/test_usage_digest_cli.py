@@ -266,6 +266,21 @@ def test_parser_reads_the_apps_real_log_line_with_filters(caplog: pytest.LogCapt
     assert event.filters == "media=x_status=error_turn=9_question='가짜' telegram_channel=a,turn=7,b"
 
 
+def test_digest_reads_every_filter_field_the_app_writes(caplog: pytest.LogCaptureFixture) -> None:
+    """Fails when the app's filter names and the digest's reader drift apart."""
+    every = SearchFilters(
+        source_type="news", media="etnews", twitter_user="a", telegram_channel="b", category="반도체",
+        date_from="2026-12-01", date_to="2026-12-23", has_summary=True,
+    )
+    log = RagRequestLog(mode="json", question="모든 필터 질문", started=0.0, status="ok", filters=every)
+    event = cli.parse_question_entry({"timestamp": _ts("2026-03-18 10:00"), "textPayload": _real_log_text(log, caplog)})
+    assert event is not None
+    assert event.filters == (
+        "source_type=news media=etnews twitter_user=a telegram_channel=b category=반도체 "
+        "date_from=2026-12-01 date_to=2026-12-23 has_summary=True"
+    )
+
+
 def test_filters_are_read_only_right_after_max_output_tokens() -> None:
     def fields(text: str) -> dict[str, str]:
         parsed = cli.parse_question_text(text)
