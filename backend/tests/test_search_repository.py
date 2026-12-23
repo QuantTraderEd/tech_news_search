@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import json
 import time
+import sqlite3
 import threading
 from typing import Any, Iterator
 from pathlib import Path
@@ -910,3 +911,57 @@ def test_telegram_engagement_sort_scope_fallback_and_implied_telegram_scope(tmp_
     dup_tg_fwd = repo.search(SearchFilters(source_type="TELEGRAM,telegram", sort="forwards"))
     assert dup_tg_fwd["query"]["sort"] == "forwards"
     assert [i["metadata"]["forwards"] for i in dup_tg_fwd["items"]] == [800, 101, 54]
+
+
+_SOURCE_FILTER_CASES: list[dict[str, Any]] = [
+    {"source_type": "telegram"},
+    {"source_type": "news"},
+    {"source_type": "twitter"},
+    {"telegram_channel": "bumgore"},
+    {"source_type": "telegram", "sort": "views"},
+    {"source_type": "news,twitter"},
+    {},
+]
+
+
+@pytest.mark.parametrize(("q", "fts_table"), [("AI", "contents_fts_word"), ("HBM", "contents_fts")])
+@pytest.mark.parametrize("filter_kwargs", _SOURCE_FILTER_CASES)
+def test_fts_statements_scan_the_fts_table_first_under_source_filters(
+    tmp_path: Path, q: str, fts_table: str, filter_kwargs: dict[str, Any]
+) -> None:
+    """COUNT, facet and item statements must all drive from the FTS table, whatever the source filter is.
+
+    With ``contents`` as the outer loop SQLite re-runs the MATCH once per row of the filtered source type.
+    """
+    seeded = _seed_search_db(tmp_path)
+    recorded: list[tuple[str, list[Any]]] = []
+
+    class _Recording(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            recorded.append((sql, list(parameters)))
+            return super().execute(sql, parameters)
+
+    @contextmanager
+    def _session() -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(seeded.db_path, factory=_Recording)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    repo = SearchRepository(seeded.settings, seeded.db_path, session_factory=_session)
+    result = repo.search(SearchFilters(q=q, **filter_kwargs))
+
+    fts_statements = [
+        (sql, params) for sql, params in recorded if f"FROM {fts_table} " in sql and "JOIN contents c" in sql
+    ]
+    assert len(fts_statements) == 3  # COUNT, facets, items
+    with db_session(seeded.db_path, settings=seeded.settings, read_only=True) as conn:
+        for sql, params in fts_statements:
+            first_step = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchone()["detail"]
+            assert first_step.startswith(f"SCAN {fts_table} VIRTUAL TABLE"), (first_step, sql)
+
+    source_type = filter_kwargs.get("source_type")
+    if source_type in ("news", "twitter", "telegram"):
+        assert result["total"] == result["facets"][source_type]
