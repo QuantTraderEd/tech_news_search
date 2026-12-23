@@ -645,7 +645,7 @@ def test_integers_outside_sqlite_range_are_rejected_with_422(tmp_path: Path) -> 
     int64_max = 2**63 - 1
     with TestClient(app) as client:
         # In range but absent: still 404.
-        for content_id in (int64_max, 0, -1):
+        for content_id in (int64_max, 0, -1, -(2**63)):
             assert client.get(f"/api/v1/contents/{content_id}").status_code == 404
             assert client.get(f"/api/v1/contents/{content_id}/similar").status_code == 404
 
