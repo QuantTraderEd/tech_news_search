@@ -895,6 +895,8 @@ class SearchRepository:
             # CROSS JOIN keeps the FTS table as the outer loop: SQLite never reorders the tables of a CROSS JOIN. With a
             # plain JOIN and a single source type, the COUNT(*) below is planned with idx_contents_type_source_date as
             # the outer loop, which re-runs the MATCH once per row of that source type (seconds to over a minute).
+            # The item query below got the same bad plan when filtered to exactly one source (media outlet, X account or
+            # Telegram channel) plus a date range.
             if mode == "trigram":
                 from_sql = "FROM contents_fts CROSS JOIN contents c ON c.id = contents_fts.rowid"
                 # query_clauses: whole-word guards narrowing the substring MATCH (empty for most queries).
