@@ -29,6 +29,8 @@ const card = (rank: number) => screen.getAllByRole('article')[rank - 1]!;
 const tab = (name: string) => screen.getByRole('tab', { name });
 const skeletons = (container: HTMLElement) => container.querySelectorAll('.skeleton').length;
 
+const SUMMARY_NOTE = 'AI가 대표 글을 요약한 내용이라 틀릴 수 있습니다. 번호를 눌러 원문을 확인하세요.';
+
 const issue = makeIssue(2, {
   title: '엔비디아 협력사 이비덴, 2035년까지 물량 마감',
   docs: [
@@ -50,7 +52,10 @@ describe('BriefingView', () => {
     expect(second.getByText('출처 7곳 · 글 8건')).toBeTruthy();
     expect(second.getByText('X 6건')).toBeTruthy();
     expect(second.getByText('텔레그램 2건')).toBeTruthy();
-    expect(second.getByText('뉴스 없음')).toBeTruthy();
+    // A type without documents is left out: "none" would claim nobody covered it, which the grouping cannot know.
+    expect(second.queryByText(/뉴스 \d|없음/)).toBeNull();
+    expect(second.getByText('텔레그램 2건').parentElement!.textContent).toBe('✈️텔레그램 2건'); // same glyph as SourceBadge
+    expect(container.textContent).not.toMatch(/📰|📊/u);
     for (const doc of issue.docs) expect(second.getByText(doc.title)).toBeTruthy();
     expect(second.getByText('✈️ 딘스티커')).toBeTruthy();
     expect(container.textContent).not.toContain('0.85');
@@ -61,6 +66,7 @@ describe('BriefingView', () => {
     const first = () => within(card(1));
     expect(container.querySelector('article [aria-busy="true"]')).toBeTruthy();
     expect(skeletons(container)).toBe(2);
+    expect(screen.queryByText(SUMMARY_NOTE)).toBeNull();
 
     await api.summaryFor(issue.key).respond(
       makeSummary(issue.key, {
@@ -76,6 +82,7 @@ describe('BriefingView', () => {
     expect(first().getByText('텔레그램 시각')).toBeTruthy();
     expect(first().queryByText('뉴스 보도')).toBeNull();
     expect(skeletons(container)).toBe(0);
+    expect(first().getByText(SUMMARY_NOTE).parentElement!.lastElementChild!.textContent).toBe(SUMMARY_NOTE);
 
     const badge = first().getByRole('button', { name: '근거 문서 2번으로 이동' });
     expect(badge.getAttribute('title')).toContain('이비덴 증설 계획');
@@ -167,6 +174,7 @@ describe('BriefingView', () => {
     await api.summaryFor(issueKey(2)).respond(makeNoSummary(issueKey(2), 'disabled'));
     expect(within(card(1)).getByText('요약을 만들지 못했습니다.')).toBeTruthy();
     expect(within(card(1)).getByText('이슈 1 대표 글 1')).toBeTruthy();
+    expect(screen.queryByText(SUMMARY_NOTE)).toBeNull();
     expect(within(card(2)).queryByText('AI 요약')).toBeNull();
     expect(card(2).querySelector('.skeleton')).toBeNull();
 

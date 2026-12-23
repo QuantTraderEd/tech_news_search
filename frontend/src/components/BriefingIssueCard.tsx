@@ -1,5 +1,5 @@
-import { MessageCircleQuestion, RotateCcw, Sparkles } from 'lucide-react';
-import { memo, useCallback } from 'react';
+import { MessageCircleQuestion, Newspaper, RotateCcw, Sparkles } from 'lucide-react';
+import { memo, useCallback, type ReactNode } from 'react';
 
 import type { IssueSummaryState } from '../hooks/useBriefing';
 import { SOURCE_TYPES, type BriefingIssue, type SourceType } from '../types/search';
@@ -17,12 +17,15 @@ export interface BriefingIssueCardProps {
   onRetrySummary: (key: string) => void;
 }
 
-/** Same colors as the index counts in the header. */
-const COUNT_CLASS: Record<SourceType, string> = {
-  news: 'bg-rose-50 text-rose-700 ring-rose-100',
-  twitter: 'bg-slate-100 text-slate-800 ring-slate-200',
-  telegram: 'bg-sky-50 text-sky-700 ring-sky-100',
+/** Same icons and colors as the index counts in the header. */
+const COUNT_STYLE: Record<SourceType, { icon: ReactNode; className: string }> = {
+  news: { icon: <Newspaper className="size-3.5" />, className: 'bg-rose-50 text-rose-700 ring-rose-100' },
+  twitter: { icon: <span className="text-[13px] font-black leading-none">𝕏</span>, className: 'bg-slate-100 text-slate-800 ring-slate-200' },
+  telegram: { icon: <span className="text-[12px] leading-none">✈️</span>, className: 'bg-sky-50 text-sky-700 ring-sky-100' },
 };
+
+/** Shown under every summary: checks against the sources still found wrong sentences (F1-3 real-call review). */
+const SUMMARY_NOTE = 'AI가 대표 글을 요약한 내용이라 틀릴 수 있습니다. 번호를 눌러 원문을 확인하세요.';
 
 const VIEW_LABEL: Record<SourceType, string> = {
   news: '뉴스 보도',
@@ -31,17 +34,13 @@ const VIEW_LABEL: Record<SourceType, string> = {
 };
 
 function TypeCount({ type, count }: { type: SourceType; count: number }) {
-  const { glyph, shortLabel } = SOURCE_TYPE_META[type];
+  const { icon, className } = COUNT_STYLE[type];
   return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium tabular-nums ring-1 ring-inset ${
-        count > 0 ? COUNT_CLASS[type] : 'bg-white text-slate-400 ring-slate-100'
-      }`}
-    >
-      <span className={count > 0 ? undefined : 'opacity-50'} aria-hidden>
-        {glyph}
+    <span className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium tabular-nums ring-1 ring-inset ${className}`}>
+      <span className="inline-flex" aria-hidden>
+        {icon}
       </span>
-      <span>{count > 0 ? `${shortLabel} ${formatNumber(count)}건` : `${shortLabel} 없음`}</span>
+      <span>{`${SOURCE_TYPE_META[type].shortLabel} ${formatNumber(count)}건`}</span>
     </span>
   );
 }
@@ -110,12 +109,14 @@ function SummaryArea({ issue, summary, onOpenDetail, onRetry }: SummaryAreaProps
               )
             );
           })}
+          <p className="border-t border-violet-100 pt-2 text-xs leading-5 text-slate-500">{SUMMARY_NOTE}</p>
         </>
       ) : (
-        // Two blocks about as tall as the overview and the per-source lines, so the list below barely moves.
+        // Two blocks about as tall as the overview and the per-source lines (the margin stands in for the note), so the
+        // list below barely moves.
         <div className="space-y-3 py-2">
           <div className="skeleton h-36 sm:h-12" />
-          <div className={`skeleton ${VIEWS_SKELETON_CLASS[SOURCE_TYPES.filter((type) => typeCounts[type]).length] ?? ''}`} />
+          <div className={`skeleton mb-12 sm:mb-7 ${VIEWS_SKELETON_CLASS[SOURCE_TYPES.filter((type) => typeCounts[type]).length] ?? ''}`} />
         </div>
       )}
     </div>
@@ -143,9 +144,10 @@ function BriefingIssueCardImpl({ issue, summary, onOpenDetail, onAsk, onRetrySum
 
       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
         <span className="mr-1 font-medium tabular-nums">{`출처 ${formatNumber(issue.source_count)}곳 · 글 ${formatNumber(issue.doc_count)}건`}</span>
-        {SOURCE_TYPES.map((type) => (
-          <TypeCount key={type} type={type} count={issue.type_counts[type] ?? 0} />
-        ))}
+        {SOURCE_TYPES.map((type) => {
+          const count = issue.type_counts[type] ?? 0;
+          return count > 0 && <TypeCount key={type} type={type} count={count} />;
+        })}
       </div>
 
       {summary && summary.phase !== 'off' && (
