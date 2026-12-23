@@ -1,7 +1,8 @@
-"""F1-3 GET /api/v1/briefing: response contract, validation, switches, sync lock and access token."""
+"""F1-3 briefing endpoints: response contracts, validation, switches, sync lock and access token."""
 
 from __future__ import annotations
 
+import json
 import asyncio
 from typing import Any
 from pathlib import Path
@@ -13,6 +14,7 @@ from app.main import create_app
 from app.config import get_settings
 from app.rag.briefing import BriefingService
 from tests.briefing_corpus import BriefingCorpus
+from app.rag.briefing_summary import BriefingSummarizer
 
 
 def _get(client: TestClient, **params: Any) -> dict[str, Any]:
@@ -186,4 +188,133 @@ def test_access_token_is_required_when_configured(tmp_path: Path) -> None:  # B1
         assert cache.get_index_calls == 0
         ok = client.get("/api/v1/briefing", headers={"X-Access-Token": "secret"})
         assert (ok.status_code, ok.json()["status"]) == (200, "ok")
+        payload = {"key": ok.json()["issues"][0]["key"]}
+        assert client.post("/api/v1/briefing/summary", json=payload).status_code == 401
+        allowed = client.post("/api/v1/briefing/summary", json=payload, headers={"X-Access-Token": "secret"})
+        assert (allowed.status_code, allowed.json()["status"]) == (200, "disabled")  # no Gemini key
     assert embedder.calls == 0
+
+
+# ----------------------------------------------------------------------------------------------
+# B22: POST /api/v1/briefing/summary
+# ----------------------------------------------------------------------------------------------
+
+
+def _summary_app(corpus: BriefingCorpus, **kwargs: Any) -> tuple[Any, Any, list[str]]:
+    app, cache, _ = corpus.app(**kwargs)
+    prompts: list[str] = []
+
+    def generate(_system: str, prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps({"title": "요약 제목", "overview": "핵심 [3][1]", "news": "없는 뉴스", "twitter": "시각 [2]"})
+
+    app.state.briefing_summarizer = BriefingSummarizer(app.state.settings, corpus.db_path, generate_fn=generate)
+    return app, cache, prompts
+
+
+def _post(client: TestClient, **payload: Any) -> dict[str, Any]:
+    response = client.post("/api/v1/briefing/summary", json=payload)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _without_summary(key: str, status: str) -> dict[str, Any]:
+    return {
+        "key": key,
+        "status": status,
+        "title": None,
+        "overview": None,
+        "views": {"news": None, "twitter": None, "telegram": None},
+        "cited": [],
+        "model": None,
+        "cached": False,
+    }
+
+
+def test_summary_contract_and_cache(tmp_path: Path) -> None:  # B22
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    app, _, prompts = _summary_app(corpus)
+    with TestClient(app) as client:
+        briefing = _get(client)
+        key = briefing["issues"][0]["key"]
+        body = _post(client, period="daily", date=briefing["date"], key=key)
+        assert body.pop("elapsed_ms") >= 0
+        assert body == {
+            "key": key,
+            "status": "ok",
+            "title": "요약 제목",
+            "overview": "핵심 [3][1]",
+            "views": {"news": None, "twitter": "시각 [2]", "telegram": None},
+            "cited": [3, 1, 2],
+            "model": "gemini-3.8-flash",
+            "cached": False,
+        }
+        again = _post(client, period="weekly", date=None, key=key)  # same documents, same key, same summary
+        assert (again["status"], again["cached"], again["title"]) == ("ok", True, "요약 제목")
+    assert len(prompts) == 1
+
+
+def test_summary_of_an_issue_below_the_default_limit(tmp_path: Path) -> None:  # B22
+    corpus = BriefingCorpus(tmp_path)
+    for topic in range(9):
+        corpus.issue(topic)
+    app, _, _ = _summary_app(corpus)
+    with TestClient(app) as client:
+        key = _get(client, limit=10)["issues"][8]["key"]
+        assert _post(client, key=key)["status"] == "ok"
+
+
+def test_summary_stale_and_validation(tmp_path: Path) -> None:  # B22
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    app, _, prompts = _summary_app(corpus)
+    with TestClient(app) as client:
+        key = _get(client)["issues"][0]["key"]
+        body = _post(client, key="0" * 12)
+        assert body.pop("elapsed_ms") == 0
+        assert body == _without_summary("0" * 12, "stale")
+        assert _post(client, date="2026-11-01", key=key)["status"] == "stale"
+        for bad in (
+            {}, {"key": "xyz"}, {"key": key.upper() + "A"}, {"key": key + "\n"},
+            {"key": key, "period": "monthly"}, {"key": key, "date": "2026-13-01"},
+        ):
+            assert client.post("/api/v1/briefing/summary", json=bad).status_code == 422, bad
+    assert prompts == []
+
+
+@pytest.mark.parametrize("switch", ["briefing_enabled", "briefing_summary_enabled"])
+def test_summary_disabled_by_either_switch(tmp_path: Path, switch: str) -> None:  # B22
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    app, cache, prompts = _summary_app(corpus, **{switch: False})
+    with TestClient(app) as client:
+        body = _post(client, key="0" * 12)
+    assert body.pop("elapsed_ms") == 0
+    assert body == _without_summary("0" * 12, "disabled")
+    assert (cache.get_index_calls, prompts) == (0, [])
+
+
+def test_summary_unavailable(tmp_path: Path) -> None:  # B22
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    app, cache, prompts = _summary_app(corpus)
+    with TestClient(app) as client:
+        key = _get(client)["issues"][0]["key"]
+        calls = cache.get_index_calls
+        asyncio.run(app.state.sync_lock.acquire())
+        assert _post(client, key=key)["status"] == "unavailable"
+        assert cache.get_index_calls == calls
+        app.state.sync_lock.release()
+        cache.force_none = True
+        assert _post(client, key=key)["status"] == "unavailable"  # not stale: the briefing cannot be computed now
+        app.state.briefing_service = app.state.briefing_summarizer = None
+        assert _post(client, key=key)["status"] == "unavailable"
+    assert prompts == []
+
+
+def test_app_summarizer_uses_the_rag_client(tmp_path: Path) -> None:  # B22, B23
+    corpus = BriefingCorpus(tmp_path)
+    app = create_app(settings=corpus.settings)
+    assert isinstance(app.state.briefing_summarizer, BriefingSummarizer)
+    assert app.state.briefing_summarizer._client_provider == app.state.rag_service.genai_client

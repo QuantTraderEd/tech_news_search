@@ -161,6 +161,34 @@ class BriefingResponse(BaseModel):
     issues: list[BriefingIssueModel] = Field(default_factory=list)
 
 
+class BriefingSummaryRequest(BaseModel):
+    """POST /briefing/summary: an issue of the current briefing by ``key`` (documents are never named by the client)."""
+
+    period: Literal["daily", "weekly"] = "daily"
+    date: str | None = None
+    key: str = Field(..., pattern=r"^[0-9a-f]{12}$")
+
+
+class BriefingViewsModel(BaseModel):
+    news: str | None = None
+    twitter: str | None = None
+    telegram: str | None = None
+
+
+class BriefingSummaryResponse(BaseModel):
+    """Every status is HTTP 200; the texts are null and ``cited`` is empty unless ``status`` is ``ok``."""
+
+    key: str
+    status: Literal["ok", "stale", "disabled", "unavailable", "failed"]
+    title: str | None = None
+    overview: str | None = None
+    views: BriefingViewsModel = Field(default_factory=BriefingViewsModel)
+    cited: list[int] = Field(default_factory=list)
+    model: str | None = None
+    cached: bool = False
+    elapsed_ms: float = 0.0
+
+
 class NewsSourceStat(BaseModel):
     source: str
     label: str

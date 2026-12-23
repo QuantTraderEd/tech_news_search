@@ -27,6 +27,8 @@ from app.api.schemas import (
     BriefingResponse,
     RetentionRollRequest,
     RetentionRollResponse,
+    BriefingSummaryRequest,
+    BriefingSummaryResponse,
     SimilarContentsResponse,
     RagAskConversationResponse,
 )
@@ -36,6 +38,7 @@ from app.rag.similar import find_similar
 from app.rag.briefing import MAX_LIMIT, DEFAULT_LIMIT, BriefingService, briefing_without_issues
 from app.rag.followup import ConversationError, validate_conversation
 from app.search.repository import SearchFilters, SearchRepository
+from app.rag.briefing_summary import SummaryResult, BriefingSummarizer
 from app.ingestion.sync_service import SyncService
 
 # Integers outside SQLite's signed 64-bit INTEGER raise OverflowError when bound, so they are rejected with 422 here.
@@ -292,6 +295,47 @@ async def get_briefing(
     else:
         briefing = await run_in_threadpool(service.get, period, anchor, limit)
     return BriefingResponse(**asdict(briefing), summary_enabled=settings.briefing_summary_enabled)
+
+
+def _summarize_issue(
+    service: BriefingService, summarizer: BriefingSummarizer, period: str, anchor: dt.date | None, key: str
+) -> SummaryResult:
+    issue = service.find_issue(period, anchor, key)
+    if issue is not None:
+        return summarizer.summarize(issue)
+    # Not found: either the briefing changed (the client reloads it) or it cannot be computed right now.
+    computable = service.get(period, anchor).status != "unavailable"
+    return SummaryResult(key, "stale" if computable else "unavailable")
+
+
+@router.post(
+    "/briefing/summary",
+    response_model=BriefingSummaryResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def summarize_briefing_issue(
+    payload: BriefingSummaryRequest,
+    request: Request,
+    settings: Settings = Depends(_get_settings),
+) -> BriefingSummaryResponse:
+    """F1-3: Gemini summary of one issue of the current briefing (at most one generation, cached by issue key)."""
+    anchor = _parse_anchor(payload.date)
+    service: BriefingService | None = request.app.state.briefing_service
+    summarizer: BriefingSummarizer | None = request.app.state.briefing_summarizer
+    if not (settings.briefing_enabled and settings.briefing_summary_enabled):
+        result = SummaryResult(payload.key, "disabled")
+    elif service is None or summarizer is None or request.app.state.sync_lock.locked():
+        result = SummaryResult(payload.key, "unavailable")
+    else:
+        result = await run_in_threadpool(_summarize_issue, service, summarizer, payload.period, anchor, payload.key)
+    return BriefingSummaryResponse(
+        key=result.key,
+        status=result.status,
+        **(asdict(result.summary) if result.summary is not None else {}),
+        model=result.model,
+        cached=result.cached,
+        elapsed_ms=result.elapsed_ms,
+    )
 
 
 @router.get(

@@ -19,6 +19,7 @@ from app.rag.service import RagService
 from app.rag.briefing import BriefingService
 from app.rag.embedder import GeminiEmbedder
 from app.search.repository import SearchRepository
+from app.rag.briefing_summary import BriefingSummarizer
 from app.ingestion.sync_service import SyncPlanStore
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,11 @@ def create_app(
     vector_cache = getattr(retriever, "vector_cache", None)
     application.state.briefing_service = (
         BriefingService(vector_cache, retriever.db_path, cfg) if vector_cache is not None else None
+    )
+    application.state.briefing_summarizer = (
+        BriefingSummarizer(cfg, retriever.db_path, client_provider=getattr(resolved_rag, "genai_client", None))
+        if vector_cache is not None
+        else None
     )
 
     application.add_middleware(
