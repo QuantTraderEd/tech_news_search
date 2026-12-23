@@ -366,3 +366,12 @@ describe('Telegram engagement sort URL & state sync (F2-4)', () => {
     expect(result.current.state).toMatchObject({ source_type: 'news', sort: null, page: 1 });
   });
 });
+
+describe('trend briefing mode (F1-3)', () => {
+  it('F1: reads mode=briefing and writes nothing but the mode back', () => {
+    const state = parseSearchState('?mode=briefing');
+    expect(state).toEqual(makeState({ mode: 'briefing' }));
+    expect(serializeSearchState(state)).toBe('mode=briefing');
+    expect(parseSearchState('?mode=hack').mode).toBe('search');
+  });
+});
