@@ -115,7 +115,7 @@ function SummaryArea({ issue, summary, onOpenDetail, onRetry }: SummaryAreaProps
         // Two blocks about as tall as the overview and the per-source lines (the margin stands in for the note), so the
         // list below barely moves.
         <div className="space-y-3 py-2">
-          <div className="skeleton h-36 sm:h-12" />
+          <div className="skeleton h-56 sm:h-20" />
           <div className={`skeleton mb-12 sm:mb-7 ${VIEWS_SKELETON_CLASS[SOURCE_TYPES.filter((type) => typeCounts[type]).length] ?? ''}`} />
         </div>
       )}
@@ -123,11 +123,11 @@ function SummaryArea({ issue, summary, onOpenDetail, onRetry }: SummaryAreaProps
   );
 }
 
-/** Height reserved for the per-source lines, by the number of source types the issue has. */
+/** Height reserved for the per-source lines, by the number of source types the issue has (fitted to real summaries). */
 const VIEWS_SKELETON_CLASS: Record<number, string> = {
-  1: 'h-24 sm:h-10',
-  2: 'h-52 sm:h-22',
-  3: 'h-80 sm:h-34',
+  1: 'h-40 sm:h-14',
+  2: 'h-88 sm:h-34',
+  3: 'h-120 sm:h-48',
 };
 
 /** One issue of the trend briefing: rank, title, source counts, AI summary with [n] badges, and its documents. */
