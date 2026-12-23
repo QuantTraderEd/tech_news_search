@@ -5,9 +5,12 @@ import App from './App';
 import { makeBriefing, stubFetch, type FetchStub } from './test/briefing';
 
 let api: FetchStub;
+const scrollTo = vi.fn();
 
 beforeEach(() => {
   api = stubFetch();
+  scrollTo.mockReset();
+  vi.stubGlobal('scrollTo', scrollTo);
   window.history.replaceState(null, '', '/');
 });
 afterEach(() => {
@@ -104,5 +107,49 @@ describe('App trend briefing (F1-3)', () => {
     expect(window.location.search).toBe('?mode=briefing');
     expect(api.briefings()).toHaveLength(2);
     expect(api.on('/rag/ask')).toHaveLength(1);
+  });
+
+  describe('scroll position', () => {
+    const TOP = [[{ top: 0, behavior: 'instant' }]];
+
+    it('starts at the top when the header button opens and closes the briefing', () => {
+      render(<App />);
+      expect(scrollTo).not.toHaveBeenCalled();
+      fireEvent.click(briefingButton());
+      expect(scrollTo.mock.calls).toEqual(TOP);
+
+      scrollTo.mockClear();
+      fireEvent.click(briefingButton());
+      expect(scrollTo.mock.calls).toEqual(TOP);
+    });
+
+    it('starts the AI screen at its top, and leaves the position to the browser on Back', async () => {
+      window.history.replaceState(null, '', '/?mode=briefing');
+      render(<App />);
+      await api.briefings()[0]!.respond(makeBriefing(7));
+      // The browser stores the position of the page being left on pushState, so the jump must come after it.
+      let urlAtScroll = '';
+      scrollTo.mockImplementation(() => (urlAtScroll = window.location.search));
+      fireEvent.click(screen.getAllByRole('button', { name: 'AI 분석으로 이어 묻기' }).at(-1)!);
+      expect(scrollTo.mock.calls).toEqual(TOP);
+      expect(urlAtScroll).toContain('mode=rag');
+
+      scrollTo.mockClear();
+      goBack();
+      await waitFor(() => expect(briefingHeading()).toBeTruthy());
+      expect(scrollTo).not.toHaveBeenCalled();
+    });
+
+    it('starts at the top when the logo leaves the briefing, and stays put on the other screens', () => {
+      render(<App />);
+      const logo = screen.getByRole('button', { name: '처음 화면으로' });
+      fireEvent.click(logo);
+      expect(scrollTo).not.toHaveBeenCalled();
+
+      fireEvent.click(briefingButton());
+      scrollTo.mockClear();
+      fireEvent.click(logo);
+      expect(scrollTo.mock.calls).toEqual(TOP);
+    });
   });
 });

@@ -34,6 +34,14 @@ import type { SearchFacets, SourceTypeFilter } from './types/search';
 import { normalizeHighlightTerms, termsFromQuery } from './utils/highlight';
 import { NEWS_MEDIA_OPTIONS } from './utils/sources';
 
+/**
+ * Swapping whole screens keeps the scroll offset of the old one. `instant` because index.css makes scrolling smooth.
+ * Call it after the history entry is pushed: the browser stores the offset of the page being left at that moment.
+ */
+function scrollToTop() {
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
 export default function App() {
   const { state, update, replaceAll } = useSearchState();
   const backend = useBackendStatus();
@@ -115,17 +123,21 @@ export default function App() {
   const handleTabChange = useCallback((source_type: SourceTypeFilter) => update({ source_type }), [update]);
   const handleFilterPatch = useCallback((patch: Partial<SearchState>) => update(patch), [update]);
   const handleResetFilters = useCallback(() => replaceAll(clearFilters(state)), [replaceAll, state]);
-  const handleHome = useCallback(() => replaceAll({ ...DEFAULT_SEARCH_STATE, media: [], twitter_user: [], telegram_channel: [], category: [] }), [replaceAll]);
+  const handleHome = useCallback(() => {
+    replaceAll({ ...DEFAULT_SEARCH_STATE, media: [], twitter_user: [], telegram_channel: [], category: [] });
+    if (isBriefing) scrollToTop();
+  }, [replaceAll, isBriefing]);
 
   // Trend briefing (F1-3): its own screen without query or filters. Toggling it off lands on the first search screen;
   // Back returns to whatever was open before.
-  const handleToggleBriefing = useCallback(
-    () => replaceAll({ ...DEFAULT_SEARCH_STATE, mode: isBriefing ? 'search' : 'briefing' }),
-    [replaceAll, isBriefing],
-  );
+  const handleToggleBriefing = useCallback(() => {
+    replaceAll({ ...DEFAULT_SEARCH_STATE, mode: isBriefing ? 'search' : 'briefing' });
+    scrollToTop();
+  }, [replaceAll, isBriefing]);
   const handleBriefingAsk = useCallback(
     (question: string, date_from: string, date_to: string) => {
       const next = replaceAll({ ...DEFAULT_SEARCH_STATE, mode: 'rag', q: question, date_from, date_to });
+      scrollToTop();
       startRag(toRagRequest(next), getRagRunKey(next));
     },
     [replaceAll, startRag],
