@@ -109,6 +109,15 @@ describe('App trend briefing (F1-3)', () => {
     expect(api.on('/rag/ask')).toHaveLength(1);
   });
 
+  it('header buttons keep their full names whatever label the width shows, and use no emoji', () => {
+    render(<App />);
+    const sync = screen.getByRole('button', { name: '데이터 동기화' });
+    expect(within(sync).getByText('데이터 동기화')).toBeTruthy();
+    expect(within(sync).getByText('동기화')).toBeTruthy();
+    expect(briefingButton().textContent).toBe('트렌드 브리핑');
+    expect(briefingButton().querySelector('svg')).toBeTruthy();
+  });
+
   describe('scroll position', () => {
     const TOP = [[{ top: 0, behavior: 'instant' }]];
 
