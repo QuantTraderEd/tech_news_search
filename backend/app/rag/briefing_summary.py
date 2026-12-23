@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 SummaryStatus = Literal["ok", "stale", "disabled", "unavailable", "failed"]
 
-PROMPT_VERSION = "v1"  # part of the cache key: raise it whenever SUMMARY_SYSTEM or the prompt layout changes
+PROMPT_VERSION = "v2"  # part of the cache key: raise it whenever SUMMARY_SYSTEM or the prompt layout changes
 BODY_CHARS = 700
 TITLE_MAX_CHARS = 40
 OVERVIEW_MAX_CHARS = 600
@@ -51,10 +51,14 @@ SUMMARY_SYSTEM = """당신은 반도체·AI·글로벌 테크 산업 리서치 �
 - "telegram": 텔레그램 글의 시각 1~2문장. 텔레그램 문서가 없으면 null.
 
 규칙:
-1. 참고 문서에 없는 사실·수치·전망을 지어내지 마세요.
-2. 문장 끝에 근거 문서 번호를 [1], [2] 형식으로 붙이세요. "news"·"twitter"·"telegram" 값에는 그 종류의 문서 번호만 인용하세요.
-3. 세 종류의 내용이 같으면 되풀이하지 말고, 그 종류에만 있는 수치·해석·논조를 쓰세요.
-4. URL을 쓰지 마세요."""
+1. 참고 문서에 없는 사실·수치·전망·인과를 쓰지 마세요. 문서가 원인과 결과로 잇지 않은 두 사실을 "이에", "때문에", "이유로" 같은 말로 잇지 마세요.
+2. 정도를 나타내는 말은 문서의 표현을 그대로 쓰세요. 예: "역대 최대 실적"을 "역대 최대 성장세"로, "둔화"를 "급감"으로 바꾸지 않습니다.
+3. 문장 끝에 근거 문서 번호를 [1], [2] 형식으로 붙이세요. "news"·"twitter"·"telegram" 값에는 그 종류의 문서 번호만 인용하세요. 이슈와 관계없는 문서는 인용하지 마세요.
+4. "overview"에 쓴 내용을 "news"·"twitter"·"telegram"에서 되풀이하지 마세요. 그 종류에만 있는 수치·해석·논조를 쓰고, 새 내용이 없으면 1문장으로 짧게 쓰세요.
+5. 농담·반어·풍자로 쓴 글을 실제 의견이나 사실로 옮기지 마세요.
+6. 문서의 "AI 요약"과 "본문"이 다르면 본문을 따르세요.
+7. 문서가 확정되지 않았다고 적은 일(예: 확정 주문 없음, 검토 중)은 그 단서를 함께 쓰세요.
+8. URL을 쓰지 마세요."""
 
 _CODE_FENCE_RE = re.compile(r"^\s*```[\w-]*\s*|\s*```\s*$")
 

@@ -13,6 +13,7 @@ from dataclasses import replace
 
 import pytest
 
+from app.rag import briefing_summary
 from app.rag.service import RagService, RagNotConfiguredError
 from app.rag.briefing import BriefingDoc, BriefingIssue, build_briefing
 from tests.briefing_corpus import TODAY, BriefingCorpus
@@ -234,6 +235,24 @@ def test_cache_keeps_the_most_recently_used_summaries(tmp_path: Path) -> None:  
     summarizer.summarize(replace(issue, key="f" * 12))
     assert summarizer.summarize(issue).cached is True
     assert summarizer.summarize(replace(issue, key=f"{0:012x}")).cached is False
+
+
+def test_prompt_rules_and_their_version_in_the_cache_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B22
+    rules = SUMMARY_SYSTEM.split("\n규칙:\n")[1].splitlines()
+    assert [rule.split(".")[0] for rule in rules] == [str(n) for n in range(1, 9)]
+    for rule, words in zip(
+        rules, ("인과", "정도를 나타내는", "근거 문서 번호", "되풀이", "반어", "본문을 따르세요", "단서", "URL"), strict=True
+    ):
+        assert words in rule
+    assert briefing_summary.PROMPT_VERSION == "v2"
+
+    corpus, issue = _corpus_issue(tmp_path)
+    generate = _Generator()
+    summarizer = BriefingSummarizer(corpus.settings, corpus.db_path, generate_fn=generate)
+    summarizer.summarize(issue)
+    monkeypatch.setattr(briefing_summary, "PROMPT_VERSION", "v3")
+    assert summarizer.summarize(issue).cached is False  # a summary written under other rules is not reused
+    assert len(generate.prompts) == 2
 
 
 def _run_in_threads(calls: list[Any]) -> list[Any]:
