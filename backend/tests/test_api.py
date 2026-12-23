@@ -638,3 +638,27 @@ def test_search_api_telegram_engagement_sort_and_validation(tmp_path: Path) -> N
         # Invalid sort parameter still rejected with 422
         bad_res = client.get("/api/v1/search", params={"source_type": "telegram", "sort": "invalid"})
         assert bad_res.status_code == 422
+
+
+def test_integers_outside_sqlite_range_are_rejected_with_422(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    int64_max = 2**63 - 1
+    with TestClient(app) as client:
+        # In range but absent: still 404.
+        for content_id in (int64_max, 0, -1, -(2**63)):
+            assert client.get(f"/api/v1/contents/{content_id}").status_code == 404
+            assert client.get(f"/api/v1/contents/{content_id}/similar").status_code == 404
+
+        for content_id in (int64_max + 1, -(2**63) - 1, int("9" * 30)):
+            for suffix in ("", "/similar"):
+                response = client.get(f"/api/v1/contents/{content_id}{suffix}")
+                assert response.status_code == 422, response.text
+                assert response.json()["detail"][0]["loc"] == ["path", "content_id"]
+
+        # page: OFFSET = (page - 1) * size must fit in SQLite INTEGER.
+        max_page = int64_max // 100
+        assert client.get("/api/v1/search", params={"page": max_page, "size": 100}).status_code == 200
+        for page in (max_page + 1, int("9" * 20)):
+            response = client.get("/api/v1/search", params={"q": "AI", "page": page})
+            assert response.status_code == 422, response.text
+            assert response.json()["detail"][0]["loc"] == ["query", "page"]
