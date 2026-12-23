@@ -228,7 +228,7 @@ def issue_key(doc_ids: Iterable[int]) -> str:
     return hashlib.sha256(f"{KEY_VERSION}|{joined}".encode()).hexdigest()[:12]
 
 
-def _dated(status: BriefingStatus, period: str, anchor: date | None) -> Briefing:
+def briefing_without_issues(status: BriefingStatus, period: str, anchor: date | None) -> Briefing:
     """A briefing without issues; the window is filled in when its anchor day is known."""
     if anchor is None:
         return Briefing(status, period)
@@ -252,7 +252,7 @@ def _compute(
     partition: VectorPartition | None, db_path: Path | str, settings: Settings, period: str, anchor: date | None
 ) -> Briefing:
     """The briefing (up to ``MAX_LIMIT`` issues) of the window ending on ``anchor``."""
-    base = _dated("empty", period, anchor)
+    base = briefing_without_issues("empty", period, anchor)
     if partition is None or anchor is None:
         return base
     mask = partition.mask(SearchFilters(date_from=base.date_from, date_to=base.date_to))
@@ -365,7 +365,7 @@ def build_briefing(
     """Compute one briefing without any result cache (up to ``MAX_LIMIT`` issues)."""
     index = cache.get_index()  # the only snapshot used below
     if index is None:
-        return _dated("unavailable", period, anchor)
+        return briefing_without_issues("unavailable", period, anchor)
     partition = index.partition(settings.gemini_embedding_dim)
     return _compute(partition, db_path, settings, period, _resolve_anchor(partition, anchor, today or _utc_today()))
 
@@ -395,11 +395,11 @@ class BriefingService:
         """The briefing of ``period`` ending on ``anchor`` (default: the latest day) with its top ``limit`` issues."""
         index = self._cache.get_index()  # before taking our lock: this one waits on the vector cache's own locks
         if index is None:
-            return _dated("unavailable", period, anchor)
+            return briefing_without_issues("unavailable", period, anchor)
         partition = index.partition(self._settings.gemini_embedding_dim)
         anchor = _resolve_anchor(partition, anchor, self._today())
         if anchor is None:
-            return _dated("empty", period, None)
+            return briefing_without_issues("empty", period, None)
         with self._lock:
             if self._index_ref is None or self._index_ref() is not index:
                 self._results.clear()

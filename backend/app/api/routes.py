@@ -24,6 +24,7 @@ from app.api.schemas import (
     HealthResponse,
     RagAskResponse,
     SearchResponse,
+    BriefingResponse,
     RetentionRollRequest,
     RetentionRollResponse,
     SimilarContentsResponse,
@@ -32,6 +33,7 @@ from app.api.schemas import (
 from app.db.snapshot import SnapshotConflictError
 from app.rag.service import RagService, RagConversationAnswer, RagNotConfiguredError
 from app.rag.similar import find_similar
+from app.rag.briefing import MAX_LIMIT, DEFAULT_LIMIT, BriefingService, briefing_without_issues
 from app.rag.followup import ConversationError, validate_conversation
 from app.search.repository import SearchFilters, SearchRepository
 from app.ingestion.sync_service import SyncService
@@ -130,6 +132,13 @@ def _validate_iso_date(value: str | None, field_name: str) -> str | None:
             detail=f"Invalid {field_name} '{cleaned}'. Expected YYYY-MM-DD.",
         ) from exc
     return cleaned
+
+
+def _parse_anchor(value: str | None) -> dt.date | None:
+    """The optional ``date`` of the briefing endpoints (422 when malformed)."""
+    cleaned = _validate_iso_date(value, "date")
+    # strptime also takes unpadded values such as 2026-12-3, which date.fromisoformat() rejects.
+    return dt.datetime.strptime(cleaned, "%Y-%m-%d").date() if cleaned else None
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -256,6 +265,33 @@ async def get_similar_contents(
         status=result.status,
         items=[asdict(item) for item in result.items],
     )
+
+
+@router.get(
+    "/briefing",
+    response_model=BriefingResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def get_briefing(
+    request: Request,
+    period: Literal["daily", "weekly"] = Query("daily", description="daily (2 calendar days) | weekly (7)"),
+    date: str | None = Query(default=None, description="Last day of the window (YYYY-MM-DD, default: latest)"),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
+    settings: Settings = Depends(_get_settings),
+) -> BriefingResponse:
+    """F1-3: issues that several sources covered in the period, from stored embeddings (never calls Gemini).
+
+    Like the similar-posts endpoint, ``disabled`` and ``unavailable`` during a sync do not touch the vector cache.
+    """
+    anchor = _parse_anchor(date)
+    service: BriefingService | None = request.app.state.briefing_service
+    if not settings.briefing_enabled:
+        briefing = briefing_without_issues("disabled", period, anchor)
+    elif service is None or request.app.state.sync_lock.locked():
+        briefing = briefing_without_issues("unavailable", period, anchor)
+    else:
+        briefing = await run_in_threadpool(service.get, period, anchor, limit)
+    return BriefingResponse(**asdict(briefing), summary_enabled=settings.briefing_summary_enabled)
 
 
 @router.get(

@@ -9,9 +9,14 @@ from datetime import date, timedelta
 from dataclasses import replace
 
 import numpy as np
+from fastapi import FastAPI
 
+from app.main import create_app
 from app.config import Settings, get_settings
+from app.rag.service import RagService
+from app.rag.briefing import BriefingService
 from app.db.connection import init_db, db_session
+from app.rag.retriever import HybridRetriever
 from app.rag.vector_cache import VectorIndex, VectorIndexCache
 
 DIM = 128
@@ -132,3 +137,13 @@ class BriefingCorpus:
 
     def cache(self, *, force_none: bool = False) -> CountingCache:
         return CountingCache(self.db_path, force_none=force_none)
+
+    def app(self, *, force_none: bool = False, **settings_patch: Any) -> tuple[FastAPI, CountingCache, NoEmbedder]:
+        """The API on this DB, without a Gemini key; ``settings_patch`` changes single settings."""
+        settings = replace(self.settings, **settings_patch)
+        cache, embedder = self.cache(force_none=force_none), NoEmbedder()
+        retriever = HybridRetriever(settings=settings, embedder=embedder, vector_cache=cache)  # type: ignore[arg-type]
+        rag = RagService(settings=settings, retriever=retriever, embedder=embedder)  # type: ignore[arg-type]
+        app = create_app(settings=settings, embedder=embedder, rag_service=rag)  # type: ignore[arg-type]
+        app.state.briefing_service = BriefingService(cache, self.db_path, settings, today_fn=lambda: TODAY)
+        return app, cache, embedder
