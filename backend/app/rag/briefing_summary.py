@@ -92,7 +92,7 @@ def build_summary_prompt(issue: BriefingIssue, rows: Mapping[int, sqlite3.Row], 
         summary = (row["summary"] or "").strip()
         if summary and (telegram_summary or row["source_type"] != "telegram"):
             lines.append(f"AI 요약: {summary}")
-        lines.append(f"본문: {(row['clean_content'] or '').strip()[:BODY_CHARS]}")
+        lines.append(f"본문: {(row['clean_content'] or '')[:BODY_CHARS].strip()}")
         blocks.append("\n".join(lines))
     blocks.append("위 문서들만 근거로 JSON 객체 하나를 출력하세요.")
     return "\n\n".join(blocks)

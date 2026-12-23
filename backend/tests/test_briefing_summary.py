@@ -126,14 +126,14 @@ def test_prompt_blocks() -> None:  # B21
     issue = _issue("news", "twitter", "telegram")
     rows = {
         103: _row(3, "telegram"),
-        101: _row(1, "news", clean_content="  " + "가" * 698 + "끝밖"),
+        101: _row(1, "news", clean_content="  " + "가" * 697 + " 끝밖"),
         102: _row(2, "twitter", summary="  "),
     }
     prompt = build_summary_prompt(issue, rows, telegram_summary=True)  # type: ignore[arg-type]
     assert prompt == "\n\n".join(
         [
             "=== 참고 문서 목록 ===",
-            "[1] 출처: 출처1 (news) | 발행일: 2026-12-23 | 제목: 제목1\nAI 요약: 요약1\n본문: " + "가" * 698 + "끝밖",
+            "[1] 출처: 출처1 (news) | 발행일: 2026-12-23 | 제목: 제목1\nAI 요약: 요약1\n본문: " + "가" * 697,
             "[2] 출처: 출처2 (twitter) | 발행일: 2026-12-23 | 제목: 제목2\n본문: 본문2",
             "[3] 출처: 출처3 (telegram) | 발행일: 2026-12-23 | 제목: 제목3\nAI 요약: 요약3\n본문: 본문3",
             "위 문서들만 근거로 JSON 객체 하나를 출력하세요.",
