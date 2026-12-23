@@ -173,7 +173,6 @@ describe('useBriefing', () => {
     expect(old).toHaveLength(2);
 
     rerender({ ...DEFAULTS, period: 'weekly' });
-    // The old cards must not be shown under the new period, not even for one render.
     expect(result.current).toMatchObject({ phase: 'loading', data: null, summaries: {} });
     expect(old.map((c) => c.signal.aborted)).toEqual([true, true]);
 
@@ -181,6 +180,22 @@ describe('useBriefing', () => {
     await old[1]!.fail();
     expect(result.current.summaries).toEqual({});
     expect(api.summaries()).toHaveLength(2);
+  });
+
+  it('F7: never renders the old cards under a new period, not even once', async () => {
+    const seen: string[] = [];
+    const { rerender } = renderHook(
+      ({ period }: { period: BriefingPeriod }) => {
+        const state = useBriefing(period, true, 0);
+        seen.push(`${period}:${state.phase}:${state.data?.issues.length ?? 0}`);
+        return state;
+      },
+      { initialProps: { period: 'daily' as BriefingPeriod } },
+    );
+    await api.briefings()[0]!.respond(makeBriefing(1));
+    expect(seen).toContain('daily:ready:1');
+    rerender({ period: 'weekly' });
+    expect(new Set(seen.filter((s) => s.startsWith('weekly')))).toEqual(new Set(['weekly:loading:0']));
   });
 
   it('F7: refreshToken loads the briefing again; unmounting aborts everything', async () => {

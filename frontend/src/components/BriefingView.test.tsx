@@ -111,6 +111,13 @@ describe('BriefingView', () => {
     expect(card(1).textContent).toContain('[12]');
   });
 
+  it('F12: lists the views in the order news, X, Telegram', async () => {
+    await renderBriefing(makeBriefing(0, { issues: [issue] }));
+    await api.summaryFor(issue.key).respond(makeSummary(issue.key, { views: { telegram: '셋째', twitter: '둘째', news: '첫째' } }));
+    const labels = within(card(1)).getAllByText(/^(뉴스 보도|X 시각|텔레그램 시각)$/);
+    expect(labels.map((l) => l.parentElement!.textContent)).toEqual(['뉴스 보도첫째', 'X 시각둘째', '텔레그램 시각셋째']);
+  });
+
   it('F13: clicking a document title opens that document', async () => {
     await renderBriefing(makeBriefing(0, { issues: [issue] }));
     fireEvent.click(screen.getByText('패키지기판 완판'));

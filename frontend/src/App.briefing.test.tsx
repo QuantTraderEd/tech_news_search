@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
 import { fakeBriefingTimers, makeBriefing, stubFetch, type FetchStub } from './test/briefing';
+import type { ContentDetail } from './types/search';
 
 let api: FetchStub;
 const scrollTo = vi.fn();
@@ -16,6 +17,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  window.localStorage.clear();
   window.history.replaceState(null, '', '/');
 });
 
@@ -23,6 +25,31 @@ const briefingButton = () => screen.getByRole('button', { name: '트렌드 브�
 const briefingHeading = () => screen.queryByRole('heading', { name: '트렌드 브리핑' });
 /** jsdom moves through the history in a timer: this needs the real ones. */
 const goBack = () => act(() => window.history.back());
+
+const DETAIL: ContentDetail = {
+  id: 1002,
+  canonical_url: 'https://example.com/1002',
+  url: 'https://example.com/1002',
+  external_id: null,
+  source_type: 'news',
+  source: 'zdnet',
+  source_label: 'ZDNet Korea',
+  source_group: '',
+  categories: [],
+  author: '',
+  published_date: '2026-12-22',
+  published_at: '2026-12-22',
+  title: 'HBM 대표 글',
+  has_summary: false,
+  summary: null,
+  clean_content: 'HBM 공급 계약 본문',
+  original_text: '',
+  image_urls: [],
+  metadata: {},
+  collected_ymd: '20261222',
+  created_at: '',
+  updated_at: '',
+};
 
 describe('App trend briefing (F1-3)', () => {
   it('F10: the header button swaps the search screen for the briefing and back', () => {
@@ -70,12 +97,15 @@ describe('App trend briefing (F1-3)', () => {
   });
 
   it('F13: a document opens in the detail drawer without highlight terms; closing it keeps the briefing', async () => {
+    // A leftover query in the URL is the only way a search term could reach the drawer from here.
+    window.history.replaceState(null, '', '/?mode=briefing&q=HBM');
     render(<App />);
-    fireEvent.click(briefingButton());
     await api.briefings().at(-1)!.respond(makeBriefing(1));
     fireEvent.click(screen.getByText('이슈 1 대표 글 2'));
     const drawer = screen.getByRole('dialog');
     expect(api.on('/contents/1002')).toHaveLength(1);
+    await api.on('/contents/1002')[0]!.respond(DETAIL);
+    expect(within(drawer).getByText(/HBM 공급 계약 본문/)).toBeTruthy();
     expect(drawer.querySelector('mark')).toBeNull();
 
     fireEvent.click(within(drawer).getByRole('button', { name: /^닫기/ }));
@@ -141,6 +171,15 @@ describe('App trend briefing (F1-3)', () => {
     fireEvent.click(briefingButton());
     expect(selected()).toBe('주간');
     expect(api.briefings().map((c) => c.params.get('period'))).toEqual(['daily', 'weekly', 'weekly', 'weekly']);
+  });
+
+  it('F16: 401 → token settings → saving a token loads the briefing again', async () => {
+    window.history.replaceState(null, '', '/?mode=briefing');
+    render(<App />);
+    await api.briefings()[0]!.respond({ detail: 'Unauthorized' }, 401);
+    fireEvent.click(screen.getByRole('button', { name: '접근 토큰 설정' }));
+    await act(async () => void fireEvent.click(screen.getByRole('button', { name: '토큰 저장' })));
+    expect(api.briefings()).toHaveLength(2);
   });
 
   describe('scroll position', () => {
