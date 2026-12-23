@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ContentDetail } from '../types/search';
@@ -161,5 +161,73 @@ describe('ContentDetailDrawer X post body (F2-1 follow-up)', () => {
     expect(screen.getByText('한국어 번역 전문')).toBeTruthy();
     expect(screen.getByText(/Original Post/)).toBeTruthy();
     expect(screen.queryByText('게시글 전문')).toBeNull();
+  });
+});
+
+describe('ContentDetailDrawer focus trap (F2-1 후속)', () => {
+  beforeEach(() => {
+    api.fetchContentDetail.mockReset();
+    api.fetchSimilarContents.mockReset().mockImplementation(() => new Promise(() => {}));
+  });
+
+  it('keeps Tab inside the drawer: the last control wraps to the close button and back', async () => {
+    api.fetchContentDetail.mockResolvedValue(detail());
+    render(<ContentDetailDrawer target={{ id: 21577, terms: [] }} onClose={() => {}} />);
+    const link = await screen.findByRole('link', { name: /텔레그램 원문 열기/ });
+    const close = screen.getByRole('button', { name: '닫기 (ESC)' });
+
+    link.focus();
+    expect(fireEvent.keyDown(link, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(close);
+
+    expect(fireEvent.keyDown(close, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(link);
+  });
+
+  it('moves focus into the image viewer, keeps Tab there, and returns it to the thumbnail on close', async () => {
+    api.fetchContentDetail.mockResolvedValue(
+      detail({
+        id: 9,
+        source_type: 'twitter',
+        source: 'semianalysis_',
+        source_label: '@SemiAnalysis_',
+        source_group: 'primary',
+        url: 'https://x.com/SemiAnalysis_/status/9',
+        has_summary: false,
+        summary: null,
+        clean_content: 'HBM4 로드맵',
+        original_text: 'HBM4 roadmap',
+        image_urls: ['https://pbs.twimg.com/media/a.jpg', 'https://pbs.twimg.com/media/b.jpg'],
+        metadata: {},
+      }),
+    );
+    render(<ContentDetailDrawer target={{ id: 9, terms: [] }} onClose={() => {}} />);
+    const thumb = await screen.findByRole('button', { name: '이미지 1 크게 보기' });
+    thumb.focus();
+    fireEvent.click(thumb);
+
+    const closeViewer = screen.getByRole('button', { name: '이미지 닫기' });
+    const next = screen.getByRole('button', { name: '다음 이미지' });
+    expect(document.activeElement).toBe(closeViewer);
+
+    next.focus();
+    expect(fireEvent.keyDown(next, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(closeViewer);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: '이미지 뷰어' })).toBeNull();
+    expect(document.activeElement).toBe(thumb);
+  });
+
+  it('still returns focus to the element that opened the drawer', async () => {
+    api.fetchContentDetail.mockResolvedValue(detail());
+    const opener = document.createElement('button');
+    document.body.appendChild(opener);
+    opener.focus();
+    const { rerender } = render(<ContentDetailDrawer target={{ id: 21577, terms: [] }} onClose={() => {}} />);
+    await screen.findByRole('link', { name: /텔레그램 원문 열기/ });
+    rerender(<ContentDetailDrawer target={null} onClose={() => {}} />);
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
   });
 });

@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { ApiError, fetchContentDetail, isAbortError } from '../api/client';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useSimilarContents } from '../hooks/useSimilarContents';
 import { readTelegramMetadata, type ContentDetail, type SimilarContentItem } from '../types/search';
 import { formatDateTime, formatNumber, hasKoreanText, joinInlineTags, splitParagraphs, splitSummaryLines } from '../utils/format';
@@ -141,6 +142,10 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [failedImages, setFailedImages] = useState<Set<number>>(new Set());
   const [storedTrail, setTrail] = useState<DrawerTrail | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const lightboxRef = useRef<HTMLDivElement>(null);
+  const lightboxCloseRef = useRef<HTMLButtonElement>(null);
+  const lightboxOpenerRef = useRef<HTMLElement | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -197,6 +202,25 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
     },
     [visibleImageIndexes],
   );
+
+  // The image viewer is a sibling of the drawer panel, so the trap follows whichever dialog is on top.
+  const lightboxOpen = open && lightbox !== null && Boolean(imageUrls[lightbox]);
+  useFocusTrap(lightboxOpen ? lightboxRef : panelRef, open);
+
+  // Image viewer focus: move to its close button, then back to the thumbnail (or to the drawer's close button when a
+  // broken image removed the thumbnail). Declared before the drawer effect below: cleanups run in declaration order,
+  // so when the whole drawer closes, restoring focus to the element that opened it comes last.
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    lightboxOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    lightboxCloseRef.current?.focus();
+    return () => {
+      const opener = lightboxOpenerRef.current;
+      lightboxOpenerRef.current = null;
+      if (opener?.isConnected) opener.focus();
+      else closeRef.current?.focus();
+    };
+  }, [lightboxOpen]);
 
   // ESC / arrow keys, body scroll lock, and focus management.
   useEffect(() => {
@@ -291,6 +315,7 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
       <div className="animate-fade-in absolute inset-0 bg-slate-900/40 backdrop-blur-[2px]" onClick={onClose} aria-hidden />
 
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -519,6 +544,7 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
       {/* Image viewer */}
       {lightbox !== null && imageUrls[lightbox] && (
         <div
+          ref={lightboxRef}
           className="animate-fade-in fixed inset-0 z-[60] flex items-center justify-center bg-black/85 p-4"
           onClick={() => setLightbox(null)}
           role="dialog"
@@ -534,6 +560,7 @@ export function ContentDetailDrawer({ target, onClose }: ContentDetailDrawerProp
             className="max-h-[88vh] max-w-full rounded-lg object-contain shadow-2xl"
           />
           <button
+            ref={lightboxCloseRef}
             type="button"
             onClick={() => setLightbox(null)}
             className="absolute right-4 top-4 rounded-full bg-white/10 p-2 text-white hover:bg-white/20"
