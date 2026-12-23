@@ -105,7 +105,10 @@ def build_summary_prompt(issue: BriefingIssue, rows: Mapping[int, sqlite3.Row], 
 
 
 def parse_summary(text: str, issue: BriefingIssue) -> IssueSummary | None:
-    """The model's JSON as an ``IssueSummary``, or None when it is unusable (not an object, no title, no overview)."""
+    """The model's JSON as an ``IssueSummary``, or None when it is unusable.
+
+    Unusable means not a JSON object, no title, no overview, or a text that is not valid Unicode.
+    """
     try:
         data = json.loads(_CODE_FENCE_RE.sub("", (text or "").strip()))
     except ValueError:
@@ -125,7 +128,14 @@ def parse_summary(text: str, issue: BriefingIssue) -> IssueSummary | None:
     # The model can invent a view for a source type it was not given: only types with a shown document count.
     shown_types = {doc.source_type for doc in issue.docs}
     views = {kind: (field(kind, VIEW_MAX_CHARS) or None) if kind in shown_types else None for kind in TYPE_ORDER}
-    cited = extract_cited_indices("\n".join([overview, *(view for view in views.values() if view)]), len(issue.docs))
+    cited_texts = "\n".join([overview, *(view for view in views.values() if view)])
+    try:
+        # A lone surrogate escape survives json.loads, but the response could not be encoded: cached, the summary would
+        # answer HTTP 500 again and again.
+        f"{title}\n{cited_texts}".encode()
+    except UnicodeEncodeError:
+        return None
+    cited = extract_cited_indices(cited_texts, len(issue.docs))
     return IssueSummary(title=title, overview=overview, views=views, cited=tuple(cited))
 
 

@@ -313,6 +313,36 @@ def test_summary_unavailable(tmp_path: Path) -> None:  # B22
     assert prompts == []
 
 
+def test_summary_with_a_lone_surrogate_fails_and_can_be_retried(tmp_path: Path) -> None:  # B20
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    app, _, _ = corpus.app()
+    answers = [r'{"title": "제목 \ud83d", "overview": "핵심 [1]"}', '{"title": "제목", "overview": "핵심 [1]"}']
+    app.state.briefing_summarizer = BriefingSummarizer(
+        app.state.settings, corpus.db_path, generate_fn=lambda _system, _prompt: answers.pop(0)
+    )
+    with TestClient(app) as client:
+        key = _get(client)["issues"][0]["key"]
+        assert [_post(client, key=key)["status"] for _ in range(2)] == ["failed", "ok"]
+
+
+def test_summary_request_uses_one_index_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B22
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0)
+    app, cache, _ = _summary_app(corpus)
+    with TestClient(app) as client:
+        key = _get(client)["issues"][0]["key"]
+        for requested, status in ((key, "ok"), ("0" * 12, "stale")):
+            calls = cache.get_index_calls
+            assert _post(client, key=requested)["status"] == status
+            assert cache.get_index_calls == calls + 1
+        # The index becomes usable again right after the lookup: the key was never compared, so it is not stale.
+        original, results = cache.get_index, [None]
+        monkeypatch.setattr(cache, "get_index", lambda: results.pop() if results else original())
+        assert _post(client, key=key)["status"] == "unavailable"
+        assert _post(client, key=key)["status"] == "ok"
+
+
 def test_app_summarizer_uses_the_rag_client(tmp_path: Path) -> None:  # B22, B23
     corpus = BriefingCorpus(tmp_path)
     app = create_app(settings=corpus.settings)

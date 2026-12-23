@@ -300,12 +300,12 @@ async def get_briefing(
 def _summarize_issue(
     service: BriefingService, summarizer: BriefingSummarizer, period: str, anchor: dt.date | None, key: str
 ) -> SummaryResult:
-    issue = service.find_issue(period, anchor, key)
-    if issue is not None:
-        return summarizer.summarize(issue)
-    # Not found: either the briefing changed (the client reloads it) or it cannot be computed right now.
-    computable = service.get(period, anchor).status != "unavailable"
-    return SummaryResult(key, "stale" if computable else "unavailable")
+    # One lookup answers both questions: a second one could see another index and call a valid key stale.
+    briefing = service.get(period, anchor, MAX_LIMIT)
+    if briefing.status == "unavailable":
+        return SummaryResult(key, "unavailable")
+    issue = briefing.find_issue(key)
+    return summarizer.summarize(issue) if issue is not None else SummaryResult(key, "stale")
 
 
 @router.post(

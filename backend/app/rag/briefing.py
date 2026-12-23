@@ -104,6 +104,9 @@ class Briefing:
     truncated: bool = False
     issues: tuple[BriefingIssue, ...] = ()
 
+    def find_issue(self, key: str) -> BriefingIssue | None:
+        return next((issue for issue in self.issues if issue.key == key), None)
+
 
 def window_for(period: str, anchor: date) -> tuple[date, date]:
     """First and last day (both inclusive) of the briefing window that ends on ``anchor``."""
@@ -420,5 +423,4 @@ class BriefingService:
 
     def find_issue(self, period: str, anchor: date | None, key: str) -> BriefingIssue | None:
         """The issue with ``key`` in the current briefing, None when there is none (any more)."""
-        issues = self.get(period, anchor, MAX_LIMIT).issues
-        return next((issue for issue in issues if issue.key == key), None)
+        return self.get(period, anchor, MAX_LIMIT).find_issue(key)

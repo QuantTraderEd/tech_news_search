@@ -72,6 +72,13 @@ def test_parse_drops_views_of_absent_source_types() -> None:  # B19
     assert summary is not None and summary.views == {"news": None, "twitter": None, "telegram": None}
 
 
+def test_parse_accepts_surrogates_that_are_not_shown() -> None:  # B19
+    paired = parse_summary(r'{"title": "제목 \ud83d\ude80", "overview": "핵심 [1]"}', _issue("twitter"))
+    assert paired is not None and paired.title == "제목 🚀"
+    dropped = parse_summary(r'{"title": "제목", "overview": "핵심 [1]", "news": "\ud83d"}', _issue("twitter"))
+    assert dropped is not None and dropped.views["news"] is None
+
+
 def test_parse_cuts_long_texts() -> None:  # B19
     raw = _answer(title="가" * 41, overview="나" * 601, news="다" * 501, twitter="라" * 500)
     summary = parse_summary(raw, _issue("news", "twitter"))
@@ -97,6 +104,10 @@ BAD_ANSWERS = [
     _answer(title=3),
     _answer(overview=""),
     _answer(overview=None),
+    # Lone surrogates parse as JSON but cannot be sent as UTF-8.
+    r'{"title": "제목 \ud83d", "overview": "핵심 [1]"}',
+    r'{"title": "제목", "overview": "핵심 \udc00 [1]"}',
+    r'{"title": "제목", "overview": "핵심 [1]", "twitter": "시각 \ud83d"}',
 ]
 
 
