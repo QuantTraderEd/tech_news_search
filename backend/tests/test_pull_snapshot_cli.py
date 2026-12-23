@@ -20,7 +20,9 @@ from app.db.pull_snapshot_cli import (
     PullError,
     main,
     marker_path,
+    quick_check,
     pull_snapshot,
+    read_db_stats,
     backup_database,
     find_open_handles,
 )
@@ -259,6 +261,22 @@ def test_backup_prunes_to_keep_count(tmp_path: Path) -> None:
     remaining = sorted(p.name for p in backups.iterdir())
     assert remaining == ["news_search_20261203_000000.db", created.name, "unrelated.db"]
     assert _count(created) == (1, 1)
+
+
+@pytest.mark.parametrize("name", ["a#b.db", "a?b.db", "a%41b.db", "a b.db"])
+def test_read_only_helpers_open_the_exact_path(tmp_path: Path, name: str) -> None:
+    db = tmp_path / "db" / name
+    db.parent.mkdir()
+    _make_db(db, 3)
+
+    stats = read_db_stats(db)
+    assert stats is not None and "error" not in stats, stats
+    assert (stats["all"], stats["telegram"], stats["embedded"]) == (3, 3, 3)
+    assert quick_check(db) == "ok"
+    backup = backup_database(db, tmp_path / "backups", keep=0)
+    assert _count(backup) == (3, 3)
+    # An unquoted "#" or "?" cuts the URI there: SQLite then creates an empty file ("a") beside the database.
+    assert [p.name for p in db.parent.iterdir() if not p.name.startswith(name)] == []
 
 
 _LOG_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[(INFO|WARNING|ERROR)\] [\w.]+\.py \d+: ")
