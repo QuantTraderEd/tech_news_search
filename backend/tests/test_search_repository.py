@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import json
 import time
+import sqlite3
 import threading
 from typing import Any, Iterator
 from pathlib import Path
@@ -910,3 +911,129 @@ def test_telegram_engagement_sort_scope_fallback_and_implied_telegram_scope(tmp_
     dup_tg_fwd = repo.search(SearchFilters(source_type="TELEGRAM,telegram", sort="forwards"))
     assert dup_tg_fwd["query"]["sort"] == "forwards"
     assert [i["metadata"]["forwards"] for i in dup_tg_fwd["items"]] == [800, 101, 54]
+
+
+_SOURCE_FILTER_CASES: list[dict[str, Any]] = [
+    {"source_type": "telegram"},
+    {"source_type": "news"},
+    {"source_type": "twitter"},
+    {"telegram_channel": "bumgore"},
+    {"source_type": "telegram", "sort": "views"},
+    {"source_type": "news,twitter"},
+    {},
+    # Exactly one source plus a date range: with a plain JOIN the item statement gets the bad plan too, not only COUNT.
+    {"source_type": "news", "media": "zdnet", "date_from": "2026-11-01"},
+    {"source_type": "news", "media": "zdnet", "date_to": "2026-11-30"},
+    {"source_type": "news", "media": "zdnet", "date_from": "2026-11-01", "date_to": "2026-11-30"},
+]
+
+
+def _search_recording_fts_statements(
+    seeded: SearchRepository, fts_table: str, filters: SearchFilters
+) -> tuple[dict[str, Any], dict[str, tuple[str, list[Any]]]]:
+    """Run ``search()`` and return (result, {"count" | "facets" | "items": (sql, params)}) for its FTS statements."""
+    recorded: list[tuple[str, list[Any]]] = []
+
+    class _Recording(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            recorded.append((sql, list(parameters)))
+            return super().execute(sql, parameters)
+
+    @contextmanager
+    def _session() -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(seeded.db_path, factory=_Recording)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    result = SearchRepository(seeded.settings, seeded.db_path, session_factory=_session).search(filters)
+    fts_statements = [
+        (sql, params) for sql, params in recorded if f"FROM {fts_table} " in sql and "JOIN contents c" in sql
+    ]
+    assert len(fts_statements) == 3
+    return result, dict(zip(("count", "facets", "items"), fts_statements, strict=True))
+
+
+def _plans_not_starting_with_fts(
+    seeded: SearchRepository, fts_table: str, statements: dict[str, tuple[str, list[Any]]]
+) -> dict[str, str]:
+    """First plan step of every statement whose outer loop is not the FTS table (all of them, not just the first)."""
+    with db_session(seeded.db_path, settings=seeded.settings, read_only=True) as conn:
+        first_steps = {
+            name: conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchone()["detail"]
+            for name, (sql, params) in statements.items()
+        }
+    return {name: step for name, step in first_steps.items() if not step.startswith(f"SCAN {fts_table} VIRTUAL TABLE")}
+
+
+@pytest.mark.parametrize(("q", "fts_table"), [("AI", "contents_fts_word"), ("HBM", "contents_fts")])
+@pytest.mark.parametrize("filter_kwargs", _SOURCE_FILTER_CASES)
+def test_fts_statements_scan_the_fts_table_first_under_source_filters(
+    tmp_path: Path, q: str, fts_table: str, filter_kwargs: dict[str, Any]
+) -> None:
+    """COUNT, facet and item statements must all drive from the FTS table, whatever the source filter is.
+
+    With ``contents`` as the outer loop SQLite re-runs the MATCH once per row of the filtered source type.
+    """
+    seeded = _seed_search_db(tmp_path)
+    result, statements = _search_recording_fts_statements(seeded, fts_table, SearchFilters(q=q, **filter_kwargs))
+
+    assert _plans_not_starting_with_fts(seeded, fts_table, statements) == {}
+
+    source_type = filter_kwargs.get("source_type")
+    if source_type in ("news", "twitter", "telegram"):
+        assert result["total"] == result["facets"][source_type]
+    if "media" in filter_kwargs:
+        assert result["total"] == len(result["items"]) == 1
+
+
+@pytest.mark.parametrize("with_source_and_dates", [False, True])
+@pytest.mark.parametrize(
+    ("query_kwargs", "fts_table", "guard_sql", "source_type", "source_and_dates"),
+    [
+        (
+            {"q": "Micron"},
+            "contents_fts",
+            "AND (c.id IN (SELECT rowid FROM contents_fts WHERE contents_fts MATCH ?)",
+            "telegram",
+            {"telegram_channel": "bumgore", "date_from": "2026-10-01"},
+        ),
+        (
+            {"q": "GOOGL"},
+            "contents_fts",
+            "OR c.id IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?))",
+            "twitter",
+            {"twitter_user": "pequityresearch", "date_from": "2026-12-01", "date_to": "2026-12-31"},
+        ),
+        (
+            # Without expansion the 2-character term stays in unicode61 mode, guarded against its excluded forms.
+            {"q": "삼성", "expand_synonyms": False},
+            "contents_fts_word",
+            "AND c.id NOT IN (SELECT rowid FROM contents_fts_word WHERE contents_fts_word MATCH ?)",
+            "news",
+            {"media": "thelec", "date_from": "2026-11-01", "date_to": "2026-11-30"},
+        ),
+    ],
+    ids=["whole-word-substring-branch", "whole-word-token-branch", "excluded-forms"],
+)
+def test_guarded_fts_statements_scan_the_fts_table_first(
+    tmp_path: Path,
+    query_kwargs: dict[str, Any],
+    fts_table: str,
+    guard_sql: str,
+    source_type: str,
+    source_and_dates: dict[str, Any],
+    with_source_and_dates: bool,
+) -> None:
+    """Dictionary guards add ``c.id [NOT] IN (...)`` clauses, which must not pull ``contents`` into the outer loop."""
+    seeded = _seed_search_db(tmp_path)
+    extra = source_and_dates if with_source_and_dates else {}
+    filters = SearchFilters(**query_kwargs, source_type=source_type, **extra)
+    result, statements = _search_recording_fts_statements(seeded, fts_table, filters)
+
+    for name, (sql, _params) in statements.items():
+        assert guard_sql in sql, name
+    assert _plans_not_starting_with_fts(seeded, fts_table, statements) == {}
+    assert result["total"] == result["facets"][source_type] == len(result["items"]) == 1

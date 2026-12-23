@@ -892,14 +892,19 @@ class SearchRepository:
             size = min(max(int(filters.size), 1), 100)
             offset = (page - 1) * size
 
+            # CROSS JOIN keeps the FTS table as the outer loop: SQLite never reorders the tables of a CROSS JOIN. With a
+            # plain JOIN and a single source type, the COUNT(*) below is planned with idx_contents_type_source_date as
+            # the outer loop, which re-runs the MATCH once per row of that source type (seconds to over a minute).
+            # The item query below got the same bad plan when filtered to exactly one source (media outlet, X account or
+            # Telegram channel) plus a date range.
             if mode == "trigram":
-                from_sql = "FROM contents_fts JOIN contents c ON c.id = contents_fts.rowid"
+                from_sql = "FROM contents_fts CROSS JOIN contents c ON c.id = contents_fts.rowid"
                 # query_clauses: whole-word guards narrowing the substring MATCH (empty for most queries).
                 base_query_where = ["contents_fts MATCH ?", *query_clauses]
                 base_query_params: list[Any] = [fts_expr, *query_params]
                 score_expr = "bm25(contents_fts, 10.0, 4.0, 1.5, 1.0)"
             elif mode == "unicode61":
-                from_sql = "FROM contents_fts_word JOIN contents c ON c.id = contents_fts_word.rowid"
+                from_sql = "FROM contents_fts_word CROSS JOIN contents c ON c.id = contents_fts_word.rowid"
                 # query_clauses: excluded-form guards narrowing the prefix MATCH (empty for most queries).
                 base_query_where = ["contents_fts_word MATCH ?", *query_clauses]
                 base_query_params = [fts_expr, *query_params]
