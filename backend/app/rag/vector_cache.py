@@ -320,6 +320,12 @@ class VectorPartition:
             return np.zeros(self.size, dtype=bool)
         return (self._source_type_codes == type_codes[0]) & (self._source_codes == source_codes[0])
 
+    def max_date(self, upper: str | None = None) -> str | None:
+        """Latest text ``published_date`` (at most ``upper``, inclusive) among the rows, None when there is none."""
+        # Every vocabulary entry comes from a row, so the sorted vocabulary answers without scanning the codes.
+        end = len(self._date_vocab) if upper is None else bisect.bisect_right(self._date_vocab, upper)
+        return self._date_vocab[end - 1] if end else None
+
     # -- scoring -------------------------------------------------------------------------------
 
     def _prepare_query(self, query: np.ndarray) -> np.ndarray:
