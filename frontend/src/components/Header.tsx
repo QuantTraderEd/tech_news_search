@@ -18,6 +18,9 @@ export interface HeaderProps {
   onSynced: (result: SyncResponse) => void;
   onTokensSaved: () => void;
   onHome: () => void;
+  /** The trend briefing screen is open (F1-3). */
+  briefingActive: boolean;
+  onToggleBriefing: () => void;
 }
 
 function CountBadge({ icon, label, value, className }: { icon: ReactNode; label: string; value: number | null; className: string }) {
@@ -30,7 +33,7 @@ function CountBadge({ icon, label, value, className }: { icon: ReactNode; label:
   );
 }
 
-/** Service title, 3-source index + embedding counts, last sync time, and the `[데이터 동기화]` modal trigger. */
+/** Service title, 3-source index + embedding counts, last sync time, the `[트렌드 브리핑]` toggle, and the `[데이터 동기화]` modal trigger. */
 export function Header({
   health,
   stats,
@@ -43,6 +46,8 @@ export function Header({
   onSynced,
   onTokensSaved,
   onHome,
+  briefingActive,
+  onToggleBriefing,
 }: HeaderProps) {
   const totals = stats?.totals ?? health?.totals ?? null;
   const lastSynced = stats?.last_synced_at ?? health?.last_synced_at ?? null;
@@ -114,6 +119,22 @@ export function Header({
               마지막 동기화 {lastSynced ? formatRelativeTime(lastSynced) : '기록 없음'}
             </p>
           </div>
+          <button
+            type="button"
+            onClick={onToggleBriefing}
+            aria-pressed={briefingActive}
+            aria-label="트렌드 브리핑"
+            title="트렌드 브리핑"
+            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-semibold whitespace-nowrap shadow-sm ring-1 transition ring-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 lg:px-3 ${
+              briefingActive ? 'bg-indigo-50 text-indigo-700 ring-indigo-300' : 'bg-white text-slate-700 ring-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <span className="text-[15px] leading-none" aria-hidden>
+              📊
+            </span>
+            {/* Icon only until lg: on narrower screens the label would squeeze the count badges into a tall column. */}
+            <span className="hidden lg:inline">트렌드 브리핑</span>
+          </button>
           <button
             type="button"
             onClick={() => onOpenSync('sync')}
