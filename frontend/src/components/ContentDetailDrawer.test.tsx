@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ContentDetail } from '../types/search';
@@ -165,6 +165,21 @@ describe('ContentDetailDrawer X post body (F2-1 follow-up)', () => {
 });
 
 describe('ContentDetailDrawer focus trap (F2-1 후속)', () => {
+  const X_WITH_IMAGES: Partial<ContentDetail> = {
+    id: 9,
+    source_type: 'twitter',
+    source: 'semianalysis_',
+    source_label: '@SemiAnalysis_',
+    source_group: 'primary',
+    url: 'https://x.com/SemiAnalysis_/status/9',
+    has_summary: false,
+    summary: null,
+    clean_content: 'HBM4 로드맵',
+    original_text: 'HBM4 roadmap',
+    image_urls: ['https://pbs.twimg.com/media/a.jpg', 'https://pbs.twimg.com/media/b.jpg'],
+    metadata: {},
+  };
+
   beforeEach(() => {
     api.fetchContentDetail.mockReset();
     api.fetchSimilarContents.mockReset().mockImplementation(() => new Promise(() => {}));
@@ -185,22 +200,7 @@ describe('ContentDetailDrawer focus trap (F2-1 후속)', () => {
   });
 
   it('moves focus into the image viewer, keeps Tab there, and returns it to the thumbnail on close', async () => {
-    api.fetchContentDetail.mockResolvedValue(
-      detail({
-        id: 9,
-        source_type: 'twitter',
-        source: 'semianalysis_',
-        source_label: '@SemiAnalysis_',
-        source_group: 'primary',
-        url: 'https://x.com/SemiAnalysis_/status/9',
-        has_summary: false,
-        summary: null,
-        clean_content: 'HBM4 로드맵',
-        original_text: 'HBM4 roadmap',
-        image_urls: ['https://pbs.twimg.com/media/a.jpg', 'https://pbs.twimg.com/media/b.jpg'],
-        metadata: {},
-      }),
-    );
+    api.fetchContentDetail.mockResolvedValue(detail(X_WITH_IMAGES));
     render(<ContentDetailDrawer target={{ id: 9, terms: [] }} onClose={() => {}} />);
     const thumb = await screen.findByRole('button', { name: '이미지 1 크게 보기' });
     thumb.focus();
@@ -217,6 +217,19 @@ describe('ContentDetailDrawer focus trap (F2-1 후속)', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: '이미지 뷰어' })).toBeNull();
     expect(document.activeElement).toBe(thumb);
+  });
+
+  it('moves focus to the drawer close button when a broken image closes the viewer and removes its thumbnail', async () => {
+    api.fetchContentDetail.mockResolvedValue(detail(X_WITH_IMAGES));
+    render(<ContentDetailDrawer target={{ id: 9, terms: [] }} onClose={() => {}} />);
+    const thumb = await screen.findByRole('button', { name: '이미지 1 크게 보기' });
+    thumb.focus();
+    fireEvent.click(thumb);
+
+    fireEvent.error(within(screen.getByRole('dialog', { name: '이미지 뷰어' })).getByRole('img'));
+    expect(screen.queryByRole('dialog', { name: '이미지 뷰어' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '이미지 1 크게 보기' })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '닫기 (ESC)' }));
   });
 
   it('still returns focus to the element that opened the drawer', async () => {

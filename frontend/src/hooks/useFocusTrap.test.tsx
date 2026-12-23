@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import { useFocusTrap } from './useFocusTrap';
 
-function Harness({ active = true, single = false }: { active?: boolean; single?: boolean }) {
+function Harness({ active = true, single = false, empty = false }: { active?: boolean; single?: boolean; empty?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   useFocusTrap(ref, active);
   return (
@@ -12,8 +12,8 @@ function Harness({ active = true, single = false }: { active?: boolean; single?:
       <button>before</button>
       <div ref={ref}>
         <h2 tabIndex={-1}>title</h2>
-        <button>first</button>
-        {!single && (
+        {!empty && <button>first</button>}
+        {!empty && !single && (
           <>
             <a href="#x">middle</a>
             <button>last</button>
@@ -82,11 +82,35 @@ describe('useFocusTrap', () => {
     expect(document.activeElement).toBe(el('last'));
   });
 
+  it('releases Tab once it is deactivated', () => {
+    const { rerender } = render(<Harness />);
+    expect(tab(el('last'))).toBe(true);
+    rerender(<Harness active={false} />);
+    expect(tab(el('last'))).toBe(false);
+    expect(document.activeElement).toBe(el('last'));
+  });
+
+  it('holds focus in place when there is no enabled control', () => {
+    render(<Harness empty />);
+    for (const from of [el('title'), el('after')]) {
+      expect(tab(from)).toBe(true);
+      expect(tab(from, true)).toBe(true);
+      expect(document.activeElement).toBe(from);
+    }
+  });
+
   it('ignores other keys and modified Tab', () => {
     render(<Harness />);
     el('last').focus();
     expect(fireEvent.keyDown(el('last'), { key: 'Enter' })).toBe(true);
     expect(fireEvent.keyDown(el('last'), { key: 'Tab', ctrlKey: true })).toBe(true);
+    expect(document.activeElement).toBe(el('last'));
+  });
+
+  it.each(['altKey', 'metaKey'])('leaves %s+Tab to the system', (modifier) => {
+    render(<Harness />);
+    el('last').focus();
+    expect(fireEvent.keyDown(el('last'), { key: 'Tab', [modifier]: true })).toBe(true);
     expect(document.activeElement).toBe(el('last'));
   });
 });
