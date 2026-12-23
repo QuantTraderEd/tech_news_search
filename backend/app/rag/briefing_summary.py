@@ -2,8 +2,8 @@
 
 The model answers with a JSON object: a title, an overview and one view per source type. ``parse_summary`` does not trust
 it: views of source types the issue does not show are dropped, texts are cut, and only citation numbers that exist are
-reported. ``BriefingSummarizer`` caches successful summaries by issue key. The key is derived from the representative
-documents, so a summary outlives vector index reloads and is shared between periods.
+reported. ``BriefingSummarizer`` caches successful summaries by issue key. The key stands for the representative documents
+and their numbers, so a summary outlives vector index reloads and is shared by periods that show the same numbered list.
 """
 
 from __future__ import annotations

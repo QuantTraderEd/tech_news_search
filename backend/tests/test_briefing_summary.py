@@ -15,7 +15,7 @@ import pytest
 
 from app.rag import briefing_summary
 from app.rag.service import RagService, RagNotConfiguredError
-from app.rag.briefing import BriefingDoc, BriefingIssue, build_briefing
+from app.rag.briefing import BriefingDoc, BriefingIssue, issue_key, build_briefing
 from tests.briefing_corpus import TODAY, BriefingCorpus
 from app.rag.briefing_summary import (
     SUMMARY_SYSTEM,
@@ -185,7 +185,7 @@ def test_summary_is_generated_once_and_then_cached(tmp_path: Path) -> None:  # B
     assert (second.status, second.cached, second.summary) == ("ok", True, first.summary)
     assert len(generate.prompts) == 1
     assert "AI 요약: 수집 요약" in generate.prompts[0] and "english" not in generate.prompts[0]
-    # Same documents in another period: same key, no new generation.
+    # Same documents with the same numbers in another period: same key, no new generation.
     assert summarizer.summarize(replace(issue, rank=5)).cached is True
 
 
@@ -235,6 +235,27 @@ def test_cache_keeps_the_most_recently_used_summaries(tmp_path: Path) -> None:  
     summarizer.summarize(replace(issue, key="f" * 12))
     assert summarizer.summarize(issue).cached is True
     assert summarizer.summarize(replace(issue, key=f"{0:012x}")).cached is False
+
+
+def test_same_documents_with_other_numbers_get_their_own_summary(tmp_path: Path) -> None:  # B22
+    corpus, issue = _corpus_issue(tmp_path)
+    first, second, third = issue.docs
+    docs = (first, replace(third, number=2), replace(second, number=3))
+    reordered = replace(issue, key=issue_key(doc.id for doc in docs), docs=docs)
+    prompts: list[str] = []
+
+    def generate(_system: str, prompt: str) -> str:
+        prompts.append(prompt)
+        # Cites `second` under the number it has in this prompt.
+        number = next(line[1] for line in prompt.splitlines() if line.startswith("[") and second.title in line)
+        return _answer(overview=f"핵심 [{number}]", twitter=None)
+
+    summarizer = BriefingSummarizer(corpus.settings, corpus.db_path, generate_fn=generate)
+    for current in (issue, reordered, issue, reordered):
+        summary = summarizer.summarize(current).summary
+        assert summary is not None
+        assert [current.docs[n - 1].id for n in summary.cited] == [second.id]
+    assert len(prompts) == 2
 
 
 def test_prompt_rules_and_their_version_in_the_cache_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # B22

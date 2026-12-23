@@ -250,7 +250,7 @@ def test_summary_contract_and_cache(tmp_path: Path) -> None:  # B22
             "model": "gemini-3.8-flash",
             "cached": False,
         }
-        again = _post(client, period="weekly", date=None, key=key)  # same documents, same key, same summary
+        again = _post(client, period="weekly", date=None, key=key)  # same documents and numbers: same key
         assert (again["status"], again["cached"], again["title"]) == ("ok", True, "요약 제목")
     assert len(prompts) == 1
 

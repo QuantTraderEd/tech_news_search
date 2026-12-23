@@ -55,7 +55,7 @@ MAX_LIMIT = 10
 MAX_CACHED_BRIEFINGS = 32  # any ``date`` can be asked for, so the results need a bound
 TYPE_ORDER = ("news", "twitter", "telegram")
 # Part of every issue key: change it when the meaning of a key changes.
-KEY_VERSION = "v1"
+KEY_VERSION = "v2"
 
 _WINDOW_SQL = f"""
 SELECT id, source_type, source, source_label, published_date, published_at, title, url,
@@ -223,8 +223,12 @@ def pick_documents(
 
 
 def issue_key(doc_ids: Iterable[int]) -> str:
-    """Stable id of an issue: the same representative documents give the same key in any period or window."""
-    joined = ",".join(str(i) for i in sorted(int(doc_id) for doc_id in doc_ids))
+    """Stable id of an issue from its representative documents in number order (1..K).
+
+    The order counts: a summary cached under the key cites documents by number, and the same documents can be numbered
+    differently in another window, where another document is the seed.
+    """
+    joined = ",".join(str(int(doc_id)) for doc_id in doc_ids)
     return hashlib.sha256(f"{KEY_VERSION}|{joined}".encode()).hexdigest()[:12]
 
 

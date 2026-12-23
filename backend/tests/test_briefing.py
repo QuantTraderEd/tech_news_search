@@ -288,11 +288,12 @@ def test_pick_skipped_duplicate_leaves_its_slot_to_the_next_candidate() -> None:
     assert _pick(["twitter"] * 5, ["a", "b", "c", "d", "a"], {(0, 1): 0.95}) == [0, 2, 3]
 
 
-def test_issue_key_ignores_order_and_is_stable() -> None:  # B8
+def test_issue_key_follows_the_numbering_and_is_stable() -> None:  # B8
     ids = [145210, 145216, 147097, 147092, 147185, 144982, 145002]
-    assert issue_key(ids) == issue_key(reversed(ids)) == "8db2a2629494"  # value of the plan's reference output
+    assert issue_key(ids) == issue_key(iter(ids)) == "bfc2db4b3441"  # value of the reference output (key v2)
+    assert issue_key(reversed(ids)) != issue_key(ids)  # [n] of a cached summary would name other documents
     assert issue_key(ids[:-1]) != issue_key(ids)
-    assert issue_key(np.array([2, 10])) == issue_key([10, 2])
+    assert issue_key(np.array([2, 10])) == issue_key([2, 10]) != issue_key([10, 2])
 
 
 # ----------------------------------------------------------------------------------------------
