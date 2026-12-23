@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from types import SimpleNamespace
+from typing import Any, Iterator
 from pathlib import Path
+from contextlib import contextmanager
 from dataclasses import replace
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -433,6 +437,70 @@ def test_hybrid_retriever_semantic_plus_fts_and_filters(tmp_path: Path) -> None:
     assert len(dram_docs) == 1
     assert dram_docs[0].source == "bumgore"
     assert dram_docs[0].url == "https://t.me/bumgore/55036"
+
+
+_FTS_PLAN_FILTER_CASES: dict[str, dict[str, Any]] = {
+    "no filter": {},
+    "one source type": {"source_type": "telegram"},
+    "one source type + dates": {"source_type": "telegram", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "dates": {"date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one medium": {"media": "thelec"},
+    "one X account": {"twitter_user": "artificialanlys"},
+    "one channel": {"telegram_channel": "bumgore"},
+    "one medium + dates": {"media": "thelec", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one X account + dates": {"twitter_user": "artificialanlys", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one channel + dates": {"telegram_channel": "bumgore", "date_from": "2026-10-01", "date_to": "2026-12-22"},
+    "one channel + date_from": {"telegram_channel": "bumgore", "date_from": "2026-10-01"},
+    "one channel + date_to": {"telegram_channel": "bumgore", "date_to": "2026-12-22"},
+    "two channels + dates": {
+        "telegram_channel": "bumgore,d_ticker",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+    },
+    "channel and medium + dates": {
+        "telegram_channel": "bumgore",
+        "media": "thelec",
+        "date_from": "2026-10-01",
+        "date_to": "2026-12-22",
+    },
+}
+
+
+@pytest.mark.parametrize(("question", "fts_table"), [("HBM", "contents_fts"), ("AI", "contents_fts_word")])
+@pytest.mark.parametrize("filter_kwargs", _FTS_PLAN_FILTER_CASES.values(), ids=_FTS_PLAN_FILTER_CASES.keys())
+def test_fts_candidate_statements_scan_the_fts_table_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str, fts_table: str, filter_kwargs: dict[str, Any]
+) -> None:
+    """The keyword candidate query must drive from the FTS table, whatever filters ``retrieve()`` is given.
+
+    With ``contents`` as the outer loop SQLite re-runs the MATCH once per row of the filtered source and period.
+    """
+    cfg = _seed_rag_db(tmp_path)
+    first_steps: list[str] = []
+
+    class _Recording(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            if "ORDER BY bm25(" in sql:
+                plan = super().execute("EXPLAIN QUERY PLAN " + sql, parameters).fetchone()
+                first_steps.append(plan["detail"])
+            return super().execute(sql, parameters)
+
+    @contextmanager
+    def _recording_session(*_args: Any, **_kwargs: Any) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(cfg.db_path, factory=_Recording)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    monkeypatch.setattr("app.rag.retriever.db_session", _recording_session)
+    # No API key: the embedder is not configured, so retrieve() answers from the keyword candidates alone.
+    retriever = HybridRetriever(settings=cfg, embedder=GeminiEmbedder(settings=cfg))
+    retriever.retrieve(question, filters=SearchFilters(**filter_kwargs))
+
+    assert len(first_steps) == 1
+    assert first_steps[0].startswith(f"SCAN {fts_table} VIRTUAL TABLE"), first_steps[0]
 
 
 def test_rag_service_citation_parsing_and_strict_db_url_integrity(tmp_path: Path) -> None:

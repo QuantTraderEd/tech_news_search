@@ -618,6 +618,10 @@ class HybridRetriever:
         # do not count either. Local import keeps this track's edit inside this function.
         from app.search.repository import word_prefix_guard, dictionary_term_guard
 
+        # CROSS JOIN keeps the FTS table as the outer loop in both statements: SQLite never reorders the tables of a
+        # CROSS JOIN. With a plain JOIN, a filter on exactly one outlet / account / channel plus a date bound is planned
+        # with idx_contents_type_source_date as the outer loop, which re-runs the MATCH once per row of that source and
+        # period (tens of seconds for a busy channel).
         if tri_terms:
             expr = " OR ".join(_escape_fts_literal(t) for t in tri_terms)
             guard = dictionary_term_guard(conn, tri_terms)
@@ -626,7 +630,7 @@ class HybridRetriever:
                 f"""
                 SELECT c.id
                 FROM contents_fts
-                JOIN contents c ON c.id = contents_fts.rowid
+                CROSS JOIN contents c ON c.id = contents_fts.rowid
                 WHERE contents_fts MATCH ?{guard_where} {extra_where}
                 ORDER BY bm25(contents_fts, 10.0, 4.0, 1.5, 1.0) ASC, c.published_date DESC
                 LIMIT ?
@@ -643,7 +647,7 @@ class HybridRetriever:
                 f"""
                 SELECT c.id
                 FROM contents_fts_word
-                JOIN contents c ON c.id = contents_fts_word.rowid
+                CROSS JOIN contents c ON c.id = contents_fts_word.rowid
                 WHERE contents_fts_word MATCH ?{word_where} {extra_where}
                 ORDER BY bm25(contents_fts_word, 10.0, 4.0, 1.5, 1.0) ASC, c.published_date DESC
                 LIMIT ?
