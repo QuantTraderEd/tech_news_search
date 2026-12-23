@@ -15,6 +15,7 @@ import threading
 from typing import Any
 from pathlib import Path
 from datetime import date, timedelta
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -144,6 +145,13 @@ def test_a_document_belongs_to_one_issue_and_reach_counts_only_free_documents() 
     # With another free document of source 1 linked to 4, reach is still 3 after doc 1 was taken.
     links[(4, 6)] = 0.9
     assert _cluster(_sims(7, links), [0, 1, 2, 3, 4, 2, 1]) == [[0, 1, 2, 3], [4, 5, 6]]
+
+
+def test_seed_tie_break_counts_only_free_neighbours() -> None:  # B6
+    # 0 takes 1-4. Then 5 and 9 both reach 3: 5 had four neighbours, but 1 and 2 are taken, so 9 with three goes first.
+    links = {(0, 1), (0, 2), (0, 3), (0, 4), (5, 1), (5, 2), (5, 6), (5, 7), (9, 10), (9, 11), (9, 12)}
+    sims = _sims(13, dict.fromkeys(links, 0.88))
+    assert _cluster(sims, [0, 1, 2, 3, 4, 5, 1, 2, 2, 6, 1, 2, 2]) == [[0, 1, 2, 3, 4], [9, 10, 11, 12], [5, 6, 7]]
 
 
 def test_clustering_stops_at_the_candidate_cap() -> None:  # B6
@@ -383,6 +391,16 @@ def test_oversized_window_keeps_the_latest_documents(tmp_path: Path, monkeypatch
     assert _doc_ids(cut) == [[1, 2, 3], [8, 9, 10]]
 
 
+def test_window_cap_is_five_thousand_documents() -> None:  # B11 (the memory bound; the tests above lower it)
+    assert briefing_module.MAX_WINDOW_DOCS == 5_000
+
+
+def test_eligibility_reads_the_first_600_characters(tmp_path: Path) -> None:  # B12
+    corpus = BriefingCorpus(tmp_path)
+    corpus.add(0, "edge", text="@a " * 186 + "가" * 100)  # 558 characters of mentions, then 42 that count
+    assert _build(corpus).eligible_count == 1
+
+
 def test_missing_rows_and_short_texts_are_left_out(tmp_path: Path) -> None:  # B12
     corpus = BriefingCorpus(tmp_path)
     ids = corpus.issue(0, sources=3)
@@ -554,6 +572,42 @@ def test_rank_fields_and_find_issue(tmp_path: Path) -> None:  # B14
     assert service.find_issue("daily", None, second.key) == second
     assert service.find_issue("daily", TODAY, first.key) == first
     assert service.find_issue("daily", None, "0" * 12) is None
+
+
+def test_source_count_ranks_before_types_and_documents(tmp_path: Path) -> None:  # B14
+    corpus = BriefingCorpus(tmp_path)
+    corpus.add(0, "n", source_type="news")
+    corpus.add(0, "t", source_type="telegram")
+    for closeness in (0.88, 0.95, 0.95):
+        corpus.add(0, "x", closeness=closeness)
+    corpus.issue(1, sources=4)
+    ranked = [(issue.source_count, len(issue.type_counts), issue.doc_count) for issue in _build(corpus).issues]
+    assert ranked == [(4, 1, 4), (3, 3, 5)]
+
+
+def _representatives(corpus: BriefingCorpus, **settings_patch: Any) -> list[int]:
+    settings = replace(corpus.settings, **settings_patch)
+    briefing = build_briefing(corpus.cache(), corpus.db_path, settings, period="daily", today=TODAY)
+    return _doc_ids(briefing)[0]
+
+
+def test_representatives_follow_the_dedup_similarities_and_normalized_titles(tmp_path: Path) -> None:  # B14
+    corpus = BriefingCorpus(tmp_path)
+    corpus.add(0, "a", closeness=0.92, title="[속보] 마이크론 실적 발표!")
+    corpus.add(0, "b", closeness=0.92, title="마이크론 실적 발표 속보")
+    corpus.add(0, "c", closeness=0.92, title="(속보) 마이크론, 실적 발표")  # the title of "a" once normalized
+    corpus.add(0, "d", closeness=0.92, title="다른 제목의 분석 글입니다")
+    assert _representatives(corpus) == [1, 2, 4]
+    assert _representatives(corpus, rag_dedup_title_similarity=0.93) == [1, 2, 3]
+    assert _representatives(corpus, rag_dedup_similarity=0.91) == [1]
+
+
+def test_representatives_follow_the_dedup_window(tmp_path: Path) -> None:  # B14
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0, sources=2, closeness=0.97)
+    corpus.add(0, "day_before", closeness=0.97, days=-1)
+    assert _representatives(corpus) == [1]
+    assert _representatives(corpus, rag_dedup_window_days=0) == [1, 3]
 
 
 def test_ties_rank_by_type_count_then_documents_then_seed_id(tmp_path: Path) -> None:  # B14

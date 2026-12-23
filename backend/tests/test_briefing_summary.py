@@ -211,6 +211,24 @@ def test_failures_are_not_cached(tmp_path: Path, bad: Any) -> None:  # B20
     assert (again.status, again.cached, len(generate.prompts)) == ("ok", False, 2)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_telegram_summary_switch_and_read_only_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:  # B21
+    corpus, issue = _corpus_issue(tmp_path, source_type="telegram", summary="채널 요약")
+    original = briefing_summary.db_session
+
+    def read_only_session(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs.get("read_only") is True
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(briefing_summary, "db_session", read_only_session)
+    generate = _Generator()
+    settings = replace(corpus.settings, rag_telegram_summary_enabled=enabled)
+    assert BriefingSummarizer(settings, corpus.db_path, generate_fn=generate).summarize(issue).status == "ok"
+    assert ("AI 요약: 채널 요약" in generate.prompts[0]) is enabled
+
+
 def test_vanished_document_is_stale(tmp_path: Path) -> None:  # B22
     corpus, issue = _corpus_issue(tmp_path)
     generate = _Generator()
