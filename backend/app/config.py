@@ -460,10 +460,17 @@ class Settings:
     # F1-3: trend briefing switch, and the switch of its per-issue Gemini summaries alone.
     briefing_enabled: bool = DEFAULT_BRIEFING_ENABLED
     briefing_summary_enabled: bool = DEFAULT_BRIEFING_SUMMARY_ENABLED
+    # F4-1: Cloud Scheduler account and token audience accepted by the scheduled sync (either unset = OIDC off).
+    scheduled_sync_oidc_service_account: str | None = None
+    scheduled_sync_oidc_audience: str | None = None
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
         return self.storage_mode == "cloud_run_snapshot"
+
+    @property
+    def scheduled_sync_oidc_enabled(self) -> bool:
+        return bool(self.scheduled_sync_oidc_service_account and self.scheduled_sync_oidc_audience)
 
     def resolve_gemini_api_key(self) -> str | None:
         """Return GEMINI_API_KEY from env, optionally falling back to local config.json."""
@@ -569,6 +576,7 @@ def get_settings() -> Settings:
         **_retention_settings(),
         **_similar_settings(),
         **_briefing_settings(),
+        **_scheduled_sync_settings(),
     )
 
 
@@ -715,4 +723,14 @@ def _briefing_settings() -> dict[str, bool]:
         "briefing_summary_enabled": _parse_bool(
             "BRIEFING_SUMMARY_ENABLED", os.environ.get("BRIEFING_SUMMARY_ENABLED"), DEFAULT_BRIEFING_SUMMARY_ENABLED
         ),
+    }
+
+
+def _scheduled_sync_settings() -> dict[str, str | None]:
+    """F4-1 scheduled sync settings; the audience is the Cloud Run service URL without a trailing slash."""
+    service_account = os.environ.get("SCHEDULED_SYNC_OIDC_SERVICE_ACCOUNT", "").strip()
+    audience = os.environ.get("SCHEDULED_SYNC_OIDC_AUDIENCE", "").strip().rstrip("/")
+    return {
+        "scheduled_sync_oidc_service_account": service_account or None,
+        "scheduled_sync_oidc_audience": audience or None,
     }
