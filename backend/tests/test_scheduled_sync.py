@@ -43,6 +43,18 @@ def _result(**overrides) -> SyncResult:
         ({"has_more_files": True}, "partial", ("remaining_files",)),
         ({"has_more_embeds": True, "retry_after_sec": 30.0}, "partial", ("remaining_embeds", "rate_limited")),
         ({"remaining_chunk_docs": 3}, "partial", ("remaining_chunk_docs",)),
+        (
+            # The notice signature joins the reasons, so their order must not change.
+            {
+                "errors": ["embedder: boom"],
+                "has_more_files": True,
+                "has_more_embeds": True,
+                "remaining_chunk_docs": 3,
+                "retry_after_sec": 30.0,
+            },
+            "error",
+            ("errors", "remaining_files", "remaining_embeds", "remaining_chunk_docs", "rate_limited"),
+        ),
     ],
 )
 def test_classify(overrides, status, reasons):

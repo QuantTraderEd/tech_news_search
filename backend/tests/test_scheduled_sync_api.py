@@ -421,6 +421,34 @@ def test_scheduled_sync_logs_failed_runs_and_reraises_unexpected_errors(
     ]
 
 
+def test_scheduled_sync_finishes_a_paged_session_of_the_web_page(tmp_path: Path) -> None:
+    """The route must share app.state.sync_plan_store with /sync: it holds what the pages wrote but did not upload."""
+    app = _make_app(tmp_path)
+    page = {"source": "gcs", "date_from": "20261221", "date_to": "20261224", "embed": True, "finalize": False}
+    with TestClient(app) as client:
+        assert client.post("/api/v1/sync", json=page).json()["processed_files"] == 2
+        assert _bucket(app).generation_of(SNAPSHOT_BLOB) == 0
+
+        sync = client.post(URL, json={}).json()["sync"]
+    assert (sync["processed_files"], sync["snapshot_action"]) == (0, "uploaded")
+    assert _bucket(app).generation_of(SNAPSHOT_BLOB) == 1
+
+
+def test_scheduled_sync_releases_db_handles_around_a_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _make_app(tmp_path)
+    bucket = _bucket(app)
+    released: list[str] = []
+    with TestClient(app) as client:
+        assert client.post(URL, json={}).json()["status"] == "ok"
+        monkeypatch.setattr(app.state.rag_service, "release_db_handles", lambda: released.append("released"))
+        assert client.post(URL, json={}).json()["sync"]["snapshot_reload"] is None
+        assert released == []
+
+        bucket.put_bytes(SNAPSHOT_BLOB, bucket.objects[SNAPSHOT_BLOB].data)  # replaced elsewhere
+        assert client.post(URL, json={}).json()["sync"]["snapshot_reload"] == "1->2"
+    assert released == ["released"] * 2  # before and after the reload
+
+
 # -- notices --
 
 
@@ -548,6 +576,20 @@ def test_value_error_returns_422_and_stores_a_failure_notice(
     # The cause gets its own line, kept to one line and apart from the per-run summary.
     [cause] = [r.getMessage() for r in caplog.records if "bogus" in r.getMessage()]
     assert "ValueError: " in cause and "\n" not in cause
+
+
+@pytest.mark.parametrize(("exc", "code"), [(ValueError("bad input"), 422), (RuntimeError("boom"), 500)])
+def test_notices_of_a_raised_run_are_sent_with_the_lock_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception, code: int
+) -> None:
+    app = _make_app(tmp_path)
+    lock_held: list[bool] = []
+    app.state.notice_sender = lambda _text: lock_held.append(app.state.sync_lock.locked())
+    _raise_from_sync(monkeypatch, exc)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post(URL, json={}).status_code == code
+    assert lock_held == [True]
+    assert not app.state.sync_lock.locked()
 
 
 def test_dry_run_notify_false_and_conflicts_leave_the_state_untouched(

@@ -43,6 +43,7 @@ def test_authorize_accepts_the_configured_account():
     [
         {"email": "other@example-project.iam.gserviceaccount.com", "email_verified": True},
         {"email": SA, "email_verified": False},
+        {"email": SA, "email_verified": "true"},
         {"email": SA},
         {"email_verified": True},
     ],
@@ -58,6 +59,8 @@ def test_authorize_wraps_verifier_errors_without_leaking_the_token():
     with pytest.raises(SchedulerAuthError) as info:
         authorize_scheduler_token("secret.token.value", audience=AUD, service_account=SA, verifier=verify)
     assert str(info.value) == "ValueError"
+    # A chained verifier exception would put the token into a traceback.
+    assert info.value.__cause__ is None and info.value.__suppress_context__
 
 
 @pytest.mark.parametrize(
@@ -163,3 +166,12 @@ def test_oidc_is_enabled_only_with_both_settings(monkeypatch):
     monkeypatch.setenv("SCHEDULED_SYNC_OIDC_AUDIENCE", f" {AUD}/ ")
     cfg = get_settings()
     assert cfg.scheduled_sync_oidc_enabled is True and cfg.scheduled_sync_oidc_audience == AUD
+
+
+@pytest.mark.parametrize("blank", ["SCHEDULED_SYNC_OIDC_SERVICE_ACCOUNT", "SCHEDULED_SYNC_OIDC_AUDIENCE"])
+def test_oidc_is_off_when_a_setting_is_only_whitespace(monkeypatch, blank):
+    monkeypatch.setenv("SCHEDULED_SYNC_OIDC_SERVICE_ACCOUNT", SA)
+    monkeypatch.setenv("SCHEDULED_SYNC_OIDC_AUDIENCE", AUD)
+    assert get_settings().scheduled_sync_oidc_enabled is True
+    monkeypatch.setenv(blank, "  ")
+    assert get_settings().scheduled_sync_oidc_enabled is False

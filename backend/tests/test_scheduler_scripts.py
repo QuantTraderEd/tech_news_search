@@ -193,6 +193,13 @@ def test_apply_paused_pauses_after_creating(scheduler) -> None:
     assert "--location=asia-northeast3" in result.calls[-1]
 
 
+def test_apply_paused_pauses_an_enabled_job_after_updating(scheduler) -> None:
+    result = scheduler("apply", "--paused", "-y", FAKE_JOB_STATE="ENABLED")
+    assert result.code == 0, result.output
+    assert [call[2] for call in result.changes] == ["update", "pause"]
+    assert result.calls[-1][:4] == ["scheduler", "jobs", "pause", JOB]
+
+
 def test_apply_paused_leaves_an_already_paused_job_paused(scheduler) -> None:
     result = scheduler("apply", "--paused", "-y", FAKE_JOB_STATE="PAUSED")
     assert result.code == 0, result.output

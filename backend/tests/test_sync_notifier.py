@@ -202,6 +202,16 @@ def test_record_run_adds_a_gap_notice():
     assert after(12, 12) == ["failure"]
 
 
+def test_gap_check_ignores_fractions_of_a_second():
+    """The state file keeps whole seconds, so exactly 12 hours can look a fraction longer."""
+    state = empty_state()
+    record_run(state, _report(started_at=STARTED.replace(microsecond=900_000)), max_gap_hours=12, now=NOW)
+    later = STARTED.replace(microsecond=900_000) + dt.timedelta(hours=12)
+    assert record_run(state, _report(started_at=later), max_gap_hours=12, now=NOW) == []
+    late = later + dt.timedelta(hours=12, seconds=1)
+    assert [n["kind"] for n in record_run(state, _report(started_at=late), max_gap_hours=12, now=NOW)] == ["gap"]
+
+
 def test_deliver_sends_oldest_first_and_stops_at_the_first_failure(caplog):
     state = {**empty_state(), "pending": [_notice("1"), _notice("2"), _notice("3")]}
     calls: list[str] = []
