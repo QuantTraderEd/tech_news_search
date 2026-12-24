@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import json
 import asyncio
 import logging
@@ -19,11 +20,12 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.config import get_settings
+from app.api.routes import db_files_state, mark_changes_not_uploaded
 from tests.fake_gcs import FakeGcsBucket, FakeStorageClient
 from app.db.snapshot import SnapshotManager, SnapshotConflictError
 from app.rag.embedder import GeminiEmbedder
 from app.db.connection import init_db, db_session
-from app.ingestion.sync_service import SyncService
+from app.ingestion.sync_service import SyncService, SyncPlanStore
 from app.ingestion.sync_notifier import NotifyError
 
 URL = "/api/v1/sync/scheduled"
@@ -652,3 +654,162 @@ def test_webhook_url_never_appears_in_logs_or_responses(
     assert "Scheduled sync notice not sent" in caplog.text
     for text in [caplog.text, state_while_down, json.dumps(_state(app)), *(r.text for r in responses)]:
         assert WEBHOOK not in text and "s3cr3t" not in text
+
+
+# -- retry after a failed run --
+
+
+def _has_mark(app: FastAPI) -> bool:
+    return app.state.sync_plan_store.has_unfinalized(str(app.state.settings.db_path.resolve()))
+
+
+def _add_new_file(app: FastAPI) -> None:
+    _bucket(app).put_json(
+        "news_data/20261224/telegram_bumgore_20261224.json", _telegram_file("20261224", 5000, "새 글입니다.")
+    )
+
+
+def _last_history(app: FastAPI) -> dict[str, Any]:
+    cfg = app.state.settings
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        return dict(conn.execute("SELECT * FROM sync_history ORDER BY id DESC LIMIT 1").fetchone())
+
+
+def test_retry_uploads_the_snapshot_a_failed_run_could_not(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    bucket = _bucket(app)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post(URL, json={}).json()["status"] == "ok"
+        _add_new_file(app)
+        bucket.upload_error = ConnectionError("503")
+        assert client.post(URL, json={}).status_code == 500
+        bucket.upload_error = None
+        assert [kind for kind, _text in _pending(app)] == ["failure"]
+        assert bucket.generation_of(SNAPSHOT_BLOB) == 1
+        assert _last_history(app)["processed_files"] == 1  # everything but the upload was done
+        assert _has_mark(app)
+        embed_calls = app.state.test_embed_fn.calls
+
+        retry = client.post(URL, json={})
+        assert (retry.status_code, retry.json()["status"]) == (200, "ok")
+        assert retry.json()["sync"]["snapshot_action"] == "uploaded"
+        assert retry.json()["sync"]["processed_files"] == 0
+        assert bucket.generation_of(SNAPSHOT_BLOB) == 2
+        assert [kind for kind, _text in _pending(app)] == ["failure", "recovery"]
+        history = _last_history(app)
+        assert (history["processed_files"], history["upserted_count"], history["embedded_count"]) == (0, 0, 0)
+        assert app.state.test_embed_fn.calls == embed_calls
+        assert not _has_mark(app)
+
+        # The mark is used once: a run with nothing new does not upload again.
+        idle = client.post(URL, json={})
+        assert idle.json()["sync"]["snapshot_action"] is None
+        assert bucket.generation_of(SNAPSHOT_BLOB) == 2
+
+
+@pytest.mark.parametrize("failing_step", ["reload", "listing"])
+def test_failed_run_that_changed_nothing_does_not_disturb_the_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
+) -> None:
+    """A mark here would make the retry skip the reload, embed on the old DB, and end in a 409."""
+    app = _make_app(tmp_path)
+    bucket = _bucket(app)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post(URL, json={}).json()["status"] == "ok"
+        _add_new_file(app)
+        with monkeypatch.context() as patch:
+            if failing_step == "reload":
+                bucket.put_bytes(SNAPSHOT_BLOB, bucket.objects[SNAPSHOT_BLOB].data)  # replaced elsewhere
+                bucket.download_error = ConnectionError("503")
+            else:
+
+                def _unavailable(*_args: Any, **_kwargs: Any) -> None:
+                    raise ConnectionError("503")
+
+                patch.setattr("app.ingestion.sync_service.discover_gcs_files", _unavailable)
+            assert client.post(URL, json={}).status_code == 500
+            bucket.download_error = None
+        assert not _has_mark(app)
+        generation = bucket.generation_of(SNAPSHOT_BLOB)
+        embed_calls = app.state.test_embed_fn.calls
+
+        retry = client.post(URL, json={})
+
+    assert (retry.status_code, retry.json()["status"]) == (200, "ok")
+    assert retry.json()["sync"]["snapshot_reload"] == ("1->2" if failing_step == "reload" else None)
+    assert retry.json()["sync"]["processed_files"] == 1
+    assert app.state.test_embed_fn.calls == embed_calls + 1
+    assert bucket.generation_of(SNAPSHOT_BLOB) == generation + 1
+
+
+@pytest.mark.parametrize(
+    ("exc", "body", "expected_code", "marked"),
+    [
+        (RuntimeError("boom"), {}, 500, True),
+        (RuntimeError("boom"), {"dry_run": True}, 500, False),
+        (ValueError("bad input"), {}, 422, False),
+        (SnapshotConflictError(gcs_uri="gs://test-bucket/x", expected_generation=1), {}, 409, False),
+    ],
+)
+def test_only_an_unexpected_error_of_a_real_run_leaves_a_mark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: Exception,
+    body: dict[str, Any],
+    expected_code: int,
+    marked: bool,
+) -> None:
+    app = _make_app(tmp_path)
+
+    def _write_and_explode(self: SyncService, **_kwargs: Any) -> None:
+        os.utime(self.settings.db_path, ns=(1, 1))  # the DB file changed in every case
+        raise exc
+
+    monkeypatch.setattr(SyncService, "sync_gcs", _write_and_explode)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        asyncio.run(app.state.sync_lock.acquire())
+        assert client.post(URL, json=body).status_code == 409
+        app.state.sync_lock.release()
+        assert not _has_mark(app)
+
+        assert client.post(URL, json=body).status_code == expected_code
+        assert _has_mark(app) is marked
+
+
+def test_mark_compares_the_db_and_wal_files(tmp_path: Path) -> None:
+    db_path = tmp_path / "x.db"
+
+    def marks(before: Any, path: Path = db_path) -> bool:
+        store = SyncPlanStore()
+        mark_changes_not_uploaded(store, path, before)
+        return store.has_unfinalized(str(path.resolve()))
+
+    missing = db_files_state(db_path)
+    assert not marks(missing)
+    db_path.write_bytes(b"1")
+    created = db_files_state(db_path)
+    assert marks(missing) and not marks(created)
+    (tmp_path / "x.db-shm").write_bytes(b"1")  # changed by readers too
+    assert not marks(created)
+    (tmp_path / "x.db-wal").write_bytes(b"1")
+    assert marks(created)
+
+    # A stat that fails for another reason counts as a change.
+    unreadable = db_path / "nested.db"  # NotADirectoryError
+    assert db_files_state(unreadable) is None
+    assert marks(None, unreadable) and marks(None)
+
+
+def test_manual_sync_after_a_failed_upload_is_unchanged(tmp_path: Path) -> None:
+    """POST /sync keeps its behavior: the same retry uploads nothing (known follow-up, not part of F4-1)."""
+    app = _make_app(tmp_path)
+    bucket = _bucket(app)
+    body = {"source": "gcs", "embed": True}
+    with TestClient(app, raise_server_exceptions=False) as client:
+        bucket.upload_error = ConnectionError("503")
+        assert client.post("/api/v1/sync", json=body).status_code == 500
+        bucket.upload_error = None
+        assert not _has_mark(app)
+        again = client.post("/api/v1/sync", json=body)
+    assert (again.status_code, again.json()["snapshot_action"]) == (200, None)
+    assert bucket.generation_of(SNAPSHOT_BLOB) == 0

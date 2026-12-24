@@ -6,6 +6,7 @@ import hmac
 import json
 import asyncio
 import logging
+import pathlib
 import datetime as dt
 from typing import Literal, Iterator, Annotated
 from dataclasses import asdict
@@ -43,7 +44,7 @@ from app.rag.followup import ConversationError, validate_conversation
 from app.search.repository import SearchFilters, SearchRepository
 from app.api.scheduler_auth import SchedulerAuthError, looks_like_jwt, authorize_scheduler_token
 from app.rag.briefing_summary import SummaryResult, BriefingSummarizer
-from app.ingestion.sync_service import SyncResult, SyncService
+from app.ingestion.sync_service import SyncResult, SyncService, SyncPlanStore
 from app.ingestion.sync_notifier import RunReport, finish_scheduled_run
 from app.ingestion.scheduled_sync import classify, clean_job_name, resolve_window, render_log_line
 
@@ -641,6 +642,45 @@ _SCHEDULED_SYNC_LOG_LEVELS = {
 }
 
 
+def db_files_state(db_path: pathlib.Path) -> tuple[tuple[int, int, int] | None, ...] | None:
+    """(inode, size, mtime) of the DB file and its ``-wal`` (None = no such file); None when a stat fails otherwise.
+
+    ``-shm`` is left out because readers change it too.
+    """
+
+    def one(path: pathlib.Path) -> tuple[int, int, int] | None:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return None
+        return st.st_ino, st.st_size, st.st_mtime_ns
+
+    try:
+        return one(db_path), one(db_path.with_name(f"{db_path.name}-wal"))
+    except OSError:
+        return None
+
+
+def mark_changes_not_uploaded(
+    plan_store: SyncPlanStore, db_path: pathlib.Path, before: tuple[tuple[int, int, int] | None, ...] | None
+) -> None:
+    """After a run that ended with an unexpected error, make the next run upload what this one wrote to the DB.
+
+    SyncService uploads only when a run processed or embedded something. When everything but the upload succeeded, the
+    retry finds nothing to do, skips the upload, and reports ``ok`` although the new rows exist only on this instance.
+    An unfinalized session makes the next finalize upload. ``chunk_embedded_count`` is the one counter that does so
+    without inflating the sync_history row.
+
+    Side effects while the mark exists: the next run does not reload a newer snapshot first (if there is one, that run
+    ends in a 409 and the one after it recovers), and /retention/roll refuses to run. So a run that left the DB files
+    as they were (``before``, from db_files_state) gets no mark; a state that could not be read counts as a change.
+    """
+    if before is not None and before == db_files_state(db_path):
+        return
+    marker = SyncResult(sync_source="gcs", date_range="", content_scope="all", chunk_embedded_count=1)
+    plan_store.record_unfinalized(str(db_path.resolve()), marker)  # same key as SyncService
+
+
 @router.post("/sync/scheduled", response_model=ScheduledSyncResponse)
 async def trigger_scheduled_sync(
     request: Request,
@@ -700,14 +740,16 @@ async def trigger_scheduled_sync(
             detail="Another sync operation is already in progress.",
         )
 
+    settings = _get_settings(request)
     async with sync_lock:
         service = SyncService(
-            settings=_get_settings(request),
+            settings=settings,
             storage_client=request.app.state.storage_client,
             embedder=request.app.state.embedder,
             plan_store=request.app.state.sync_plan_store,
             release_db_handles=lambda: _release_db_handles(request),
         )
+        db_files_before = db_files_state(settings.db_path)
         try:
             result = await run_in_threadpool(
                 service.sync_gcs,
@@ -740,6 +782,8 @@ async def trigger_scheduled_sync(
                 detail=str(exc),
             ) from exc
         except Exception as exc:
+            if not options.dry_run:
+                mark_changes_not_uploaded(request.app.state.sync_plan_store, settings.db_path, db_files_before)
             failure = f"{type(exc).__name__}: {exc}"
             log_run("failed", notify=await send_notices("error", ("errors",), failure=failure))
             raise
