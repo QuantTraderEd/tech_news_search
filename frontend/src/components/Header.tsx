@@ -1,4 +1,4 @@
-import { Brain, Clock, Newspaper, RefreshCw, Search, WifiOff } from 'lucide-react';
+import { Brain, ChartColumn, Clock, Newspaper, RefreshCw, Search, WifiOff } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import type { ApiError } from '../api/client';
@@ -18,6 +18,9 @@ export interface HeaderProps {
   onSynced: (result: SyncResponse) => void;
   onTokensSaved: () => void;
   onHome: () => void;
+  /** The trend briefing screen is open (F1-3). */
+  briefingActive: boolean;
+  onToggleBriefing: () => void;
 }
 
 function CountBadge({ icon, label, value, className }: { icon: ReactNode; label: string; value: number | null; className: string }) {
@@ -30,7 +33,7 @@ function CountBadge({ icon, label, value, className }: { icon: ReactNode; label:
   );
 }
 
-/** Service title, 3-source index + embedding counts, last sync time, and the `[데이터 동기화]` modal trigger. */
+/** Service title, 3-source index + embedding counts, last sync time, the `[트렌드 브리핑]` toggle, and the `[데이터 동기화]` modal trigger. */
 export function Header({
   health,
   stats,
@@ -43,6 +46,8 @@ export function Header({
   onSynced,
   onTokensSaved,
   onHome,
+  briefingActive,
+  onToggleBriefing,
 }: HeaderProps) {
   const totals = stats?.totals ?? health?.totals ?? null;
   const lastSynced = stats?.last_synced_at ?? health?.last_synced_at ?? null;
@@ -51,7 +56,7 @@ export function Header({
   return (
     <>
     <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-md">
-      <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:px-6">
+      <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-2 gap-y-2 px-4 py-3 sm:px-6 lg:gap-x-4">
         <button type="button" onClick={onHome} className="flex items-center gap-2.5 text-left" aria-label="처음 화면으로">
           <span className="flex size-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-sky-500 text-white shadow-md shadow-indigo-500/25">
             <Search className="size-[18px]" strokeWidth={2.5} aria-hidden />
@@ -116,11 +121,27 @@ export function Header({
           </div>
           <button
             type="button"
+            onClick={onToggleBriefing}
+            aria-pressed={briefingActive}
+            aria-label="트렌드 브리핑"
+            title="트렌드 브리핑"
+            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-semibold whitespace-nowrap shadow-sm ring-1 transition ring-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 xl:px-3 ${
+              briefingActive ? 'bg-indigo-50 text-indigo-700 ring-indigo-300' : 'bg-white text-slate-700 ring-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <ChartColumn className="size-4" aria-hidden />
+            {/* Labels grow with the width: any wider and the count badges wrap, which makes the sticky header taller. */}
+            <span className="hidden xl:inline">트렌드 브리핑</span>
+          </button>
+          <button
+            type="button"
             onClick={() => onOpenSync('sync')}
+            aria-label="데이터 동기화"
             className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-[13px] font-semibold text-white shadow-sm transition hover:bg-slate-800"
           >
             <RefreshCw className="size-4" aria-hidden />
-            <span>데이터 동기화</span>
+            <span className="lg:hidden">동기화</span>
+            <span className="hidden lg:inline">데이터 동기화</span>
           </button>
         </div>
       </div>

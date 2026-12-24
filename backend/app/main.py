@@ -16,8 +16,10 @@ from app.config import Settings, get_settings
 from app.api.routes import router as api_v1_router
 from app.db.snapshot import bootstrap_database, sqlite_dbpage_available
 from app.rag.service import RagService
+from app.rag.briefing import BriefingService
 from app.rag.embedder import GeminiEmbedder
 from app.search.repository import SearchRepository
+from app.rag.briefing_summary import BriefingSummarizer
 from app.ingestion.sync_service import SyncPlanStore
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,18 @@ def create_app(
     application.state.rag_service = resolved_rag
     application.state.sync_lock = asyncio.Lock()
     application.state.sync_plan_store = SyncPlanStore()
+
+    # F1-3: the briefing reads the RAG vector cache. None for test doubles without one (the API says `unavailable`).
+    retriever = getattr(resolved_rag, "retriever", None)
+    vector_cache = getattr(retriever, "vector_cache", None)
+    application.state.briefing_service = (
+        BriefingService(vector_cache, retriever.db_path, cfg) if vector_cache is not None else None
+    )
+    application.state.briefing_summarizer = (
+        BriefingSummarizer(cfg, retriever.db_path, client_provider=getattr(resolved_rag, "genai_client", None))
+        if vector_cache is not None
+        else None
+    )
 
     application.add_middleware(
         CORSMiddleware,

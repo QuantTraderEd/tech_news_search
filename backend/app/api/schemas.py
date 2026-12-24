@@ -119,6 +119,76 @@ class SimilarContentsResponse(BaseModel):
     items: list[SimilarContentItem] = Field(default_factory=list)
 
 
+class BriefingDocModel(BaseModel):
+    """A representative post of an issue (F1-3). ``number`` is what the issue summary cites as ``[n]``."""
+
+    number: int
+    id: int
+    source_type: Literal["news", "twitter", "telegram"]
+    source: str
+    source_label: str
+    published_date: str
+    published_at: str
+    title: str
+    url: str
+    score: float
+
+
+class BriefingIssueModel(BaseModel):
+    key: str
+    rank: int
+    title: str
+    source_count: int
+    doc_count: int
+    type_counts: dict[str, int]  # only the source types the issue has
+    first_date: str
+    last_date: str
+    docs: list[BriefingDocModel]
+
+
+class BriefingResponse(BaseModel):
+    """GET /briefing (F1-3). Every status is HTTP 200; the dates are null when no window could be determined."""
+
+    status: Literal["ok", "empty", "unavailable", "disabled"]
+    period: Literal["daily", "weekly"]
+    date: str | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+    doc_count: int = 0
+    eligible_count: int = 0
+    truncated: bool = False
+    summary_enabled: bool
+    issues: list[BriefingIssueModel] = Field(default_factory=list)
+
+
+class BriefingSummaryRequest(BaseModel):
+    """POST /briefing/summary: an issue of the current briefing by ``key`` (documents are never named by the client)."""
+
+    period: Literal["daily", "weekly"] = "daily"
+    date: str | None = None
+    key: str = Field(..., pattern=r"^[0-9a-f]{12}$")
+
+
+class BriefingViewsModel(BaseModel):
+    news: str | None = None
+    twitter: str | None = None
+    telegram: str | None = None
+
+
+class BriefingSummaryResponse(BaseModel):
+    """Every status is HTTP 200; the texts are null and ``cited`` is empty unless ``status`` is ``ok``."""
+
+    key: str
+    status: Literal["ok", "stale", "disabled", "unavailable", "failed"]
+    title: str | None = None
+    overview: str | None = None
+    views: BriefingViewsModel = Field(default_factory=BriefingViewsModel)
+    cited: list[int] = Field(default_factory=list)
+    model: str | None = None
+    cached: bool = False
+    elapsed_ms: float = 0.0
+
+
 class NewsSourceStat(BaseModel):
     source: str
     label: str

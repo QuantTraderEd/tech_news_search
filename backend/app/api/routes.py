@@ -24,16 +24,21 @@ from app.api.schemas import (
     HealthResponse,
     RagAskResponse,
     SearchResponse,
+    BriefingResponse,
     RetentionRollRequest,
     RetentionRollResponse,
+    BriefingSummaryRequest,
+    BriefingSummaryResponse,
     SimilarContentsResponse,
     RagAskConversationResponse,
 )
 from app.db.snapshot import SnapshotConflictError
 from app.rag.service import RagService, RagConversationAnswer, RagNotConfiguredError
 from app.rag.similar import find_similar
+from app.rag.briefing import MAX_LIMIT, DEFAULT_LIMIT, BriefingService, briefing_without_issues
 from app.rag.followup import ConversationError, validate_conversation
 from app.search.repository import SearchFilters, SearchRepository
+from app.rag.briefing_summary import SummaryResult, BriefingSummarizer
 from app.ingestion.sync_service import SyncService
 
 # Integers outside SQLite's signed 64-bit INTEGER raise OverflowError when bound, so they are rejected with 422 here.
@@ -130,6 +135,13 @@ def _validate_iso_date(value: str | None, field_name: str) -> str | None:
             detail=f"Invalid {field_name} '{cleaned}'. Expected YYYY-MM-DD.",
         ) from exc
     return cleaned
+
+
+def _parse_anchor(value: str | None) -> dt.date | None:
+    """The optional ``date`` of the briefing endpoints (422 when malformed)."""
+    cleaned = _validate_iso_date(value, "date")
+    # strptime also takes unpadded values such as 2026-12-3, which date.fromisoformat() rejects.
+    return dt.datetime.strptime(cleaned, "%Y-%m-%d").date() if cleaned else None
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -255,6 +267,74 @@ async def get_similar_contents(
         content_id=result.content_id,
         status=result.status,
         items=[asdict(item) for item in result.items],
+    )
+
+
+@router.get(
+    "/briefing",
+    response_model=BriefingResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def get_briefing(
+    request: Request,
+    period: Literal["daily", "weekly"] = Query("daily", description="daily (2 calendar days) | weekly (7)"),
+    date: str | None = Query(default=None, description="Last day of the window (YYYY-MM-DD, default: latest)"),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
+    settings: Settings = Depends(_get_settings),
+) -> BriefingResponse:
+    """F1-3: issues that several sources covered in the period, from stored embeddings (never calls Gemini).
+
+    Like the similar-posts endpoint, ``disabled`` and ``unavailable`` during a sync do not touch the vector cache.
+    """
+    anchor = _parse_anchor(date)
+    service: BriefingService | None = request.app.state.briefing_service
+    if not settings.briefing_enabled:
+        briefing = briefing_without_issues("disabled", period, anchor)
+    elif service is None or request.app.state.sync_lock.locked():
+        briefing = briefing_without_issues("unavailable", period, anchor)
+    else:
+        briefing = await run_in_threadpool(service.get, period, anchor, limit)
+    return BriefingResponse(**asdict(briefing), summary_enabled=settings.briefing_summary_enabled)
+
+
+def _summarize_issue(
+    service: BriefingService, summarizer: BriefingSummarizer, period: str, anchor: dt.date | None, key: str
+) -> SummaryResult:
+    # One lookup answers both questions: a second one could see another index and call a valid key stale.
+    briefing = service.get(period, anchor, MAX_LIMIT)
+    if briefing.status == "unavailable":
+        return SummaryResult(key, "unavailable")
+    issue = briefing.find_issue(key)
+    return summarizer.summarize(issue) if issue is not None else SummaryResult(key, "stale")
+
+
+@router.post(
+    "/briefing/summary",
+    response_model=BriefingSummaryResponse,
+    dependencies=[Depends(verify_app_access)],
+)
+async def summarize_briefing_issue(
+    payload: BriefingSummaryRequest,
+    request: Request,
+    settings: Settings = Depends(_get_settings),
+) -> BriefingSummaryResponse:
+    """F1-3: Gemini summary of one issue of the current briefing (at most one generation, cached by issue key)."""
+    anchor = _parse_anchor(payload.date)
+    service: BriefingService | None = request.app.state.briefing_service
+    summarizer: BriefingSummarizer | None = request.app.state.briefing_summarizer
+    if not (settings.briefing_enabled and settings.briefing_summary_enabled):
+        result = SummaryResult(payload.key, "disabled")
+    elif service is None or summarizer is None or request.app.state.sync_lock.locked():
+        result = SummaryResult(payload.key, "unavailable")
+    else:
+        result = await run_in_threadpool(_summarize_issue, service, summarizer, payload.period, anchor, payload.key)
+    return BriefingSummaryResponse(
+        key=result.key,
+        status=result.status,
+        **(asdict(result.summary) if result.summary is not None else {}),
+        model=result.model,
+        cached=result.cached,
+        elapsed_ms=result.elapsed_ms,
     )
 
 

@@ -486,6 +486,10 @@ class RagService:
             self._genai_client = genai.Client(api_key=api_key)
         return self._genai_client
 
+    def genai_client(self) -> Any:
+        """The shared Gemini client (F1-3 briefing summaries); raises RagNotConfiguredError without an API key."""
+        return self._get_client()
+
     def _generation_config(self, system_instruction: str) -> Any:
         """Gemini config shared by streaming and non-streaming RAG generation."""
         from google.genai import types

@@ -442,6 +442,8 @@ Base URL: 로컬 `http://localhost:8080`, 배포 `https://<firebase-domain>` (Sw
 | `GET` | `/api/v1/search` | 통합·뉴스·X·텔레그램 키워드 검색 + 패싯 집계 | `X-Access-Token` |
 | `GET` | `/api/v1/contents/{id}` | 단건 상세 (뉴스 전문 / 번역+영문 원문+이미지 / 텔레그램 전문+조회수) | `X-Access-Token` |
 | `GET` | `/api/v1/contents/{id}/similar` | 다른 출처의 관련 글 최대 `limit`(1~10, 기본 6)개. 저장된 임베딩만 사용(Gemini 호출 없음). `status`: `ok`·`too_short`·`no_embedding`·`unavailable`(동기화 중·캐시 불가)·`disabled`(`SIMILAR_CONTENTS_ENABLED=false`) | `X-Access-Token` |
+| `GET` | `/api/v1/briefing` | 트렌드 브리핑: 최근 이틀(`period=daily`, 기본)·7일(`weekly`)에 출처 3곳 이상이 함께 다룬 이슈 최대 `limit`(1~10, 기본 7)개와 대표 글. 저장된 임베딩만 사용(Gemini 호출 없음). `date`(`YYYY-MM-DD`)를 비우면 최신 날짜 기준. `status`: `ok`·`empty`·`unavailable`(동기화 중·캐시 불가)·`disabled` | `X-Access-Token` |
+| `POST` | `/api/v1/briefing/summary` | 브리핑 이슈 하나(`key`)의 제목·핵심·출처 종류별 시각 요약(Gemini 생성 1회, 서버 메모리에 캐시). `status`: `ok`·`stale`(이슈가 바뀜)·`unavailable`·`failed`·`disabled` | `X-Access-Token` |
 | `GET` | `/api/v1/stats` | 유형별 총계, 매체·X 사용자·텔레그램 채널·섹션별 건수, 날짜 범위, 보관 기간(`retention`: 하한일·개월 수·마지막 롤링, 없으면 `null`) | `X-Access-Token` |
 | `POST` | `/api/v1/rag/ask` | 하이브리드 RAG 분석 답변 + 근거 발췌 + 실제 원문 URL (`stream: true` 시 SSE) | `X-Access-Token` |
 | `POST` | `/api/v1/sync` | 로컬/GCS 증분 동기화(+임베딩·스냅샷 업로드). 응답 `skipped_retention`·`retention_floor` | `X-Access-Token` + `X-Sync-Token` |
@@ -482,6 +484,8 @@ curl -X POST localhost:8080/api/v1/sync -H 'Content-Type: application/json' \
 `POST /api/v1/rag/ask` 요청 필드: `question`(1~500자), 검색과 같은 출처·기간 필터, `top_k`(1~25, 기본 12), `stream`. 비스트리밍 응답은 `answer`, `references[]`(`ref_index`, `cited`, `title`, `url`, `source_label`, `published_date`, `relevant_text` …), `expanded_keywords`, `model`, `elapsed_ms`를 반환합니다. Gemini 키가 없으면 `503`(SSE는 `error` 이벤트)을 반환합니다.
 
 **후속 질문(멀티턴)**: 요청에 `conversation`을 붙이면 앞 답변의 근거 번호를 이어 쓰는 후속 질문이 됩니다. 서버는 대화를 저장하지 않으므로 클라이언트가 매번 `turns[]`(앞 턴의 `question`, `answer` 앞부분, 그 턴에 보인 `ref_indices`, 인용한 `cited`), 번호표 `references[]`(`{"ref_index", "id"}`, 지금까지 화면에 나간 번호 → 문서 ID), `mode`(`auto`·`reanalyze`·`search`), `suggest`를 보냅니다. 첫 질문은 `{"turns": []}`로 보냅니다. 한 번 나간 번호는 대화 끝까지 같은 문서를 가리키고, 새로 찾은 문서는 번호표 최대값 다음 번호를 받습니다. 제목·URL·발췌는 항상 서버 DB 값입니다. 응답은 `references` 이벤트(JSON 응답은 본문)에 `conversation` 메아리(`turn`, 실제 `mode`·`mode_reason`, 이번 턴 `ref_indices`, `new_ref_indices`, `missing_ref_indices`, `dropped_ref_indices`, `max_turns`, `suggest`)를 싣고, `done` 뒤에 추천 후속 질문 `suggestions` 이벤트(`{"questions": [...]}`, 최대 3개, JSON은 `suggested_questions`)를 보냅니다. `conversation`이 없는 요청은 이전과 똑같이 동작합니다. 설정: `RAG_FOLLOWUP_ENABLED`(기본 `true`, `false`면 `conversation`을 무시), `RAG_FOLLOWUP_MAX_TURNS`(첫 질문 포함 턴 한도, 기본 5, 2~8), `RAG_FOLLOWUP_MAX_DOCS`(후속 턴 근거 문서 상한, 기본 20, 12~40), `RAG_FOLLOWUP_SUGGESTIONS_ENABLED`(추천 질문 생성, 기본 `true`, 켜면 `conversation`이 있는 답변마다 작은 생성 호출 1회가 더해짐).
+
+**트렌드 브리핑(F1-3)**: 기간 안 글의 저장된 임베딩을 서로 다른 출처끼리 비교해 이슈로 묶고, 출처 수가 많은 순으로 보여 줍니다. 이슈마다 대표 글을 출처 종류별 최대 3개(`docs[]`, 번호 `number`) 싣고, 요약은 이 대표 글만 근거로 만들며 `[n]`은 그 번호입니다. 요약 요청은 브리핑 응답의 `period`·`date`와 이슈의 `key`(대표 글과 그 번호 순서로 정해짐)를 그대로 보냅니다(`{"period": "daily", "date": "2026-12-23", "key": "8b3f3b4fe910"}`). 결과는 DB에 저장하지 않으므로 서버가 다시 뜨면 요약을 새로 생성합니다. 설정: `BRIEFING_ENABLED`(기본 `true`, `false`면 두 API 모두 `disabled`), `BRIEFING_SUMMARY_ENABLED`(기본 `false`. `true`로 켜면 브리핑을 열 때 이슈마다 Gemini 요약을 생성하고, 꺼 두면 이슈 목록과 대표 글만 보임).
 
 **Markdown 내보내기(F1-4)**: AI 분석 답변 카드 아래 `Markdown 복사`·`.md 내려받기`는 본문 끝에 `## 참고 출처`(답변이 인용한 문서만, `- [n] [출처] 제목 (KST 날짜) - <URL>`)를 붙인 문서를 만듭니다. 질문이 2개 이상이면 대화 아래 `대화 전체 내보내기`로 모든 질문·답변과 합친 참고 출처를 한 파일에 담습니다. 브라우저 안에서만 만들며 서버를 부르지 않습니다.
 

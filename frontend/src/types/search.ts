@@ -181,6 +181,80 @@ export interface SimilarContentsResponse {
 }
 
 // ---------------------------------------------------------------------------------------------
+// GET /api/v1/briefing, POST /api/v1/briefing/summary (F1-3)
+// ---------------------------------------------------------------------------------------------
+
+export type BriefingPeriod = 'daily' | 'weekly';
+export type BriefingStatus = 'ok' | 'empty' | 'unavailable' | 'disabled';
+
+/** schemas.BriefingDocModel (`score` is for debugging only and never rendered) */
+export interface BriefingDoc {
+  /** Citation number of the document inside its issue: 1..K. */
+  number: number;
+  id: number;
+  source_type: SourceType;
+  source: string;
+  source_label: string;
+  published_date: string;
+  published_at: string;
+  title: string;
+  url: string;
+  score: number;
+}
+
+/** schemas.BriefingIssueModel */
+export interface BriefingIssue {
+  /** 12 hex digits derived from the document ids; identifies the issue in a summary request. */
+  key: string;
+  rank: number;
+  /** Provisional title (title of the seed document) until a summary supplies one. */
+  title: string;
+  source_count: number;
+  doc_count: number;
+  /** Source types without a document are absent. */
+  type_counts: Partial<Record<SourceType, number>>;
+  first_date: string;
+  last_date: string;
+  docs: BriefingDoc[];
+}
+
+/** schemas.BriefingResponse: dates may be null unless `status` is `ok`. */
+export interface BriefingResponse {
+  status: BriefingStatus;
+  period: BriefingPeriod;
+  date: string | null;
+  date_from: string | null;
+  date_to: string | null;
+  doc_count: number;
+  eligible_count: number;
+  truncated: boolean;
+  summary_enabled: boolean;
+  issues: BriefingIssue[];
+}
+
+/** schemas.BriefingSummaryRequest: `date` is the `date` of the briefing on screen. */
+export interface BriefingSummaryRequest {
+  period: BriefingPeriod;
+  date: string | null;
+  key: string;
+}
+
+export type BriefingSummaryStatus = 'ok' | 'stale' | 'disabled' | 'unavailable' | 'failed';
+
+/** schemas.BriefingSummaryResponse: text fields are null and `cited` is empty unless `status` is `ok`. */
+export interface BriefingSummaryResponse {
+  key: string;
+  status: BriefingSummaryStatus;
+  title: string | null;
+  overview: string | null;
+  views: Record<SourceType, string | null>;
+  cited: number[];
+  model: string | null;
+  cached: boolean;
+  elapsed_ms: number;
+}
+
+// ---------------------------------------------------------------------------------------------
 // GET /api/v1/stats
 // ---------------------------------------------------------------------------------------------
 
