@@ -215,8 +215,18 @@ def deliver(
 # -- Mattermost incoming webhook --
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Turns every 3xx answer into an HTTPError; following it would drop the message body and look like a success."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
 def send_to_mattermost(webhook_url: str, text: str, *, timeout: float = 10.0) -> None:
-    """Post one message; every failure becomes a NotifyError that does not repeat the original text (it may hold the URL)."""
+    """Post one message; only a 2xx answer counts as sent.
+
+    Every failure becomes a NotifyError that does not repeat the original text, which may hold the URL.
+    """
     try:
         request = urllib.request.Request(
             webhook_url,
@@ -224,7 +234,7 @@ def send_to_mattermost(webhook_url: str, text: str, *, timeout: float = 10.0) ->
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=timeout):
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout):
             pass
     except urllib.error.HTTPError as exc:
         raise NotifyError(f"HTTP {exc.code}") from None

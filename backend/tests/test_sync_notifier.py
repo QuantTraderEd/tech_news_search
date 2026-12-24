@@ -6,10 +6,12 @@ import io
 import json
 import logging
 import datetime as dt
+import threading
 import dataclasses
 import urllib.error
 import urllib.request
 from functools import partial
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import pytest
 
@@ -285,11 +287,11 @@ def test_send_to_mattermost_posts_json_and_scrubs_the_url(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     seen: list[tuple[urllib.request.Request, float]] = []
 
-    def ok(request, timeout=None):
+    def ok(_opener, request, data=None, timeout=None):
         seen.append((request, timeout))
         return io.BytesIO(b"ok")
 
-    monkeypatch.setattr(urllib.request, "urlopen", ok)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", ok)
     make_sender(WEBHOOK)("안녕\n- `x`")
     request, timeout = seen[0]
     assert request.full_url == WEBHOOK
@@ -304,17 +306,73 @@ def test_send_to_mattermost_posts_json_and_scrubs_the_url(monkeypatch, caplog):
         (TimeoutError(WEBHOOK), "TimeoutError"),
         (ValueError(f"unknown url type: {WEBHOOK}"), "ValueError"),
     ]:
-        def fail(request, timeout=None, error=error):
+        def fail(_opener, request, data=None, timeout=None, error=error):
             raise error
 
-        monkeypatch.setattr(urllib.request, "urlopen", fail)
+        monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail)
         with pytest.raises(NotifyError) as caught:
             send_to_mattermost(WEBHOOK, "x")
         assert str(caught.value) == expected
-        assert caught.value.__suppress_context__
+        # The original exception holds the URL, so it must not be chained.
+        assert caught.value.__cause__ is None and caught.value.__suppress_context__
         assert deliver({**empty_state(), "pending": [_notice("x")]}, make_sender(WEBHOOK)) == 0
     assert "HTTP 500" in caplog.text
     assert "s3cr3t" not in caplog.text
+
+
+@pytest.fixture
+def webhook_server(monkeypatch):
+    """Loopback server: /hooks/... answers with the code in the path and a Location, any other path with 200."""
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    requests: list[tuple[str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            requests.append((self.command, self.path))
+            code = int(self.path.rsplit("/", 1)[1]) if self.path.startswith("/hooks/") else 200
+            self.send_response(code)
+            if 300 <= code < 400:
+                self.send_header("Location", "/login-s3cr3t")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _answer
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}", requests
+    server.shutdown()
+    thread.join()
+    server.server_close()
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_send_to_mattermost_treats_a_redirect_as_a_failed_send(webhook_server, caplog, code):
+    caplog.set_level(logging.DEBUG)
+    base, requests = webhook_server
+    path = f"/hooks/s3cr3t/{code}"
+    with pytest.raises(NotifyError) as caught:
+        send_to_mattermost(base + path, "x")
+    assert str(caught.value) == f"HTTP {code}"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert requests == [("POST", path)]  # the Location was not followed
+
+    state = {**empty_state(), "pending": [_notice("x")]}
+    assert deliver(state, make_sender(base + path)) == 0
+    assert len(state["pending"]) == 1
+    assert f"HTTP {code}" in caplog.text
+    assert "s3cr3t" not in caplog.text and base not in caplog.text
+
+
+def test_send_to_mattermost_accepts_a_2xx_answer(webhook_server):
+    base, requests = webhook_server
+    send_to_mattermost(f"{base}/hooks/s3cr3t/200", "x")
+    assert requests == [("POST", "/hooks/s3cr3t/200")]
 
 
 def test_make_sender_without_a_webhook():

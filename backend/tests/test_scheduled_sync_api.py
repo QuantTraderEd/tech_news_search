@@ -621,13 +621,13 @@ def test_webhook_url_never_appears_in_logs_or_responses(
     posted: list[str] = []
     server_up = False
 
-    def _fake_urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+    def _fake_open(_opener: Any, request: urllib.request.Request, data: Any = None, timeout: Any = None) -> io.BytesIO:
         posted.append(request.full_url)
         if not server_up:
             raise urllib.error.URLError(f"cannot reach {request.full_url}")
         return io.BytesIO(b"ok")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open)
     app = _make_app(tmp_path, webhook=WEBHOOK)
     _break_file(app)
     responses = []
