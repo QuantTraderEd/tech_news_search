@@ -22,6 +22,8 @@ SYNC_SCRIPT = PROJECT_ROOT / "scripts" / "sync_prod.sh"
 
 API_URL = "https://search-api.example.run.app"
 JOB = "tech-news-search-scheduler-trigger"
+JOB_2ND = "tech-news-search-2nd-scheduler-trigger"
+SCHEDULES = {JOB: "40 1,8,12,20 * * *", JOB_2ND: "0 8,19,22 * * *"}
 DEFAULT_BODY = '{"lookback_days":3,"max_embed":1000,"time_budget_sec":420,"notify":true,"max_gap_hours":12}'
 ALLOWED_TOOLS = ("bash", "basename", "cat", "mktemp", "rm")
 CHANGES = ("create", "update", "pause", "resume", "run", "delete")
@@ -39,9 +41,10 @@ case "$1 $2 $3" in
             echo "ERROR: (gcloud.scheduler.jobs.describe) NOT_FOUND: Job not found." >&2
             exit "${FAKE_DESCRIBE_EXIT}"
         fi
-        echo "${FAKE_JOB_STATE:-ENABLED}"
+        [[ "$4" == "${FAKE_PAUSED_JOB:-}" ]] && echo PAUSED || echo "${FAKE_JOB_STATE:-ENABLED}"
         ;;
     "scheduler jobs ${FAKE_FAILING_COMMAND:-none}")
+        [[ -n "${FAKE_FAILING_JOB:-}" && "$4" != "${FAKE_FAILING_JOB}" ]] && exit 0
         echo "ERROR: PERMISSION_DENIED" >&2
         exit 1
         ;;
@@ -138,7 +141,8 @@ def test_apply_dry_run_prints_the_plan_and_changes_nothing(scheduler, describe_e
     result = scheduler("apply", "-n", "--paused", FAKE_DESCRIBE_EXIT=describe_exit)
     assert result.code == 0, result.output
     for expected in (
-        "40 8,14,20,23 * * *",
+        *SCHEDULES,
+        *SCHEDULES.values(),
         "Asia/Seoul",
         f"{API_URL}/api/v1/sync/scheduled",
         DEFAULT_BODY,
@@ -150,60 +154,76 @@ def test_apply_dry_run_prints_the_plan_and_changes_nothing(scheduler, describe_e
     assert result.changes == []
 
 
-def test_apply_creates_the_job_with_oidc_when_missing(scheduler) -> None:
+def test_apply_creates_both_jobs_with_oidc_when_missing(scheduler) -> None:
     result = scheduler("apply", "-y", FAKE_DESCRIBE_EXIT="1")
     assert result.code == 0, result.output
-    (create,) = result.changes
-    assert create[:5] == ["scheduler", "jobs", "create", "http", JOB]
-    for expected in (
-        "--location=asia-northeast3",
-        "--project=example-project",
-        "--schedule=40 8,14,20,23 * * *",
-        "--time-zone=Asia/Seoul",
-        f"--uri={API_URL}/api/v1/sync/scheduled",
-        "--oidc-service-account-email=sa-pvt-pjt-cloudschd@example-project.iam.gserviceaccount.com",
-        f"--oidc-token-audience={API_URL}",
-        "--headers=Content-Type=application/json",
-        "--attempt-deadline=630s",
-        "--max-retry-attempts=2",
-        "--min-backoff=120s",
-        "--max-backoff=600s",
-    ):
-        assert expected in create
-    assert any(arg.startswith("--message-body-from-file=") for arg in create)
+    assert [call[:5] for call in result.changes] == [["scheduler", "jobs", "create", "http", job] for job in SCHEDULES]
+    for create, schedule in zip(result.changes, SCHEDULES.values(), strict=True):
+        for expected in (
+            "--location=asia-northeast3",
+            "--project=example-project",
+            f"--schedule={schedule}",
+            "--time-zone=Asia/Seoul",
+            f"--uri={API_URL}/api/v1/sync/scheduled",
+            "--oidc-service-account-email=sa-pvt-pjt-cloudschd@example-project.iam.gserviceaccount.com",
+            f"--oidc-token-audience={API_URL}",
+            "--headers=Content-Type=application/json",
+            "--attempt-deadline=630s",
+            "--max-retry-attempts=2",
+            "--min-backoff=120s",
+            "--max-backoff=600s",
+        ):
+            assert expected in create
+        assert any(arg.startswith("--message-body-from-file=") for arg in create)
     assert result.body == DEFAULT_BODY
     assert f"SCHEDULED_SYNC_OIDC_AUDIENCE={API_URL}" in result.output
 
 
-def test_apply_updates_an_existing_job(scheduler) -> None:
+def test_apply_updates_existing_jobs(scheduler) -> None:
     result = scheduler("apply", "-y")
     assert result.code == 0, result.output
-    (update,) = result.changes
-    assert update[:5] == ["scheduler", "jobs", "update", "http", JOB]
-    assert "--update-headers=Content-Type=application/json" in update
-    assert not any(arg.startswith("--headers") for arg in update)
+    assert [call[:5] for call in result.changes] == [["scheduler", "jobs", "update", "http", job] for job in SCHEDULES]
+    for update in result.changes:
+        assert "--update-headers=Content-Type=application/json" in update
+        assert not any(arg.startswith("--headers") for arg in update)
     assert result.body == DEFAULT_BODY
+
+
+@pytest.mark.parametrize("job", [JOB, JOB_2ND])
+def test_scheduler_job_limits_apply_to_one_job(scheduler, job: str) -> None:
+    result = scheduler("apply", "-y", SCHEDULER_JOB=job)
+    assert result.code == 0, result.output
+    (update,) = result.changes
+    assert update[4] == job and f"--schedule={SCHEDULES[job]}" in update
+
+    result = scheduler("apply", "-y", "--schedule", "5 9 * * *", SCHEDULER_JOB=job)
+    assert result.code == 0, result.output
+    (update,) = result.changes
+    assert update[4] == job and "--schedule=5 9 * * *" in update
+
+
+def test_schedule_needs_one_job_and_an_unknown_job_needs_a_schedule(scheduler) -> None:
+    result = scheduler("apply", "-y", "--schedule", "5 9 * * *")  # would give both jobs the same times
+    assert (result.code, result.calls) == (2, []), result.output
+    assert "SCHEDULER_JOB" in result.output
+    result = scheduler("apply", "-y", SCHEDULER_JOB="another-job")
+    assert (result.code, result.calls) == (2, []), result.output
+    assert "--schedule" in result.output
 
 
 def test_apply_paused_pauses_after_creating(scheduler) -> None:
     result = scheduler("apply", "--paused", "-y", FAKE_DESCRIBE_EXIT="1")
     assert result.code == 0, result.output
-    assert [call[2] for call in result.changes] == ["create", "pause"]
-    assert result.calls[-1][:4] == ["scheduler", "jobs", "pause", JOB]
+    assert [call[2] for call in result.changes] == ["create", "pause", "create", "pause"]
+    assert [call[3] for call in result.changes if call[2] == "pause"] == [JOB, JOB_2ND]
     assert "--location=asia-northeast3" in result.calls[-1]
 
 
-def test_apply_paused_pauses_an_enabled_job_after_updating(scheduler) -> None:
-    result = scheduler("apply", "--paused", "-y", FAKE_JOB_STATE="ENABLED")
+def test_apply_paused_pauses_only_enabled_jobs_after_updating(scheduler) -> None:
+    result = scheduler("apply", "--paused", "-y", FAKE_PAUSED_JOB=JOB)
     assert result.code == 0, result.output
-    assert [call[2] for call in result.changes] == ["update", "pause"]
-    assert result.calls[-1][:4] == ["scheduler", "jobs", "pause", JOB]
-
-
-def test_apply_paused_leaves_an_already_paused_job_paused(scheduler) -> None:
-    result = scheduler("apply", "--paused", "-y", FAKE_JOB_STATE="PAUSED")
-    assert result.code == 0, result.output
-    assert [call[2] for call in result.changes] == ["update"]
+    assert [call[2] for call in result.changes] == ["update", "update", "pause"]
+    assert result.calls[-1][:4] == ["scheduler", "jobs", "pause", JOB_2ND]
 
 
 def test_options_change_the_body(scheduler) -> None:
@@ -220,18 +240,52 @@ def test_changes_need_yes_when_not_interactive(scheduler, command: str) -> None:
     assert result.changes == []
 
 
-@pytest.mark.parametrize("command", ["pause", "resume", "run"])
-def test_single_step_commands_only_touch_the_job(scheduler, command: str) -> None:
+@pytest.mark.parametrize(("command", "state"), [("pause", "ENABLED"), ("resume", "PAUSED")])
+def test_pause_and_resume_cover_both_jobs(scheduler, command: str, state: str) -> None:
     # No URL and no project are needed: pausing must work even when Cloud Run cannot be looked up.
-    result = scheduler(command, "-y", PROD_API_URL=None, GCP_PROJECT=None)
+    result = scheduler(command, "-y", PROD_API_URL=None, GCP_PROJECT=None, FAKE_JOB_STATE=state)
     assert result.code == 0, result.output
-    assert result.calls == [["scheduler", "jobs", command, JOB, "--location=asia-northeast3"]]
+    assert result.changes == [["scheduler", "jobs", command, job, "--location=asia-northeast3"] for job in SCHEDULES]
+    assert all(call[:2] == ["scheduler", "jobs"] for call in result.calls)
+
+    result = scheduler(command, "-y", FAKE_JOB_STATE=state, SCHEDULER_JOB=JOB_2ND)
+    assert [call[3] for call in result.changes] == [JOB_2ND]
 
 
-def test_status_only_reads(scheduler) -> None:
+@pytest.mark.parametrize(("command", "state"), [("pause", "PAUSED"), ("resume", "ENABLED")])
+def test_pause_and_resume_skip_jobs_already_in_that_state(scheduler, command: str, state: str) -> None:
+    result = scheduler(command, "-y", FAKE_JOB_STATE=state)  # Cloud Scheduler refuses these calls
+    assert result.code == 0, result.output
+    assert result.changes == []
+    assert "이미" in result.output
+
+
+def test_pause_goes_on_after_a_failure_and_names_the_job_still_running(scheduler) -> None:
+    result = scheduler("pause", "-y", FAKE_FAILING_COMMAND="pause", FAKE_FAILING_JOB=JOB)
+    assert result.code == 3, result.output
+    assert [call[3] for call in result.changes] == [JOB, JOB_2ND]
+    assert JOB in result.output.splitlines()[-1] and JOB_2ND not in result.output.splitlines()[-1]
+
+
+@pytest.mark.parametrize("job", [None, JOB_2ND])
+def test_run_starts_one_job(scheduler, job: str | None) -> None:
+    result = scheduler("run", "-y", PROD_API_URL=None, GCP_PROJECT=None, SCHEDULER_JOB=job)  # two at once would be 409
+    assert result.code == 0, result.output
+    assert result.changes == [["scheduler", "jobs", "run", job or JOB, "--location=asia-northeast3"]]
+
+
+def test_run_explains_that_a_paused_job_cannot_run(scheduler) -> None:
+    result = scheduler("run", "-y", FAKE_PAUSED_JOB=JOB)
+    assert result.code == 3, result.output
+    assert result.changes == []
+    assert "resume" in result.output and "pause" in result.output
+
+
+def test_status_only_reads_both_jobs(scheduler) -> None:
     result = scheduler("status")
     assert result.code == 0, result.output
-    assert result.calls and all(call[:4] == ["scheduler", "jobs", "describe", JOB] for call in result.calls)
+    assert {call[3] for call in result.calls} == set(SCHEDULES)
+    assert all(call[:3] == ["scheduler", "jobs", "describe"] for call in result.calls)
 
 
 @pytest.mark.parametrize(
@@ -246,6 +300,7 @@ def test_status_only_reads(scheduler) -> None:
         ("apply", "--time-budget-sec", "600"),
         ("apply", "--max-gap-hours", "169"),
         ("apply", "--schedule"),
+        ("apply", "--schedule", ""),
         ("pause", "-n"),  # must not pause for real
         ("run", "--max-embed", "5"),  # run sends the stored body
     ],

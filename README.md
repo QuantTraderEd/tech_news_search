@@ -433,20 +433,31 @@ scripts/usage_digest.sh --no-db      # 로컬 DB 로 지금 결과 수를 세지
 
 ### 4.11 예약 동기화 (`scripts/scheduler_prod.sh`)
 
-Cloud Scheduler 작업 하나가 정한 시각마다 운영 서비스의 `POST /api/v1/sync/scheduled`를 **Cloud Run URL로 직접** 불러, 최근 폴더의 GCS 증분 동기화 → 임베딩 → 스냅샷 업로드를 사람 없이 한 번에 돌립니다. 이 스크립트는 그 작업을 만들고 고치고 멈추고 지금 실행합니다. 작업은 스케줄러 계정의 OIDC 토큰으로 인증하므로 스크립트가 앱 토큰을 읽거나 보내지 않습니다.
+Cloud Scheduler 작업 두 개가 정한 시각마다 운영 서비스의 `POST /api/v1/sync/scheduled`를 **Cloud Run URL로 직접** 불러, 최근 폴더의 GCS 증분 동기화 → 임베딩 → 스냅샷 업로드를 사람 없이 한 번에 돌립니다. 이 스크립트는 그 작업들을 만들고 고치고 멈추고 지금 실행합니다. 작업은 스케줄러 계정의 OIDC 토큰으로 인증하므로 스크립트가 앱 토큰을 읽거나 보내지 않습니다.
+
+| 작업 | 기본 일정 (한국 시간, 매일) |
+| --- | --- |
+| `tech-news-search-scheduler-trigger` | 01:40·08:40·12:40·20:40 (`40 1,8,12,20 * * *`) |
+| `tech-news-search-2nd-scheduler-trigger` | 08:00·19:00·22:00 (`0 8,19,22 * * *`) |
 
 ```bash
 scripts/scheduler_prod.sh status              # 작업 설정·상태·마지막 실행 (읽기만)
 scripts/scheduler_prod.sh apply -n            # 실행할 gcloud 명령과 본문만 출력 (작업을 바꾸지 않음)
 scripts/scheduler_prod.sh apply --paused -y   # 없으면 만들고 있으면 고친 뒤 멈춘 상태로 둠
-scripts/scheduler_prod.sh run -y              # 지금 한 번 실행 (작업에 저장된 요청 그대로)
+scripts/scheduler_prod.sh run -y              # 첫 작업을 지금 한 번 실행 (작업에 저장된 요청 그대로)
 scripts/scheduler_prod.sh pause -y            # 멈추기 (다시 켜기: resume -y)
+```
+
+명령은 두 작업에 모두 적용됩니다. `run`만 첫 작업 하나를 실행합니다(함께 실행하면 하나는 `409`). 하나만 다루려면 `SCHEDULER_JOB`에 작업 이름을 줍니다.
+
+```bash
+SCHEDULER_JOB=tech-news-search-2nd-scheduler-trigger scripts/scheduler_prod.sh pause -y
 ```
 
 | `apply` 옵션 | 설명 |
 | --- | --- |
 | `-n, --dry-run` / `--paused` | 계획만 출력 / 만들거나 고친 뒤 멈춘 상태로 둠 |
-| `--schedule CRON` / `--time-zone TZ` | 일정 (기본 `40 8,14,20,23 * * *`, `Asia/Seoul`: 매일 08:40·14:40·20:40·23:40) |
+| `--schedule CRON` / `--time-zone TZ` | 일정 (기본: 위 표의 작업별 일정, `Asia/Seoul`). `--schedule`은 `SCHEDULER_JOB`으로 작업 하나를 고른 때만 쓸 수 있음 |
 | `--lookback-days N` | 한국 시간 오늘에서 며칠 전 폴더부터 볼지 (기본 3, 0~14) |
 | `--max-embed N` | 실행 한 번의 임베딩 상한 (기본 1000, 1~20000). 장문 청크에도 같은 상한을 따로 적용 |
 | `--time-budget-sec N` | 파일 적재와 임베딩에 쓰는 시간(초) (기본 420, 60~540). 스냅샷 업로드 같은 마무리는 그 뒤에 함 |
@@ -458,7 +469,8 @@ scripts/scheduler_prod.sh pause -y            # 멈추기 (다시 켜기: resume
 - **알림**: 실패(`error`, 예외로 끝난 실행 포함), 남은 작업(`partial`), 복구(실패나 남은 작업 뒤의 첫 `ok`), 실행 공백을 Mattermost 수신 웹훅(`MATTERMOST_WEBHOOK_URL`)으로 보냅니다. 성공이 이어지면 보내지 않고, 같은 실패나 같은 남은 작업이 이어지면 처음 한 번만 보냅니다. 보내지 못한 알림은 상태 파일(`GCS_BUCKET_NAME` 버킷의 `SCHEDULED_SYNC_STATE_BLOB`)에 남겨 두었다가 다음 실행이 끝난 뒤 오래된 것부터 보냅니다(7일 또는 50개를 넘으면 오래된 것부터 버림). 실행 한 번의 전송이 30초를 넘으면 남은 알림은 다음 실행으로 넘깁니다. 웹훅이 없으면 보관만 합니다. 로컬 모드에는 상태 파일이 없어, 웹훅이 있을 때 그 실행의 알림만 바로 보냅니다. `dry_run`과 `409`는 알림을 만들지 않습니다.
 - **`notify` 값** (응답과 로그): `sent`(모두 보냄), `stored`(보관 중인 알림이 있음), `none`(보낼 알림 없음), `failed`(상태 파일을 읽거나 쓰지 못함. 로컬 모드에서는 보내지 못함), `off`(알림 처리를 하지 않음). 알림에 문제가 생겨도 동기화 결과와 HTTP 상태는 바뀌지 않습니다.
 - **서버 설정**: Cloud Run에 `SCHEDULED_SYNC_OIDC_SERVICE_ACCOUNT`(스케줄러 계정)와 `SCHEDULED_SYNC_OIDC_AUDIENCE`(Cloud Run 서비스 주소)가 둘 다 있어야 스케줄러 호출을 받아들입니다. 없으면 `401`입니다. `apply`는 넣어야 할 값을 출력만 하고 Cloud Run 설정은 바꾸지 않습니다.
-- **멈추기**: `pause`는 작업만 멈추므로 다시 배포할 필요가 없습니다. `apply`로 값을 고쳐도 멈춘 작업은 멈춘 채로 남습니다. **보관 기간 롤링(4.9) 전에는 `pause`, 끝나면 `resume`** 하세요. 롤링과 동기화는 같은 잠금을 쓰고, 미리보기와 실행 사이에 예약 동기화가 끼어들면 계획이 달라져 롤링이 거부될 수 있습니다.
+- **지금 실행**: 멈춘 작업은 Cloud Scheduler가 `run`을 거절합니다. `resume` → `run` → `pause` 순서로 합니다.
+- **멈추기**: `pause`는 두 작업을 모두 멈춥니다. 작업만 멈추므로 다시 배포할 필요가 없습니다. `apply`로 값을 고쳐도 멈춘 작업은 멈춘 채로 남습니다. **보관 기간 롤링(4.9) 전에는 `pause`, 끝나면 `resume`** 하세요. 롤링과 동기화는 같은 잠금을 쓰고, 미리보기와 실행 사이에 예약 동기화가 끼어들면 계획이 달라져 롤링이 거부될 수 있습니다.
 - 변경 명령(`apply`·`pause`·`resume`·`run`)은 확인을 묻고, 비대화식 실행에는 `-y`가 필요합니다. 종료 코드: `0` 완료·출력만·취소, `2` 인자·환경 오류, `3` Cloud Scheduler `gcloud` 명령 실패.
 - 환경변수 `SCHEDULER_JOB`, `SCHEDULER_LOCATION`, `SCHEDULER_SA`, `PROD_API_URL`, `GCP_PROJECT`로 대상을 바꿀 수 있습니다 (`-h` 참고).
 
