@@ -44,6 +44,7 @@ from app.search.repository import SearchFilters, SearchRepository
 from app.api.scheduler_auth import SchedulerAuthError, looks_like_jwt, authorize_scheduler_token
 from app.rag.briefing_summary import SummaryResult, BriefingSummarizer
 from app.ingestion.sync_service import SyncResult, SyncService
+from app.ingestion.sync_notifier import RunReport, finish_scheduled_run
 from app.ingestion.scheduled_sync import classify, clean_job_name, resolve_window, render_log_line
 
 logger = logging.getLogger(__name__)
@@ -651,14 +652,45 @@ async def trigger_scheduled_sync(
 
     The dates come from the server clock (Korean date) because a scheduler body is a fixed string. A finished run
     is always 200, even with ``status=error``: the scheduler retries any other status. Each run logs one line.
+    Failures, leftover work, recoveries, and gaps become Mattermost notices; they never change the HTTP status.
     """
     options = payload or ScheduledSyncRequest()
-    window = resolve_window(request.app.state.utcnow(), options.lookback_days)
+    started_at = request.app.state.utcnow()
+    window = resolve_window(started_at, options.lookback_days)
     job = clean_job_name(job_name)
 
-    def log_run(run_status: str, result: SyncResult | None = None) -> None:
-        line = render_log_line(status=run_status, caller=caller, window=window, result=result, notify="off", job=job)
+    def log_run(run_status: str, result: SyncResult | None = None, notify: str = "off") -> None:
+        line = render_log_line(status=run_status, caller=caller, window=window, result=result, notify=notify, job=job)
         logger.log(_SCHEDULED_SYNC_LOG_LEVELS[run_status], "%s", line)
+
+    async def send_notices(
+        run_status: Literal["ok", "partial", "error"],
+        reasons: tuple[str, ...],
+        *,
+        result: SyncResult | None = None,
+        failure: str | None = None,
+    ) -> Literal["sent", "stored", "none", "failed", "off"]:
+        """Record the run and deliver its notices. Call with sync_lock held: the state file has no other guard."""
+        store, send = request.app.state.notice_store, request.app.state.notice_sender
+        if options.dry_run or not options.notify or (store is None and send is None):
+            return "off"
+        report = RunReport(
+            started_at=started_at,
+            status=run_status,
+            reasons=reasons,
+            date_range=f"{window[0]}..{window[1]}",
+            result=result,
+            failure=failure,
+            job=job,
+        )
+        return await run_in_threadpool(
+            finish_scheduled_run,
+            store,
+            report,
+            send=send,
+            max_gap_hours=options.max_gap_hours,
+            now=request.app.state.utcnow(),
+        )
 
     sync_lock: asyncio.Lock = request.app.state.sync_lock
     if sync_lock.locked():
@@ -699,13 +731,17 @@ async def trigger_scheduled_sync(
                 ),
             ) from exc
         except ValueError as exc:
-            log_run("failed")
+            failure = f"{type(exc).__name__}: {exc}"
+            log_run("failed", notify=await send_notices("error", ("errors",), failure=failure))
+            # A 422 leaves no traceback, so log the cause (one line: the text can repeat request input).
+            logger.error("Scheduled sync rejected: %s", " ".join(failure.split()))
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(exc),
             ) from exc
-        except Exception:
-            log_run("failed")
+        except Exception as exc:
+            failure = f"{type(exc).__name__}: {exc}"
+            log_run("failed", notify=await send_notices("error", ("errors",), failure=failure))
             raise
         finally:
             # Same as trigger_sync: a dry run never writes, so it keeps the stats and vector caches.
@@ -713,19 +749,21 @@ async def trigger_scheduled_sync(
                 _get_repository(request).invalidate_cache()
                 _get_rag_service(request).invalidate_cache()
 
-    if options.dry_run:
-        run_status, reasons = "preview", ()
-    else:
-        verdict = classify(result)
-        run_status, reasons = verdict.status, verdict.reasons
-    log_run(run_status, result)
+        if options.dry_run:
+            run_status, reasons, notify = "preview", (), "off"
+        else:
+            verdict = classify(result)
+            run_status, reasons = verdict.status, verdict.reasons
+            notify = await send_notices(run_status, reasons, result=result)
+
+    log_run(run_status, result, notify)
     return ScheduledSyncResponse(
         status=run_status,
         reasons=list(reasons),
         date_from=window[0],
         date_to=window[1],
         caller=caller,
-        notify="off",
+        notify=notify,
         sync=_to_sync_response(result),
     )
 

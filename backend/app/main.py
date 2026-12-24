@@ -23,6 +23,7 @@ from app.search.repository import SearchRepository
 from app.api.scheduler_auth import verify_google_oidc_token
 from app.rag.briefing_summary import BriefingSummarizer
 from app.ingestion.sync_service import SyncPlanStore
+from app.ingestion.sync_notifier import NoticeStateStore, make_sender
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,11 @@ def create_app(
     # F4-1 scheduled sync: token verifier and clock, replaceable in tests.
     application.state.oidc_verifier = verify_google_oidc_token
     application.state.utcnow = lambda: dt.datetime.now(dt.timezone.utc)
+    # F4-1 notices: the state file needs the snapshot bucket; no webhook means notices are only stored.
+    application.state.notice_store = (
+        NoticeStateStore(cfg, storage_client=storage_client) if cfg.is_cloud_run_snapshot_mode else None
+    )
+    application.state.notice_sender = make_sender(cfg.mattermost_webhook_url)
 
     # F1-3: the briefing reads the RAG vector cache. None for test doubles without one (the API says `unavailable`).
     retriever = getattr(resolved_rag, "retriever", None)

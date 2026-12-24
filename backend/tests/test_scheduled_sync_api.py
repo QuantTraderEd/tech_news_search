@@ -1,10 +1,14 @@
-"""API tests for POST /api/v1/sync/scheduled: caller check, date window, verdict, HTTP status, and run log (F4-1)."""
+"""API tests for POST /api/v1/sync/scheduled: caller check, date window, verdict, HTTP status, run log, and notices (F4-1)."""
 
 from __future__ import annotations
 
+import io
+import json
 import asyncio
 import logging
 import datetime as dt
+import urllib.error
+import urllib.request
 from typing import Any, Mapping
 from pathlib import Path
 from dataclasses import replace
@@ -16,13 +20,17 @@ from fastapi.testclient import TestClient
 from app.main import create_app
 from app.config import get_settings
 from tests.fake_gcs import FakeGcsBucket, FakeStorageClient
-from app.db.snapshot import SnapshotManager
+from app.db.snapshot import SnapshotManager, SnapshotConflictError
 from app.rag.embedder import GeminiEmbedder
 from app.db.connection import init_db, db_session
 from app.ingestion.sync_service import SyncService
+from app.ingestion.sync_notifier import NotifyError
 
 URL = "/api/v1/sync/scheduled"
 SNAPSHOT_BLOB = "search_db/news_search.db.zst"
+STATE_BLOB = "batch_state/test_scheduled_sync.json"
+BROKEN_FILE = "news_data/20261223/telegram_d_ticker_20261223.json"
+WEBHOOK = "https://mattermost.example.com/hooks/s3cr3t"
 SCHEDULER_SA = "scheduler@example-project.iam.gserviceaccount.com"
 AUDIENCE = "https://api.example.run.app"
 TOKEN_HEADERS = {"X-Access-Token": "app-secret", "X-Sync-Token": "sync-secret"}
@@ -70,11 +78,18 @@ def _telegram_file(ymd: str, msg_id: int, text: str) -> list[dict[str, Any]]:
     ]
 
 
-def _make_app(tmp_path: Path, *, tokens: bool = False, oidc: bool = False) -> FastAPI:
+def _make_app(
+    tmp_path: Path,
+    *,
+    tokens: bool = False,
+    oidc: bool = False,
+    webhook: str | None = None,
+    storage_mode: str = "cloud_run_snapshot",
+) -> FastAPI:
     """Snapshot-mode app with one GCS file before the window (20261220) and two inside it (20261221, 20261224)."""
     cfg = replace(
         get_settings(),
-        storage_mode="cloud_run_snapshot",
+        storage_mode=storage_mode,
         db_path=tmp_path / "scheduled.db",
         gcs_bucket_name="test-bucket",
         gcs_news_data_prefix="news_data",
@@ -85,6 +100,8 @@ def _make_app(tmp_path: Path, *, tokens: bool = False, oidc: bool = False) -> Fa
         sync_api_token=TOKEN_HEADERS["X-Sync-Token"] if tokens else None,
         scheduled_sync_oidc_service_account=SCHEDULER_SA if oidc else None,
         scheduled_sync_oidc_audience=AUDIENCE if oidc else None,
+        mattermost_webhook_url=webhook,
+        scheduled_sync_state_blob=STATE_BLOB,
     )
     storage_client = FakeStorageClient()
     bucket = storage_client.bucket("test-bucket")
@@ -319,7 +336,7 @@ def test_scheduled_sync_logs_one_summary_line(tmp_path: Path, caplog: pytest.Log
         [(level, line)] = _logged(caplog)
         assert level == logging.INFO
         assert "status=ok caller=token window=20261221..20261224" in line
-        assert "processed=2" in line and "notify=off" in line
+        assert "processed=2" in line and "notify=none" in line
         assert line.endswith("job=my-job")
 
         # The header is caller-controlled: it must not add fields to the line.
@@ -400,3 +417,238 @@ def test_scheduled_sync_logs_failed_runs_and_reraises_unexpected_errors(
             "finalize": True,
         }
     ]
+
+
+# -- notices --
+
+
+def _break_file(app: FastAPI) -> None:
+    _bucket(app).put_bytes(BROKEN_FILE, b'[{"id": 1, ')
+
+
+def _state(app: FastAPI) -> dict[str, Any]:
+    return json.loads(_bucket(app).objects[STATE_BLOB].data)
+
+
+def _pending(app: FastAPI) -> list[tuple[str, str]]:
+    return [(notice["kind"], notice["text"]) for notice in _state(app)["pending"]]
+
+
+def _raise_from_sync(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
+    def _explode(_self: SyncService, **_kwargs: Any) -> None:
+        raise exc
+
+    monkeypatch.setattr(SyncService, "sync_gcs", _explode)
+
+
+def test_failed_run_stores_a_notice_and_the_next_run_delivers_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _make_app(tmp_path)
+    _break_file(app)
+    sent: list[str] = []
+    lock_held: list[bool] = []
+
+    def _record(text: str) -> None:
+        sent.append(text)
+        lock_held.append(app.state.sync_lock.locked())
+
+    with TestClient(app) as client:
+        failed = client.post(URL, json={}, headers={"X-CloudScheduler-JobName": "my-job"})
+        assert failed.status_code == 200
+        assert (failed.json()["status"], failed.json()["notify"]) == ("error", "stored")
+        [(kind, text)] = _pending(app)
+        assert kind == "failure"
+        assert "2026-12-24 08:40 KST" in text and "`20261221..20261224`" in text and "`my-job`" in text
+        [(_level, line)] = _logged(caplog)
+        assert "status=error" in line and "notify=stored" in line
+
+        caplog.clear()
+        _bucket(app).put_json(BROKEN_FILE, _telegram_file("20261223", 4050, "고친 파일의 글입니다."))
+        app.state.notice_sender = _record
+        fixed = client.post(URL, json={})
+
+    assert fixed.status_code == 200
+    assert (fixed.json()["status"], fixed.json()["notify"]) == ("ok", "sent")
+    assert [text.splitlines()[0] for text in sent] == [
+        "#### ❌ 검색 DB 예약 동기화 실패 (2026-12-24 08:40 KST)",
+        "#### ✅ 검색 DB 예약 동기화 복구 (2026-12-24 08:40 KST)",
+    ]
+    assert lock_held == [True, True]  # two runs must never write the state file at the same time
+    assert not app.state.sync_lock.locked()
+    assert _pending(app) == []
+    [(_level, line)] = _logged(caplog)
+    assert "status=ok" in line and "notify=sent" in line
+
+
+def test_notice_delivery_failure_does_not_change_the_result(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    _break_file(app)
+
+    def _reject(_text: str) -> None:
+        raise NotifyError("HTTP 503")
+
+    app.state.notice_sender = _reject
+    with TestClient(app) as client:
+        response = client.post(URL, json={})
+
+    assert response.status_code == 200
+    assert (response.json()["status"], response.json()["notify"]) == ("error", "stored")
+    assert len(_pending(app)) == 1
+
+
+def test_repeated_identical_failure_notifies_once(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    _break_file(app)
+    with TestClient(app) as client:
+        for _ in range(2):
+            assert client.post(URL, json={}).json()["status"] == "error"
+            assert [kind for kind, _text in _pending(app)] == ["failure"]
+
+
+def test_unexpected_exception_returns_500_and_stores_a_failure_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _make_app(tmp_path)
+    clock = iter([FIXED_NOW, FIXED_NOW + dt.timedelta(minutes=5)])
+    app.state.utcnow = lambda: next(clock)
+    _raise_from_sync(monkeypatch, RuntimeError("boom"))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post(URL, json={}).status_code == 500
+
+    [(kind, text)] = _pending(app)
+    assert kind == "failure" and "RuntimeError: boom" in text
+    assert _state(app)["last_run"] == {
+        "started_at": "2026-12-23T23:40:00Z",
+        "status": "error",
+        "signature": "error|errors|RuntimeError",
+    }
+    assert _state(app)["pending"][0]["created_at"] == "2026-12-23T23:45:00Z"
+    [(level, line)] = _logged(caplog)
+    assert level == logging.ERROR and "status=failed" in line and "notify=stored" in line
+    assert not app.state.sync_lock.locked()
+
+
+def test_value_error_returns_422_and_stores_a_failure_notice(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        response = client.post(URL, json={"scope": "bogus\nScheduled sync: status=ok"})
+
+    assert response.status_code == 422
+    assert "bogus" in response.json()["detail"]
+    [(kind, text)] = _pending(app)
+    assert kind == "failure" and "ValueError: " in text and "bogus" in text
+    assert _state(app)["last_run"]["signature"] == "error|errors|ValueError"
+    [(level, line)] = _logged(caplog)
+    assert level == logging.ERROR and "status=failed" in line and "notify=stored" in line
+    # The cause gets its own line, kept to one line and apart from the per-run summary.
+    [cause] = [r.getMessage() for r in caplog.records if "bogus" in r.getMessage()]
+    assert "ValueError: " in cause and "\n" not in cause
+
+
+def test_dry_run_notify_false_and_conflicts_leave_the_state_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _make_app(tmp_path)
+    _break_file(app)
+    sent: list[str] = []
+    with TestClient(app) as client:
+        assert client.post(URL, json={}).json()["notify"] == "stored"
+        app.state.notice_sender = sent.append  # would deliver the pending notice if notices were handled
+
+        def _untouched() -> bool:
+            reads = _bucket(app).download_calls.count(STATE_BLOB)
+            return (_bucket(app).generation_of(STATE_BLOB), reads, sent) == (1, 0, [])
+
+        assert _untouched()  # the first run found no state object, so it has no download on record
+        preview = client.post(URL, json={"dry_run": True})
+        assert (preview.status_code, preview.json()["notify"]) == (200, "off")
+        assert _untouched()
+
+        quiet = client.post(URL, json={"notify": False})
+        assert (quiet.json()["status"], quiet.json()["notify"]) == ("error", "off")
+        assert _untouched()
+
+        for silent in ({"dry_run": True}, {"notify": False}):
+            assert client.post(URL, json={"scope": "bogus", **silent}).status_code == 422
+            assert _untouched(), silent
+
+        asyncio.run(app.state.sync_lock.acquire())
+        assert client.post(URL, json={}).status_code == 409
+        app.state.sync_lock.release()
+        assert _untouched()
+
+        _raise_from_sync(monkeypatch, SnapshotConflictError(gcs_uri="gs://test-bucket/x", expected_generation=1))
+        assert client.post(URL, json={}).status_code == 409
+        assert _untouched()
+
+    assert ["notify=off" in line for _level, line in _logged(caplog)] == [False] + [True] * 6
+
+
+def test_gap_notice_after_a_long_silence(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    last_run = {"started_at": "2026-12-23T10:40:00Z", "status": "ok", "signature": "ok||-"}  # 13 hours earlier
+    with TestClient(app) as client:
+        for body, expected in (({}, ["gap"]), ({"max_gap_hours": 14}, []), ({"max_gap_hours": 0}, [])):
+            _bucket(app).put_json(STATE_BLOB, {"version": 1, "last_run": last_run, "pending": []})
+            response = client.post(URL, json=body)
+            assert response.json()["status"] == "ok"
+            assert response.json()["notify"] == ("stored" if expected else "none")
+            assert [kind for kind, _text in _pending(app)] == expected, body
+
+
+def test_local_mode_sends_directly_or_turns_notices_off(tmp_path: Path) -> None:
+    app = _make_app(tmp_path, storage_mode="local")
+    _break_file(app)
+    assert (app.state.notice_store, app.state.notice_sender) == (None, None)
+    sent: list[str] = []
+    with TestClient(app) as client:
+        off = client.post(URL, json={})
+        assert (off.json()["status"], off.json()["notify"]) == ("error", "off")
+
+        app.state.notice_sender = sent.append
+        assert client.post(URL, json={}).json()["notify"] == "sent"
+    assert len(sent) == 1
+    assert STATE_BLOB not in _bucket(app).objects
+
+
+def test_webhook_url_never_appears_in_logs_or_responses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    posted: list[str] = []
+    server_up = False
+
+    def _fake_urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+        posted.append(request.full_url)
+        if not server_up:
+            raise urllib.error.URLError(f"cannot reach {request.full_url}")
+        return io.BytesIO(b"ok")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    app = _make_app(tmp_path, webhook=WEBHOOK)
+    _break_file(app)
+    responses = []
+    with TestClient(app, raise_server_exceptions=False) as client:
+        responses.append(client.post(URL, json={}))
+        assert responses[-1].json()["notify"] == "stored"
+        responses.append(client.post(URL, json={"dry_run": True}))
+        responses.append(client.post(URL, json={"scope": "bogus"}))
+        with monkeypatch.context() as patch:
+            _raise_from_sync(patch, RuntimeError("boom"))
+            responses.append(client.post(URL, json={}))
+        assert [r.status_code for r in responses] == [200, 200, 422, 500]
+        state_while_down = json.dumps(_state(app))
+
+        server_up = True
+        _bucket(app).put_json(BROKEN_FILE, _telegram_file("20261223", 4050, "고친 파일의 글입니다."))
+        responses.append(client.post(URL, json={}))
+        assert (responses[-1].json()["status"], responses[-1].json()["notify"]) == ("ok", "sent")
+
+    # One failed attempt per notified run, then the three failures and the recovery.
+    assert posted == [WEBHOOK] * 7
+    assert "Scheduled sync notice not sent" in caplog.text
+    for text in [caplog.text, state_while_down, json.dumps(_state(app)), *(r.text for r in responses)]:
+        assert WEBHOOK not in text and "s3cr3t" not in text
