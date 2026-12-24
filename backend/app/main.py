@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import datetime as dt
 import platform
 from typing import Any, AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from app.rag.service import RagService
 from app.rag.briefing import BriefingService
 from app.rag.embedder import GeminiEmbedder
 from app.search.repository import SearchRepository
+from app.api.scheduler_auth import verify_google_oidc_token
 from app.rag.briefing_summary import BriefingSummarizer
 from app.ingestion.sync_service import SyncPlanStore
 
@@ -90,6 +92,9 @@ def create_app(
     application.state.rag_service = resolved_rag
     application.state.sync_lock = asyncio.Lock()
     application.state.sync_plan_store = SyncPlanStore()
+    # F4-1 scheduled sync: token verifier and clock, replaceable in tests.
+    application.state.oidc_verifier = verify_google_oidc_token
+    application.state.utcnow = lambda: dt.datetime.now(dt.timezone.utc)
 
     # F1-3: the briefing reads the RAG vector cache. None for test doubles without one (the API says `unavailable`).
     retriever = getattr(resolved_rag, "retriever", None)

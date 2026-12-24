@@ -5,11 +5,12 @@ from __future__ import annotations
 import hmac
 import json
 import asyncio
+import logging
 import datetime as dt
 from typing import Literal, Iterator, Annotated
 from dataclasses import asdict
 
-from fastapi import Path, Query, Header, Depends, Request, APIRouter, HTTPException, status
+from fastapi import Body, Path, Query, Header, Depends, Request, APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -26,7 +27,9 @@ from app.api.schemas import (
     SearchResponse,
     BriefingResponse,
     RetentionRollRequest,
+    ScheduledSyncRequest,
     RetentionRollResponse,
+    ScheduledSyncResponse,
     BriefingSummaryRequest,
     BriefingSummaryResponse,
     SimilarContentsResponse,
@@ -38,8 +41,12 @@ from app.rag.similar import find_similar
 from app.rag.briefing import MAX_LIMIT, DEFAULT_LIMIT, BriefingService, briefing_without_issues
 from app.rag.followup import ConversationError, validate_conversation
 from app.search.repository import SearchFilters, SearchRepository
+from app.api.scheduler_auth import SchedulerAuthError, looks_like_jwt, authorize_scheduler_token
 from app.rag.briefing_summary import SummaryResult, BriefingSummarizer
-from app.ingestion.sync_service import SyncService
+from app.ingestion.sync_service import SyncResult, SyncService
+from app.ingestion.scheduled_sync import classify, clean_job_name, resolve_window, render_log_line
+
+logger = logging.getLogger(__name__)
 
 # Integers outside SQLite's signed 64-bit INTEGER raise OverflowError when bound, so they are rejected with 422 here.
 _SQLITE_INT_MIN = -(2**63)
@@ -121,6 +128,34 @@ def verify_sync_token(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing sync token.",
         )
+
+
+def verify_scheduled_sync_caller(
+    request: Request,
+    x_access_token: str | None = Header(default=None, alias="X-Access-Token"),
+    x_sync_token: str | None = Header(default=None, alias="X-Sync-Token"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> Literal["oidc", "token"]:
+    """Accept the configured Cloud Scheduler account (OIDC) or, failing that, the same two tokens as /sync.
+
+    A sync def on purpose: FastAPI runs it in the threadpool, and the real verifier fetches Google's certs.
+    """
+    settings = _get_settings(request)
+    bearer = _extract_bearer(authorization)
+    if settings.scheduled_sync_oidc_enabled and bearer and looks_like_jwt(bearer):
+        try:
+            authorize_scheduler_token(
+                bearer,
+                audience=settings.scheduled_sync_oidc_audience,
+                service_account=settings.scheduled_sync_oidc_service_account,
+                verifier=request.app.state.oidc_verifier,
+            )
+            return "oidc"
+        except SchedulerAuthError as exc:
+            logger.warning("Scheduled sync OIDC rejected: %s", exc)
+    verify_app_access(request, x_access_token=x_access_token, authorization=authorization)
+    verify_sync_token(request, x_sync_token=x_sync_token, authorization=authorization)
+    return "token"
 
 
 def _validate_iso_date(value: str | None, field_name: str) -> str | None:
@@ -456,6 +491,49 @@ async def ask_rag(
     return RagAskResponse(**answer.to_dict())
 
 
+def _to_sync_response(result: SyncResult) -> SyncResponse:
+    return SyncResponse(
+        sync_source=result.sync_source,
+        date_range=result.date_range,
+        content_scope=result.content_scope,
+        scanned_files=result.scanned_files,
+        skipped_files=result.skipped_files,
+        processed_files=result.processed_files,
+        inserted_count=result.inserted_count,
+        updated_count=result.updated_count,
+        upserted_count=result.upserted_count,
+        unchanged_count=result.unchanged_count,
+        skipped_records=result.skipped_records,
+        embedded_count=result.embedded_count,
+        by_source_type=result.by_source_type,
+        snapshot_action=result.snapshot_action,
+        snapshot_generation=result.snapshot_generation,
+        snapshot_reload=result.snapshot_reload,
+        elapsed_ms=result.elapsed_ms,
+        errors=result.errors,
+        dry_run=result.dry_run,
+        pending_files=result.pending_files,
+        new_files=result.new_files,
+        changed_files=result.changed_files,
+        forced_files=result.forced_files,
+        pending_by_source_type=result.pending_by_source_type,
+        pending_embeds=result.pending_embeds,
+        plan_id=result.plan_id,
+        next_cursor=result.next_cursor,
+        has_more_files=result.has_more_files,
+        remaining_files=result.remaining_files,
+        has_more_embeds=result.has_more_embeds,
+        remaining_embeds=result.remaining_embeds,
+        has_more=result.has_more,
+        retry_after_sec=result.retry_after_sec,
+        finalized=result.finalized,
+        chunk_embedded_count=result.chunk_embedded_count,
+        remaining_chunk_docs=result.remaining_chunk_docs,
+        skipped_retention=result.skipped_retention,
+        retention_floor=result.retention_floor,
+    )
+
+
 @router.post(
     "/sync",
     response_model=SyncResponse,
@@ -548,45 +626,107 @@ async def trigger_sync(
                 _get_repository(request).invalidate_cache()
                 _get_rag_service(request).invalidate_cache()
 
-    return SyncResponse(
-        sync_source=result.sync_source,
-        date_range=result.date_range,
-        content_scope=result.content_scope,
-        scanned_files=result.scanned_files,
-        skipped_files=result.skipped_files,
-        processed_files=result.processed_files,
-        inserted_count=result.inserted_count,
-        updated_count=result.updated_count,
-        upserted_count=result.upserted_count,
-        unchanged_count=result.unchanged_count,
-        skipped_records=result.skipped_records,
-        embedded_count=result.embedded_count,
-        by_source_type=result.by_source_type,
-        snapshot_action=result.snapshot_action,
-        snapshot_generation=result.snapshot_generation,
-        snapshot_reload=result.snapshot_reload,
-        elapsed_ms=result.elapsed_ms,
-        errors=result.errors,
-        dry_run=result.dry_run,
-        pending_files=result.pending_files,
-        new_files=result.new_files,
-        changed_files=result.changed_files,
-        forced_files=result.forced_files,
-        pending_by_source_type=result.pending_by_source_type,
-        pending_embeds=result.pending_embeds,
-        plan_id=result.plan_id,
-        next_cursor=result.next_cursor,
-        has_more_files=result.has_more_files,
-        remaining_files=result.remaining_files,
-        has_more_embeds=result.has_more_embeds,
-        remaining_embeds=result.remaining_embeds,
-        has_more=result.has_more,
-        retry_after_sec=result.retry_after_sec,
-        finalized=result.finalized,
-        chunk_embedded_count=result.chunk_embedded_count,
-        remaining_chunk_docs=result.remaining_chunk_docs,
-        skipped_retention=result.skipped_retention,
-        retention_floor=result.retention_floor,
+    return _to_sync_response(result)
+
+
+_SCHEDULED_SYNC_LOG_LEVELS = {
+    "ok": logging.INFO,
+    "preview": logging.INFO,
+    "partial": logging.WARNING,
+    "busy": logging.WARNING,
+    "conflict": logging.WARNING,
+    "error": logging.ERROR,
+    "failed": logging.ERROR,
+}
+
+
+@router.post("/sync/scheduled", response_model=ScheduledSyncResponse)
+async def trigger_scheduled_sync(
+    request: Request,
+    payload: ScheduledSyncRequest | None = Body(default=None),
+    caller: Literal["oidc", "token"] = Depends(verify_scheduled_sync_caller),
+    job_name: str | None = Header(default=None, alias="X-CloudScheduler-JobName"),
+) -> ScheduledSyncResponse:
+    """Unattended GCS sync for Cloud Scheduler (F4-1): recent folders, embeddings, and snapshot upload in one call.
+
+    The dates come from the server clock (Korean date) because a scheduler body is a fixed string. A finished run
+    is always 200, even with ``status=error``: the scheduler retries any other status. Each run logs one line.
+    """
+    options = payload or ScheduledSyncRequest()
+    window = resolve_window(request.app.state.utcnow(), options.lookback_days)
+    job = clean_job_name(job_name)
+
+    def log_run(run_status: str, result: SyncResult | None = None) -> None:
+        line = render_log_line(status=run_status, caller=caller, window=window, result=result, notify="off", job=job)
+        logger.log(_SCHEDULED_SYNC_LOG_LEVELS[run_status], "%s", line)
+
+    sync_lock: asyncio.Lock = request.app.state.sync_lock
+    if sync_lock.locked():
+        log_run("busy")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another sync operation is already in progress.",
+        )
+
+    async with sync_lock:
+        service = SyncService(
+            settings=_get_settings(request),
+            storage_client=request.app.state.storage_client,
+            embedder=request.app.state.embedder,
+            plan_store=request.app.state.sync_plan_store,
+            release_db_handles=lambda: _release_db_handles(request),
+        )
+        try:
+            result = await run_in_threadpool(
+                service.sync_gcs,
+                date_from=window[0],
+                date_to=window[1],
+                scope=options.scope,
+                embed=options.embed,
+                max_embed=options.max_embed,
+                time_budget_sec=options.time_budget_sec,
+                dry_run=options.dry_run,
+                finalize=True,
+            )
+        except SnapshotConflictError as exc:
+            log_run("conflict")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "동기화 도중 GCS 스냅샷이 다른 곳에서 갱신되어 스냅샷 업로드를 중단했습니다 "
+                    f"(기준 generation {exc.expected_generation}, {exc.gcs_uri}). "
+                    "다시 실행하면 최신 스냅샷을 먼저 내려받은 뒤 이어서 처리합니다."
+                ),
+            ) from exc
+        except ValueError as exc:
+            log_run("failed")
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except Exception:
+            log_run("failed")
+            raise
+        finally:
+            # Same as trigger_sync: a dry run never writes, so it keeps the stats and vector caches.
+            if not options.dry_run:
+                _get_repository(request).invalidate_cache()
+                _get_rag_service(request).invalidate_cache()
+
+    if options.dry_run:
+        run_status, reasons = "preview", ()
+    else:
+        verdict = classify(result)
+        run_status, reasons = verdict.status, verdict.reasons
+    log_run(run_status, result)
+    return ScheduledSyncResponse(
+        status=run_status,
+        reasons=list(reasons),
+        date_from=window[0],
+        date_to=window[1],
+        caller=caller,
+        notify="off",
+        sync=_to_sync_response(result),
     )
 
 
