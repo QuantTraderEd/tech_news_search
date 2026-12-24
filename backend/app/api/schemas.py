@@ -302,6 +302,29 @@ class SyncResponse(BaseModel):
     retention_floor: str | None = None
 
 
+class ScheduledSyncRequest(BaseModel):
+    """Body of POST /api/v1/sync/scheduled (F4-1); the server picks the dates, so a fixed scheduler body works."""
+
+    lookback_days: int = Field(default=3, ge=0, le=14)
+    scope: str = "all"
+    embed: bool = True
+    max_embed: int = Field(default=1000, ge=1, le=20000)
+    time_budget_sec: float = Field(default=420.0, ge=60.0, le=540.0)
+    dry_run: bool = False
+    notify: bool = True
+    max_gap_hours: float = Field(default=12.0, ge=0.0, le=168.0)
+
+
+class ScheduledSyncResponse(BaseModel):
+    status: Literal["ok", "partial", "error", "preview"]
+    reasons: list[str] = Field(default_factory=list)
+    date_from: str
+    date_to: str
+    caller: Literal["oidc", "token"]
+    notify: Literal["sent", "stored", "none", "failed", "off"]
+    sync: SyncResponse
+
+
 class RagConversationRef(BaseModel):
     """One entry of the conversation's reference table: citation number -> contents.id (client-held)."""
 
