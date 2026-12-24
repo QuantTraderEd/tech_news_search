@@ -188,6 +188,10 @@ class FakeGcsBlob:
             bucket.fail_upload_after_store = False
             raise PreconditionFailed(f"412 conditionNotMet: {self.name} (retry after a lost response)")
 
+    def upload_from_string(self, data: bytes | str, content_type: str | None = None) -> None:
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        self._version = self._bucket._write(self.name, raw, content_type=content_type)
+
 
 class FakeGcsBucket:
     def __init__(self, name: str = "test-bucket") -> None:

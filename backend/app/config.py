@@ -6,7 +6,7 @@ import os
 import json
 from typing import Literal
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 
 from dotenv import load_dotenv
 
@@ -347,6 +347,9 @@ SIMILAR_MIN_SCORE_RANGE = (0.5, 0.99)
 DEFAULT_BRIEFING_ENABLED = True
 DEFAULT_BRIEFING_SUMMARY_ENABLED = False
 
+# F4-1: GCS object (in GCS_BUCKET_NAME) holding the last scheduled run and the notices not delivered yet.
+DEFAULT_SCHEDULED_SYNC_STATE_BLOB = "batch_state/tech_news_search.json"
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -463,6 +466,9 @@ class Settings:
     # F4-1: Cloud Scheduler account and token audience accepted by the scheduled sync (either unset = OIDC off).
     scheduled_sync_oidc_service_account: str | None = None
     scheduled_sync_oidc_audience: str | None = None
+    # F4-1: incoming webhook for scheduled sync notices (a secret, kept out of repr) and the notice state object.
+    mattermost_webhook_url: str | None = field(default=None, repr=False)
+    scheduled_sync_state_blob: str = DEFAULT_SCHEDULED_SYNC_STATE_BLOB
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -730,7 +736,11 @@ def _scheduled_sync_settings() -> dict[str, str | None]:
     """F4-1 scheduled sync settings; the audience is the Cloud Run service URL without a trailing slash."""
     service_account = os.environ.get("SCHEDULED_SYNC_OIDC_SERVICE_ACCOUNT", "").strip()
     audience = os.environ.get("SCHEDULED_SYNC_OIDC_AUDIENCE", "").strip().rstrip("/")
+    webhook_url = os.environ.get("MATTERMOST_WEBHOOK_URL", "").strip()
+    state_blob = os.environ.get("SCHEDULED_SYNC_STATE_BLOB", "").strip().lstrip("/")
     return {
         "scheduled_sync_oidc_service_account": service_account or None,
         "scheduled_sync_oidc_audience": audience or None,
+        "mattermost_webhook_url": webhook_url or None,
+        "scheduled_sync_state_blob": state_blob or DEFAULT_SCHEDULED_SYNC_STATE_BLOB,
     }
