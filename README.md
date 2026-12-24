@@ -114,6 +114,7 @@ tech_news_search/
 │   ├── stop_dev.sh               # 실행 중인 개발 서버 종료
 │   ├── sync_local_db.sh          # 로컬 DB 증분 동기화 & 임베딩 CLI (원천: 로컬 폴더 또는 GCS)
 │   ├── sync_prod.sh              # 운영(Cloud Run) 일자 구간 GCS 동기화 & 임베딩
+│   ├── scheduler_prod.sh         # 운영 예약 동기화(Cloud Scheduler 작업) 만들기·고치기·멈추기·지금 실행 (F4-1)
 │   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
 │   ├── optimize_db.sh            # 로컬 SQLite DB page_size 전환·단편화 해소 (I2-2)
 │   ├── usage_digest.sh           # 운영 로그의 검색어·AI 질문 정리본 → data/usage_digest/ (I5-9)
@@ -430,6 +431,37 @@ scripts/usage_digest.sh --no-db      # 로컬 DB 로 지금 결과 수를 세지
 - 대상은 `GCP_PROJECT`(기본: gcloud 기본 프로젝트), `CLOUD_RUN_SERVICE`(기본 `tech-news-search-api`)로 바꿀 수 있습니다. 조회는 보통 검색·질문 각각 수 초에서 1분 안쪽이고, 진행 상황은 stderr로 나옵니다.
 - 종료 코드: `0` 저장(또는 `--no-save` 출력), `1` 로그 조회 실패(로그인 필요·권한 없음·시간 초과. 안내 문구와 gcloud 오류를 출력), `2` 인자·환경 오류(`gcloud` 없음, `--days`가 1~30 밖), `3` 기간 안에 검색과 질문이 모두 0건(저장하지 않음). 0이 아니면 정리본을 만들거나 바꾸지 않습니다.
 
+### 4.11 예약 동기화 (`scripts/scheduler_prod.sh`)
+
+Cloud Scheduler 작업 하나가 정한 시각마다 운영 서비스의 `POST /api/v1/sync/scheduled`를 **Cloud Run URL로 직접** 불러, 최근 폴더의 GCS 증분 동기화 → 임베딩 → 스냅샷 업로드를 사람 없이 한 번에 돌립니다. 이 스크립트는 그 작업을 만들고 고치고 멈추고 지금 실행합니다. 작업은 스케줄러 계정의 OIDC 토큰으로 인증하므로 스크립트가 앱 토큰을 읽거나 보내지 않습니다.
+
+```bash
+scripts/scheduler_prod.sh status              # 작업 설정·상태·마지막 실행 (읽기만)
+scripts/scheduler_prod.sh apply -n            # 실행할 gcloud 명령과 본문만 출력 (작업을 바꾸지 않음)
+scripts/scheduler_prod.sh apply --paused -y   # 없으면 만들고 있으면 고친 뒤 멈춘 상태로 둠
+scripts/scheduler_prod.sh run -y              # 지금 한 번 실행 (작업에 저장된 요청 그대로)
+scripts/scheduler_prod.sh pause -y            # 멈추기 (다시 켜기: resume -y)
+```
+
+| `apply` 옵션 | 설명 |
+| --- | --- |
+| `-n, --dry-run` / `--paused` | 계획만 출력 / 만들거나 고친 뒤 멈춘 상태로 둠 |
+| `--schedule CRON` / `--time-zone TZ` | 일정 (기본 `40 8,14,20,23 * * *`, `Asia/Seoul`: 매일 08:40·14:40·20:40·23:40) |
+| `--lookback-days N` | 한국 시간 오늘에서 며칠 전 폴더부터 볼지 (기본 3, 0~14) |
+| `--max-embed N` | 실행 한 번의 임베딩 상한 (기본 1000, 1~20000). 장문 청크에도 같은 상한을 따로 적용 |
+| `--time-budget-sec N` | 파일 적재와 임베딩에 쓰는 시간(초) (기본 420, 60~540). 스냅샷 업로드 같은 마무리는 그 뒤에 함 |
+| `--max-gap-hours N` / `--no-notify` | 지난 실행 뒤 이 시간보다 오래 실행이 없었으면 공백 알림 (기본 12, 0~168, 0이면 끔) / 알림을 기록하지도 보내지도 않음 |
+
+- **기간**: 날짜는 서버가 정합니다. 기본값이면 한국 시간 오늘을 포함한 최근 4일 폴더입니다. 이미 반영한 파일은 건너뛰므로 같은 일정이 두 번 와도 결과가 같습니다. 사흘 넘게 멈췄으면 빠진 기간을 `sync_prod.sh`(4.5)로 채웁니다.
+- **응답 `status`**: `ok`(모두 반영), `partial`(시간·건수 상한이나 임베딩 요청 한도 때문에 남은 작업이 있음. 다음 실행이 이어서 처리), `error`(깨진 파일이나 임베딩 오류가 있음. 나머지는 반영), `preview`(`dry_run=true`). 사유는 `reasons`에 있습니다. 끝난 실행은 `error`여도 HTTP `200`이라 스케줄러가 다시 부르지 않습니다. 다른 동기화·롤링과 겹치거나 도중에 스냅샷이 바뀌면 `409`, 예기치 못한 실패는 `500`이고 스케줄러가 최대 2번 다시 부릅니다. `500`으로 끝난 실행이 DB를 바꿨으면 다음 실행이 새 파일이 없어도 스냅샷을 올리고, 그때까지 보관 기간 롤링(4.9)은 거부됩니다.
+- **결과 보기**: 실행마다 Cloud Run 로그에 `Scheduled sync: status=… window=… embedded=…` 한 줄이 남습니다. `status` 명령은 마지막 실행 시각과 성공 여부만 보여 줍니다.
+- **알림**: 실패(`error`, 예외로 끝난 실행 포함), 남은 작업(`partial`), 복구(실패나 남은 작업 뒤의 첫 `ok`), 실행 공백을 Mattermost 수신 웹훅(`MATTERMOST_WEBHOOK_URL`)으로 보냅니다. 성공이 이어지면 보내지 않고, 같은 실패나 같은 남은 작업이 이어지면 처음 한 번만 보냅니다. 보내지 못한 알림은 상태 파일(`GCS_BUCKET_NAME` 버킷의 `SCHEDULED_SYNC_STATE_BLOB`)에 남겨 두었다가 다음 실행이 끝난 뒤 오래된 것부터 보냅니다(7일 또는 50개를 넘으면 오래된 것부터 버림). 실행 한 번의 전송이 30초를 넘으면 남은 알림은 다음 실행으로 넘깁니다. 웹훅이 없으면 보관만 합니다. 로컬 모드에는 상태 파일이 없어, 웹훅이 있을 때 그 실행의 알림만 바로 보냅니다. `dry_run`과 `409`는 알림을 만들지 않습니다.
+- **`notify` 값** (응답과 로그): `sent`(모두 보냄), `stored`(보관 중인 알림이 있음), `none`(보낼 알림 없음), `failed`(상태 파일을 읽거나 쓰지 못함. 로컬 모드에서는 보내지 못함), `off`(알림 처리를 하지 않음). 알림에 문제가 생겨도 동기화 결과와 HTTP 상태는 바뀌지 않습니다.
+- **서버 설정**: Cloud Run에 `SCHEDULED_SYNC_OIDC_SERVICE_ACCOUNT`(스케줄러 계정)와 `SCHEDULED_SYNC_OIDC_AUDIENCE`(Cloud Run 서비스 주소)가 둘 다 있어야 스케줄러 호출을 받아들입니다. 없으면 `401`입니다. `apply`는 넣어야 할 값을 출력만 하고 Cloud Run 설정은 바꾸지 않습니다.
+- **멈추기**: `pause`는 작업만 멈추므로 다시 배포할 필요가 없습니다. `apply`로 값을 고쳐도 멈춘 작업은 멈춘 채로 남습니다. **보관 기간 롤링(4.9) 전에는 `pause`, 끝나면 `resume`** 하세요. 롤링과 동기화는 같은 잠금을 쓰고, 미리보기와 실행 사이에 예약 동기화가 끼어들면 계획이 달라져 롤링이 거부될 수 있습니다.
+- 변경 명령(`apply`·`pause`·`resume`·`run`)은 확인을 묻고, 비대화식 실행에는 `-y`가 필요합니다. 종료 코드: `0` 완료·출력만·취소, `2` 인자·환경 오류, `3` Cloud Scheduler `gcloud` 명령 실패.
+- 환경변수 `SCHEDULER_JOB`, `SCHEDULER_LOCATION`, `SCHEDULER_SA`, `PROD_API_URL`, `GCP_PROJECT`로 대상을 바꿀 수 있습니다 (`-h` 참고).
+
 ---
 
 ## 5. REST API 요약
@@ -447,10 +479,11 @@ Base URL: 로컬 `http://localhost:8080`, 배포 `https://<firebase-domain>` (Sw
 | `GET` | `/api/v1/stats` | 유형별 총계, 매체·X 사용자·텔레그램 채널·섹션별 건수, 날짜 범위, 보관 기간(`retention`: 하한일·개월 수·마지막 롤링, 없으면 `null`) | `X-Access-Token` |
 | `POST` | `/api/v1/rag/ask` | 하이브리드 RAG 분석 답변 + 근거 발췌 + 실제 원문 URL (`stream: true` 시 SSE) | `X-Access-Token` |
 | `POST` | `/api/v1/sync` | 로컬/GCS 증분 동기화(+임베딩·스냅샷 업로드). 응답 `skipped_retention`·`retention_floor` | `X-Access-Token` + `X-Sync-Token` |
+| `POST` | `/api/v1/sync/scheduled` | 예약 동기화(4.11절). 한국 시간 오늘에서 `lookback_days`일 전(0~14, 기본 3)부터 오늘까지의 폴더를 증분 동기화하고 임베딩·스냅샷 업로드까지 한 번 실행. 본문 생략 가능. `status`: `ok`·`partial`·`error`·`preview` | OIDC(스케줄러 계정) 또는 `X-Access-Token` + `X-Sync-Token` |
 | `POST` | `/api/v1/retention/roll` | 보관 기간 롤링(4.9절). `dry_run` 기본 `true`, 실행은 `expected_floor`·`expected_rows` 필수. `cloud_run_snapshot` 모드 전용 | `X-Access-Token` + `X-Sync-Token` |
 
 - `APP_ACCESS_TOKEN`이 설정되면 `/health`를 제외한 모든 API에 `X-Access-Token`(또는 `Authorization: Bearer <token>`)이 필요합니다.
-- `SYNC_API_TOKEN`이 설정되면 `/sync`·`/retention/roll`에 `X-Sync-Token`이 추가로 필요합니다. 둘 다 비어 있으면 인증을 하지 않습니다.
+- `SYNC_API_TOKEN`이 설정되면 `/sync`·`/sync/scheduled`·`/retention/roll`에 `X-Sync-Token`이 추가로 필요합니다(`/sync/scheduled`는 스케줄러 계정의 OIDC 토큰이면 두 토큰 없이 됩니다). 둘 다 비어 있으면 인증을 하지 않습니다.
 
 **검색 주요 파라미터** (`GET /api/v1/search`)
 
