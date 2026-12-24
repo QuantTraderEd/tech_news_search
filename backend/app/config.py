@@ -342,9 +342,10 @@ SIMILAR_MIN_SCORE_RANGE = (0.5, 0.99)
 
 # F1-3: trend briefing (GET /api/v1/briefing) from stored embeddings and its per-issue Gemini summaries
 # (POST /api/v1/briefing/summary), see doc/plans/DEV_PLAN_F1_3_TREND_BRIEFING_20261223.md. BRIEFING_ENABLED=false answers
-# `disabled` on both without loading the vector cache; BRIEFING_SUMMARY_ENABLED=false only stops the paid summaries.
+# `disabled` on both without loading the vector cache. The summaries are paid Gemini generations (one per issue, again
+# after every new instance), so they are off until BRIEFING_SUMMARY_ENABLED=true; the issue list works without them.
 DEFAULT_BRIEFING_ENABLED = True
-DEFAULT_BRIEFING_SUMMARY_ENABLED = True
+DEFAULT_BRIEFING_SUMMARY_ENABLED = False
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})

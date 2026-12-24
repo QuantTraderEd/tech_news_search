@@ -168,11 +168,16 @@ def test_summary_switch_only_changes_the_flag(tmp_path: Path) -> None:  # B17
 def test_briefing_settings_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:  # B16, B17
     for name in ("BRIEFING_ENABLED", "BRIEFING_SUMMARY_ENABLED"):
         monkeypatch.delenv(name, raising=False)
-    assert (get_settings().briefing_enabled, get_settings().briefing_summary_enabled) == (True, True)
+    # The issue list is on and the paid summaries are off until they are asked for.
+    assert (get_settings().briefing_enabled, get_settings().briefing_summary_enabled) == (True, False)
     monkeypatch.setenv("BRIEFING_ENABLED", "off")
+    monkeypatch.setenv("BRIEFING_SUMMARY_ENABLED", "true")
     assert (get_settings().briefing_enabled, get_settings().briefing_summary_enabled) == (False, True)
     monkeypatch.setenv("BRIEFING_ENABLED", "")
+    assert (get_settings().briefing_enabled, get_settings().briefing_summary_enabled) == (True, True)
     monkeypatch.setenv("BRIEFING_SUMMARY_ENABLED", "false")
+    assert (get_settings().briefing_enabled, get_settings().briefing_summary_enabled) == (True, False)
+    monkeypatch.setenv("BRIEFING_SUMMARY_ENABLED", "")
     assert (get_settings().briefing_enabled, get_settings().briefing_summary_enabled) == (True, False)
     monkeypatch.setenv("BRIEFING_SUMMARY_ENABLED", "maybe")
     with pytest.raises(ValueError, match="BRIEFING_SUMMARY_ENABLED"):

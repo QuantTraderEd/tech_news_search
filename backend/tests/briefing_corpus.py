@@ -69,7 +69,8 @@ class BriefingCorpus:
             gemini_embedding_dim=DIM,
             mcp_local_data_dir=tmp_path / "mcp",
             telegram_local_data_dir=tmp_path / "telegram",
-            **settings_patch,
+            # Off by default in the app; the corpus tests the summaries unless a test switches them off.
+            **{"briefing_summary_enabled": True, **settings_patch},
         )
         init_db(self.db_path, settings=self.settings)
         self._n = 0
