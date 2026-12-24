@@ -21,7 +21,7 @@ from app.config import Settings, get_settings
 from app.rag.embedder import pack_embedding
 from app.db.connection import init_db, db_session
 from app.rag.retriever import HybridRetriever
-from app.rag.vector_cache import VectorIndexCache
+from app.rag.vector_cache import VectorPartition, VectorIndexCache
 from app.search.repository import SearchFilters, _build_source_where
 
 DIM = 8
@@ -652,3 +652,34 @@ def test_concurrent_reads_and_writes_stay_consistent(tmp_path: Path) -> None:
     uncached = HybridRetriever(settings=cfg, embedder=_FixedEmbedder(q), cache_enabled=False)
     filters = SearchFilters(source_type="telegram,twitter")
     _assert_same_hits(cache.search(q, filters=filters, limit=1000), _sql_hits(uncached, q, filters, 1000), ordered=False)
+
+
+# ----------------------------------------------------------------------------------------------
+# F1-3: latest published_date of a partition
+# ----------------------------------------------------------------------------------------------
+
+
+def _dated_partition(dates: list[Any]) -> VectorPartition:
+    n = len(dates)
+    return VectorPartition(
+        dim=2,
+        ids=np.arange(1, n + 1, dtype=np.int64),
+        matrix=np.zeros((n, 2), dtype=np.float32),
+        source_types=["news"] * n,
+        sources=["etnews"] * n,
+        published_dates=dates,
+        has_summary=[0] * n,
+        categories=["[]"] * n,
+        category_values={"[]": frozenset()},
+    )
+
+
+def test_max_date_is_the_latest_text_date_up_to_the_bound() -> None:  # F1-3 B24
+    partition = _dated_partition(["2026-12-21", "2027-06-01", "2026-12-23", None, 20261224, b"2026-12-25", "2026-12-22"])
+    assert partition.max_date() == "2027-06-01"
+    assert partition.max_date("2026-12-24") == "2026-12-23"
+    assert partition.max_date("2026-12-23") == "2026-12-23"  # inclusive
+    assert partition.max_date("2026-12-22") == "2026-12-22"
+    assert partition.max_date("2026-12-20") is None
+    assert _dated_partition([]).max_date() is None
+    assert _dated_partition([None]).max_date("2026-12-24") is None

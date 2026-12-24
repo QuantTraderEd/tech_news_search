@@ -340,6 +340,13 @@ DEFAULT_SIMILAR_CONTENTS_ENABLED = True
 DEFAULT_SIMILAR_MIN_SCORE = 0.85
 SIMILAR_MIN_SCORE_RANGE = (0.5, 0.99)
 
+# F1-3: trend briefing (GET /api/v1/briefing) from stored embeddings and its per-issue Gemini summaries
+# (POST /api/v1/briefing/summary), see doc/plans/DEV_PLAN_F1_3_TREND_BRIEFING_20261223.md. BRIEFING_ENABLED=false answers
+# `disabled` on both without loading the vector cache. The summaries are paid Gemini generations (one per issue, again
+# after every new instance), so they are off until BRIEFING_SUMMARY_ENABLED=true; the issue list works without them.
+DEFAULT_BRIEFING_ENABLED = True
+DEFAULT_BRIEFING_SUMMARY_ENABLED = False
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -450,6 +457,9 @@ class Settings:
     # F2-1: similar-documents endpoint switch and the cosine floor of what it shows.
     similar_contents_enabled: bool = DEFAULT_SIMILAR_CONTENTS_ENABLED
     similar_min_score: float = DEFAULT_SIMILAR_MIN_SCORE
+    # F1-3: trend briefing switch, and the switch of its per-issue Gemini summaries alone.
+    briefing_enabled: bool = DEFAULT_BRIEFING_ENABLED
+    briefing_summary_enabled: bool = DEFAULT_BRIEFING_SUMMARY_ENABLED
 
     @property
     def is_cloud_run_snapshot_mode(self) -> bool:
@@ -558,6 +568,7 @@ def get_settings() -> Settings:
         **_rag_followup_settings(),
         **_retention_settings(),
         **_similar_settings(),
+        **_briefing_settings(),
     )
 
 
@@ -691,5 +702,17 @@ def _similar_settings() -> dict[str, bool | float]:
         ),
         "similar_min_score": _parse_float_range(
             "SIMILAR_MIN_SCORE", os.environ.get("SIMILAR_MIN_SCORE"), DEFAULT_SIMILAR_MIN_SCORE, low=low, high=high
+        ),
+    }
+
+
+def _briefing_settings() -> dict[str, bool]:
+    """F1-3 trend briefing switches (see the block above Settings)."""
+    return {
+        "briefing_enabled": _parse_bool(
+            "BRIEFING_ENABLED", os.environ.get("BRIEFING_ENABLED"), DEFAULT_BRIEFING_ENABLED
+        ),
+        "briefing_summary_enabled": _parse_bool(
+            "BRIEFING_SUMMARY_ENABLED", os.environ.get("BRIEFING_SUMMARY_ENABLED"), DEFAULT_BRIEFING_SUMMARY_ENABLED
         ),
     }

@@ -11,6 +11,10 @@
 
 import type {
   ApiErrorBody,
+  BriefingPeriod,
+  BriefingResponse,
+  BriefingSummaryRequest,
+  BriefingSummaryResponse,
   ContentDetail,
   HealthResponse,
   RagAskRequest,
@@ -268,6 +272,16 @@ export function fetchSimilarContents(contentId: number, signal?: AbortSignal, li
     query: { limit, cross_source: true },
     signal,
   });
+}
+
+/** GET /api/v1/briefing: issues several sources covered in the period (F1-3). Older APIs answer 404. */
+export function fetchBriefing(period: BriefingPeriod, signal?: AbortSignal, date?: string | null): Promise<BriefingResponse> {
+  return requestJson<BriefingResponse>('/briefing', { query: { period, date }, signal });
+}
+
+/** POST /api/v1/briefing/summary: AI summary of one issue (one Gemini generation unless the server has it cached). */
+export function requestBriefingSummary(payload: BriefingSummaryRequest, signal?: AbortSignal): Promise<BriefingSummaryResponse> {
+  return requestJson<BriefingSummaryResponse>('/briefing/summary', { method: 'POST', body: payload, signal });
 }
 
 /** POST /api/v1/sync (sends X-Sync-Token when configured). */

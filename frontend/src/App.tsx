@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { API_BASE_URL } from './api/client';
 import { ActiveFilterChips } from './components/ActiveFilterChips';
+import { BriefingView } from './components/BriefingView';
 import { ContentDetailDrawer, type DetailTarget } from './components/ContentDetailDrawer';
 import { DateAndSortBar } from './components/DateAndSortBar';
 import { Header } from './components/Header';
@@ -29,9 +30,17 @@ import {
   type AppMode,
   type SearchState,
 } from './hooks/useSearchState';
-import type { SearchFacets, SourceTypeFilter } from './types/search';
+import type { BriefingPeriod, SearchFacets, SourceTypeFilter } from './types/search';
 import { normalizeHighlightTerms, termsFromQuery } from './utils/highlight';
 import { NEWS_MEDIA_OPTIONS } from './utils/sources';
+
+/**
+ * Swapping whole screens keeps the scroll offset of the old one. `instant` because index.css makes scrolling smooth.
+ * Call it after the history entry is pushed: the browser stores the offset of the page being left at that moment.
+ */
+function scrollToTop() {
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
 
 export default function App() {
   const { state, update, replaceAll } = useSearchState();
@@ -47,17 +56,19 @@ export default function App() {
   } = useRagStream();
 
   const [refreshToken, setRefreshToken] = useState(0);
+  const [briefingPeriod, setBriefingPeriod] = useState<BriefingPeriod>('daily');
   const [detail, setDetail] = useState<DetailTarget | null>(null);
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncSection, setSyncSection] = useState<SyncModalSection>('sync');
   const resultsRef = useRef<HTMLDivElement>(null);
 
   const isRag = state.mode === 'rag';
+  const isBriefing = state.mode === 'briefing';
   const stats = backend.stats;
 
   // ---- Keyword search -------------------------------------------------------------------------
   const searchParams = useMemo(() => toSearchApiParams(state), [state]);
-  const search = useSearchResults(searchParams, !isRag, refreshToken);
+  const search = useSearchResults(searchParams, state.mode === 'search', refreshToken);
 
   const searchTerms = useMemo(() => {
     const echo = search.data?.query;
@@ -113,7 +124,25 @@ export default function App() {
   const handleTabChange = useCallback((source_type: SourceTypeFilter) => update({ source_type }), [update]);
   const handleFilterPatch = useCallback((patch: Partial<SearchState>) => update(patch), [update]);
   const handleResetFilters = useCallback(() => replaceAll(clearFilters(state)), [replaceAll, state]);
-  const handleHome = useCallback(() => replaceAll({ ...DEFAULT_SEARCH_STATE, media: [], twitter_user: [], telegram_channel: [], category: [] }), [replaceAll]);
+  const handleHome = useCallback(() => {
+    replaceAll({ ...DEFAULT_SEARCH_STATE, media: [], twitter_user: [], telegram_channel: [], category: [] });
+    if (isBriefing) scrollToTop();
+  }, [replaceAll, isBriefing]);
+
+  // Trend briefing (F1-3): its own screen without query or filters. Toggling it off lands on the first search screen;
+  // Back returns to whatever was open before.
+  const handleToggleBriefing = useCallback(() => {
+    replaceAll({ ...DEFAULT_SEARCH_STATE, mode: isBriefing ? 'search' : 'briefing' });
+    scrollToTop();
+  }, [replaceAll, isBriefing]);
+  const handleBriefingAsk = useCallback(
+    (question: string, date_from: string, date_to: string) => {
+      const next = replaceAll({ ...DEFAULT_SEARCH_STATE, mode: 'rag', q: question, date_from, date_to });
+      scrollToTop();
+      startRag(toRagRequest(next), getRagRunKey(next));
+    },
+    [replaceAll, startRag],
+  );
 
   const handlePageChange = useCallback(
     (page: number) => {
@@ -138,6 +167,7 @@ export default function App() {
 
   const openSearchDetail = useCallback((id: number) => setDetail({ id, terms: searchTerms }), [searchTerms]);
   const openRagDetail = useCallback((id: number, terms: string[]) => setDetail({ id, terms }), []);
+  const openBriefingDetail = useCallback((id: number) => setDetail({ id, terms: [] }), []);
   const closeDetail = useCallback(() => setDetail(null), []);
 
   // ---- Derived view data ----------------------------------------------------------------------
@@ -195,104 +225,119 @@ export default function App() {
         onSynced={refreshAll}
         onTokensSaved={refreshAll}
         onHome={handleHome}
+        briefingActive={isBriefing}
+        onToggleBriefing={handleToggleBriefing}
       />
 
       <main className="mx-auto max-w-6xl space-y-4 px-4 py-5 sm:px-6 sm:py-6">
-        <SearchBar
-          mode={state.mode}
-          query={state.q}
-          expandSynonyms={state.expand_synonyms}
-          ragRunning={isRunning}
-          onModeChange={handleModeChange}
-          onSubmit={handleSubmit}
-          onClear={handleClear}
-          onToggleSynonyms={(expand_synonyms) => update({ expand_synonyms })}
-          onStop={stopRag}
-        />
-
-        <section className="rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <div className="px-3 pt-1.5 sm:px-5">
-            <SourceTypeTabs
-              value={state.source_type}
-              onChange={handleTabChange}
-              counts={tabCounts}
-              countsAreTotals={isRag}
-              loading={!isRag && search.loading}
-            />
-          </div>
-          <div className="space-y-3.5 p-4 sm:p-5">
-            {state.source_type === 'news' && (
-              <NewsFilterBar
-                newsSources={stats?.news_sources ?? null}
-                categories={stats?.categories ?? null}
-                media={state.media}
-                category={state.category}
-                onChange={handleFilterPatch}
-              />
-            )}
-            {state.source_type === 'twitter' && (
-              <TwitterUserSelector users={stats?.twitter_users ?? null} selected={state.twitter_user} onChange={(twitter_user) => update({ twitter_user })} />
-            )}
-            {state.source_type === 'telegram' && (
-              <TelegramChannelSelector
-                channels={stats?.telegram_channels ?? null}
-                selected={state.telegram_channel}
-                onChange={(telegram_channel) => update({ telegram_channel })}
-              />
-            )}
-            <DateAndSortBar
+        {isBriefing ? (
+          <BriefingView
+            period={briefingPeriod}
+            onPeriodChange={setBriefingPeriod}
+            refreshToken={refreshToken}
+            onOpenDetail={openBriefingDetail}
+            onAsk={handleBriefingAsk}
+            onAuthHelp={openTokenSettings}
+          />
+        ) : (
+          <>
+            <SearchBar
               mode={state.mode}
-              dateFrom={state.date_from}
-              dateTo={state.date_to}
-              sort={state.sort}
-              hasQuery={state.q.trim().length > 0}
-              hasSummary={state.has_summary}
-              onChange={handleFilterPatch}
-              sourceFilters={combinedSourceFilters}
-              activeFilterCount={activeFilterCount}
-              onResetFilters={handleResetFilters}
-              minDate={stats?.date_range.min_date}
-              maxDate={stats?.date_range.max_date}
-              sourceType={state.source_type}
-              retention={stats?.retention}
-            />
-            <ActiveFilterChips state={state} stats={stats} onChange={handleFilterPatch} />
-          </div>
-        </section>
-
-        <div ref={resultsRef} className="scroll-mt-24">
-          {isRag ? (
-            <RagAnswerPanel
-              session={session}
-              stale={ragStale}
-              question={state.q}
-              onRun={handleRunRag}
-              onStop={stopRag}
-              onAsk={handleAsk}
-              onFollowup={askFollowup}
-              onRetryTurn={retryTurn}
-              onOpenDetail={openRagDetail}
-              onAuthHelp={openTokenSettings}
-            />
-          ) : (
-            <SearchResults
-              data={search.data}
-              loading={search.loading}
-              error={search.error}
-              terms={searchTerms}
               query={state.q}
               expandSynonyms={state.expand_synonyms}
-              activeFilterCount={activeFilterCount}
-              onPageChange={handlePageChange}
-              onOpenDetail={openSearchDetail}
-              onResetFilters={handleResetFilters}
-              onEnableSynonyms={() => update({ expand_synonyms: true })}
-              onAuthHelp={openTokenSettings}
-              dateTo={state.date_to}
-              retention={stats?.retention}
+              ragRunning={isRunning}
+              onModeChange={handleModeChange}
+              onSubmit={handleSubmit}
+              onClear={handleClear}
+              onToggleSynonyms={(expand_synonyms) => update({ expand_synonyms })}
+              onStop={stopRag}
             />
-          )}
-        </div>
+
+            <section className="rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="px-3 pt-1.5 sm:px-5">
+                <SourceTypeTabs
+                  value={state.source_type}
+                  onChange={handleTabChange}
+                  counts={tabCounts}
+                  countsAreTotals={isRag}
+                  loading={!isRag && search.loading}
+                />
+              </div>
+              <div className="space-y-3.5 p-4 sm:p-5">
+                {state.source_type === 'news' && (
+                  <NewsFilterBar
+                    newsSources={stats?.news_sources ?? null}
+                    categories={stats?.categories ?? null}
+                    media={state.media}
+                    category={state.category}
+                    onChange={handleFilterPatch}
+                  />
+                )}
+                {state.source_type === 'twitter' && (
+                  <TwitterUserSelector users={stats?.twitter_users ?? null} selected={state.twitter_user} onChange={(twitter_user) => update({ twitter_user })} />
+                )}
+                {state.source_type === 'telegram' && (
+                  <TelegramChannelSelector
+                    channels={stats?.telegram_channels ?? null}
+                    selected={state.telegram_channel}
+                    onChange={(telegram_channel) => update({ telegram_channel })}
+                  />
+                )}
+                <DateAndSortBar
+                  mode={state.mode}
+                  dateFrom={state.date_from}
+                  dateTo={state.date_to}
+                  sort={state.sort}
+                  hasQuery={state.q.trim().length > 0}
+                  hasSummary={state.has_summary}
+                  onChange={handleFilterPatch}
+                  sourceFilters={combinedSourceFilters}
+                  activeFilterCount={activeFilterCount}
+                  onResetFilters={handleResetFilters}
+                  minDate={stats?.date_range.min_date}
+                  maxDate={stats?.date_range.max_date}
+                  sourceType={state.source_type}
+                  retention={stats?.retention}
+                />
+                <ActiveFilterChips state={state} stats={stats} onChange={handleFilterPatch} />
+              </div>
+            </section>
+
+            <div ref={resultsRef} className="scroll-mt-24">
+              {isRag ? (
+                <RagAnswerPanel
+                  session={session}
+                  stale={ragStale}
+                  question={state.q}
+                  onRun={handleRunRag}
+                  onStop={stopRag}
+                  onAsk={handleAsk}
+                  onFollowup={askFollowup}
+                  onRetryTurn={retryTurn}
+                  onOpenDetail={openRagDetail}
+                  onAuthHelp={openTokenSettings}
+                />
+              ) : (
+                <SearchResults
+                  data={search.data}
+                  loading={search.loading}
+                  error={search.error}
+                  terms={searchTerms}
+                  query={state.q}
+                  expandSynonyms={state.expand_synonyms}
+                  activeFilterCount={activeFilterCount}
+                  onPageChange={handlePageChange}
+                  onOpenDetail={openSearchDetail}
+                  onResetFilters={handleResetFilters}
+                  onEnableSynonyms={() => update({ expand_synonyms: true })}
+                  onAuthHelp={openTokenSettings}
+                  dateTo={state.date_to}
+                  retention={stats?.retention}
+                />
+              )}
+            </div>
+          </>
+        )}
       </main>
 
       <footer className="mx-auto max-w-6xl px-4 pb-8 pt-2 text-xs text-slate-400 sm:px-6">

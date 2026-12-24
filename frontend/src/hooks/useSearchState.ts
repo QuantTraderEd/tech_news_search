@@ -13,7 +13,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { isTelegramOnlySort, type RagAskRequest, type SearchParams, type SortOrder, type SourceTypeFilter } from '../types/search';
 import { isValidIsoDate } from '../utils/date';
 
-export type AppMode = 'search' | 'rag';
+export type AppMode = 'search' | 'rag' | 'briefing';
 
 export interface SearchState {
   mode: AppMode;
@@ -134,7 +134,7 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
   const sort = parsedSort && (sourceType === 'telegram' || !isTelegramOnlySort(parsedSort)) ? parsedSort : null;
 
   return {
-    mode: modeRaw === 'rag' ? 'rag' : 'search',
+    mode: modeRaw === 'rag' || modeRaw === 'briefing' ? modeRaw : 'search',
     q: (params.get('q') ?? '').trim().slice(0, MAX_QUERY_LENGTH),
     source_type: sourceType,
     media: normalizeList(params.get('media'), 'media'),
