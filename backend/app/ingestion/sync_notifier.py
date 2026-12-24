@@ -8,6 +8,7 @@ return value here may contain it.
 from __future__ import annotations
 
 import json
+import time
 import logging
 import datetime as dt
 import urllib.error
@@ -25,6 +26,12 @@ MAX_PENDING = 50
 MAX_AGE_DAYS = 7
 MAX_ERROR_LINES = 5
 MAX_ERROR_CHARS = 200
+# The route holds sync_lock while notices are handled, so every step below has a time limit.
+MAX_DELIVERY_SECONDS = 30.0
+# State file requests: (connect, read) seconds of one attempt, and how long failed attempts are retried. The limit is
+# checked only before an attempt starts, so one read or write takes at most about the sum of the three (30 s).
+STATE_REQUEST_TIMEOUT = (5.0, 10.0)
+STATE_RETRY_SECONDS = 15.0
 
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -176,10 +183,23 @@ def prune(state: dict, now: dt.datetime) -> int:
     return before - len(state["pending"])
 
 
-def deliver(state: dict, send: Callable[[str], None]) -> int:
-    """Send pending notices oldest first, removing each one sent; stop at the first failure. Returns the count sent."""
+def deliver(
+    state: dict,
+    send: Callable[[str], None],
+    *,
+    max_seconds: float = MAX_DELIVERY_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Send pending notices oldest first, removing each one sent, and return the count sent.
+
+    Stops at the first failure, or before the next notice once ``max_seconds`` have passed; the rest stays pending.
+    """
+    started = clock()
     sent = 0
     while state["pending"]:
+        if clock() - started >= max_seconds:
+            logger.warning("Scheduled sync notices hit the %gs limit; %d pending.", max_seconds, len(state["pending"]))
+            break
         try:
             send(state["pending"][0]["text"])
         except Exception as exc:
@@ -250,12 +270,19 @@ class NoticeStateStore:
             self._storage_client = storage.Client()
         return self._storage_client.bucket(self.settings.gcs_bucket_name).blob(self.settings.scheduled_sync_state_blob)
 
+    @staticmethod
+    def _request_limits() -> dict[str, Any]:
+        """Time limits for one read or write; the library defaults (60 s each, retried for 120 s) hold sync_lock."""
+        from google.cloud.storage.retry import DEFAULT_RETRY
+
+        return {"timeout": STATE_REQUEST_TIMEOUT, "retry": DEFAULT_RETRY.with_timeout(STATE_RETRY_SECONDS)}
+
     def load(self) -> dict:
         """Current state; empty when the object is missing or corrupt. Any other GCS error is raised as is."""
         from google.api_core.exceptions import NotFound
 
         try:
-            raw = self._get_blob().download_as_bytes()
+            raw = self._get_blob().download_as_bytes(**self._request_limits())
         except NotFound:
             return empty_state()
         try:
@@ -270,7 +297,9 @@ class NoticeStateStore:
 
     def save(self, state: dict) -> None:
         self._get_blob().upload_from_string(
-            json.dumps(state, ensure_ascii=False, indent=1), content_type="application/json"
+            json.dumps(state, ensure_ascii=False, indent=1),
+            content_type="application/json",
+            **self._request_limits(),
         )
 
 

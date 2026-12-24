@@ -135,7 +135,8 @@ class FakeGcsBlob:
         self._bucket.download_calls.append(self.name)
         return version.data
 
-    def download_as_bytes(self) -> bytes:
+    def download_as_bytes(self, *, timeout: object = None, retry: object = None) -> bytes:
+        self._bucket.request_options.append(("download_as_bytes", self.name, timeout, retry))
         return self._read()
 
     def download_to_filename(self, filename: str) -> None:
@@ -188,7 +189,10 @@ class FakeGcsBlob:
             bucket.fail_upload_after_store = False
             raise PreconditionFailed(f"412 conditionNotMet: {self.name} (retry after a lost response)")
 
-    def upload_from_string(self, data: bytes | str, content_type: str | None = None) -> None:
+    def upload_from_string(
+        self, data: bytes | str, content_type: str | None = None, *, timeout: object = None, retry: object = None
+    ) -> None:
+        self._bucket.request_options.append(("upload_from_string", self.name, timeout, retry))
         raw = data.encode("utf-8") if isinstance(data, str) else data
         self._version = self._bucket._write(self.name, raw, content_type=content_type)
 
@@ -207,6 +211,8 @@ class FakeGcsBucket:
         self.download_error: BaseException | None = None
         self.during_download: Callable[[str], None] | None = None
         self.download_to_file_calls: list[tuple[str, object, dict[str, object]]] = []
+        # (method, blob name, timeout, retry) of every download_as_bytes / upload_from_string call.
+        self.request_options: list[tuple[str, str, object, object]] = []
         # Upload observation / fault injection (see module docstring).
         self.upload_requests: list[dict[str, object]] = []
         self.upload_error: BaseException | None = None

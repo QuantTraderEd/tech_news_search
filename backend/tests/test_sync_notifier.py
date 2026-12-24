@@ -9,6 +9,7 @@ import datetime as dt
 import dataclasses
 import urllib.error
 import urllib.request
+from functools import partial
 
 import pytest
 
@@ -17,6 +18,9 @@ from tests.fake_gcs import FakeGcsBlob, FakeStorageClient
 from app.ingestion.sync_service import SyncResult
 from app.ingestion.sync_notifier import (
     MAX_PENDING,
+    STATE_RETRY_SECONDS,
+    MAX_DELIVERY_SECONDS,
+    STATE_REQUEST_TIMEOUT,
     RunReport,
     NotifyError,
     NoticeStateStore,
@@ -223,6 +227,45 @@ def test_deliver_treats_any_other_exception_as_a_failed_send(caplog):
     assert WEBHOOK not in caplog.text
 
 
+class _Clock:
+    """Fake monotonic clock: only a send moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_deliver_stops_at_the_time_limit_and_keeps_the_rest_in_order(caplog):
+    clock, sent = _Clock(), []
+
+    def slow(text: str) -> None:
+        sent.append(text)
+        clock.now += 9.0
+
+    state = {**empty_state(), "pending": [_notice(str(i)) for i in range(50)]}
+    assert MAX_DELIVERY_SECONDS == 30.0
+    assert deliver(state, slow, clock=clock) == 4  # started at 0, 9, 18, and 27 seconds
+    assert sent == ["0", "1", "2", "3"]
+    assert [n["text"] for n in state["pending"]] == [str(i) for i in range(4, 50)]
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert "46 pending" in caplog.text
+
+
+def test_deliver_sends_everything_within_the_time_limit(caplog):
+    clock, sent = _Clock(), []
+
+    def quick(text: str) -> None:
+        sent.append(text)
+        clock.now += 0.5
+
+    state = {**empty_state(), "pending": [_notice(str(i)) for i in range(50)]}
+    assert deliver(state, quick, clock=clock) == 50
+    assert (sent, state["pending"]) == ([str(i) for i in range(50)], [])
+    assert not caplog.records
+
+
 def test_prune_drops_old_and_excess_notices():
     old, fresh = _notice("old", NOW - dt.timedelta(days=8)), _notice("fresh", NOW - dt.timedelta(days=6))
     state = {**empty_state(), "pending": [old, fresh]}
@@ -346,12 +389,25 @@ def test_store_load_handles_missing_corrupt_and_gcs_errors(store_and_bucket, mon
         assert store.load() == empty_state(), corrupt
         assert [r.levelname for r in caplog.records] == ["WARNING"], corrupt
 
-    def unavailable(self):
+    def unavailable(self, **_kwargs):
         raise ConnectionError("gcs down")
 
     monkeypatch.setattr(FakeGcsBlob, "download_as_bytes", unavailable)
     with pytest.raises(ConnectionError):
         store.load()
+
+
+def test_store_limits_the_time_of_every_gcs_call(store_and_bucket):
+    store, bucket = store_and_bucket
+    store.save(empty_state())
+    store.load()
+    assert [call[:3] for call in bucket.request_options] == [
+        ("upload_from_string", STATE_BLOB, STATE_REQUEST_TIMEOUT),
+        ("download_as_bytes", STATE_BLOB, STATE_REQUEST_TIMEOUT),
+    ]
+    assert [call[3].timeout for call in bucket.request_options] == [STATE_RETRY_SECONDS] * 2
+    # The last attempt may start right before the retry limit and still use its whole connect and read timeout.
+    assert STATE_RETRY_SECONDS + sum(STATE_REQUEST_TIMEOUT) <= 30.0
 
 
 # -- finish_scheduled_run --
@@ -385,7 +441,7 @@ def test_finish_scheduled_run_outcomes(store_and_bucket, monkeypatch, caplog):
     # The state cannot be read: never overwrite it, only try this run's notice once.
     generation = bucket.generation_of(STATE_BLOB)
     with monkeypatch.context() as patch:
-        def unavailable(self):
+        def unavailable(self, **_kwargs):
             raise ConnectionError("gcs down")
 
         patch.setattr(FakeGcsBlob, "download_as_bytes", unavailable)
@@ -400,12 +456,25 @@ def test_finish_scheduled_run_outcomes(store_and_bucket, monkeypatch, caplog):
     assert "ConnectionError" in caplog.text
 
     with monkeypatch.context() as patch:
-        def read_only(self, data, content_type=None):
+        def read_only(self, data, content_type=None, **_kwargs):
             raise PermissionError("403")
 
         patch.setattr(FakeGcsBlob, "upload_from_string", read_only)
         assert _finish(store, _error(), send=sent.append) == "failed"
     assert "PermissionError" in caplog.text
+
+
+def test_finish_scheduled_run_stores_what_the_time_limit_left_over(store_and_bucket, monkeypatch):
+    store, _ = store_and_bucket
+    store.save({**empty_state(), "pending": [_notice("1"), _notice("2"), _notice("3")]})
+    clock = _Clock()
+    monkeypatch.setattr("app.ingestion.sync_notifier.deliver", partial(deliver, clock=clock))
+
+    def slow(text: str) -> None:
+        clock.now += 20.0
+
+    assert _finish(store, _report(), send=slow) == "stored"
+    assert [n["text"] for n in store.load()["pending"]] == ["3"]
 
 
 def test_finish_scheduled_run_without_a_store():
