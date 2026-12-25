@@ -27,7 +27,7 @@ import sqlite3
 import argparse
 import tempfile
 import subprocess
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Mapping, Callable, Iterator, Sequence
 from pathlib import Path
 from datetime import date, datetime, timezone, timedelta
 from contextlib import contextmanager
@@ -80,9 +80,14 @@ EXIT_NO_LOGS = 3
 # 검색 결과 수에 영향을 주는 주소 인자 (sort·page·size 는 결과 수를 바꾸지 않는다).
 _LIST_FILTERS = ("source_type", "media", "twitter_user", "telegram_channel", "category")
 _SOURCE_LABELS = {"news": "뉴스", "twitter": "X", "telegram": "텔레그램"}
-_LIST_FILTER_LABELS = {"media": "언론사", "twitter_user": "X 계정", "telegram_channel": "텔레그램 채널"}
+_LIST_FILTER_LABELS = {"media": "언론사", "twitter_user": "X 계정", "telegram_channel": "텔레그램 채널", "category": "분야"}
 _TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "off"})
+
+# 정리본의 `필터` 칸에 쓰는 상한. 이름 수는 앱 로그의 상한(rag/service.py 의 FILTER_LOG_MAX_ITEMS)과 같아야 한다:
+# 앱은 이름을 그만큼 쓴 뒤 나머지를 `+K` 로 줄인다.
+FILTER_SHOW_MAX_ITEMS = 10
+FILTER_SHOW_MAX_COMBOS = 5  # 한 검색어·질문에 적는 조건 가짓수, 나머지는 `외 N가지`
 
 
 class LogReadError(Exception):
@@ -620,39 +625,72 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]], *, right: Sequ
     return lines
 
 
-def _short_date(value: str) -> str:
-    return value[5:] if re.fullmatch(r"\d{4}-\d\d-\d\d", value) else value
+def _short_date(value: str, year: int | None = None) -> str:
+    """MM-DD of an ISO date; the year stays when it is not ``year`` (if given). Other text is returned as is."""
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d", value) or (year is not None and value[:4] != f"{year:04d}"):
+        return value
+    return value[5:]
 
 
-def describe_filters(event: SearchEvent) -> str:
-    """Filters of a request in words, already safe for a md table cell (values from the URL are escaped)."""
+def _describe_names(items: Sequence[str]) -> str:
+    """Names of a list filter, up to ``FILTER_SHOW_MAX_ITEMS`` (a longer list in the app's log line ends in `+K`)."""
+    shown, rest = items[:FILTER_SHOW_MAX_ITEMS], items[FILTER_SHOW_MAX_ITEMS:]
+    hidden = int(rest[0][1:]) if len(rest) == 1 and re.fullmatch(r"\+[0-9]{1,9}", rest[0]) else len(rest)
+    return "·".join(md_cell(item) for item in shown) + (f" 외 {hidden}개" if hidden else "")
+
+
+def _describe(filters: Mapping[str, str], year: int, *, has_summary: bool, expand_synonyms: bool = True) -> str:
+    """Filters in words, already safe for a md table cell (values are escaped)."""
     parts: list[str] = []
-    filters = dict(event.filters)
     for name in _LIST_FILTERS:
-        value = filters.get(name)
-        if not value:
+        items = [item.strip() for item in filters.get(name, "").split(",") if item.strip()]
+        if not items:
             continue
-        items = [item.strip() for item in value.split(",") if item.strip()]
         if name == "source_type":
             parts.append("·".join(_SOURCE_LABELS.get(item.lower()) or md_cell(item) for item in items))
-        elif name == "category":
-            parts.append("분야 " + "·".join(md_cell(item) for item in items))
         else:
-            parts.append(f"{_LIST_FILTER_LABELS[name]} {len(items)}개")
+            parts.append(f"{_LIST_FILTER_LABELS[name]} {_describe_names(items)}")
     date_from, date_to = filters.get("date_from"), filters.get("date_to")
     if date_from or date_to:
-        span = md_cell(_short_date(date_from or "")).strip() + "~" + md_cell(_short_date(date_to or "")).strip()
+        span = "~".join(md_cell(_short_date(value or "", year)).strip() for value in (date_from, date_to))
         try:
             days = (date.fromisoformat(date_to) - date.fromisoformat(date_from)).days + 1  # type: ignore[arg-type]
             span += f" ({days}일)"
         except (TypeError, ValueError):
             pass
         parts.append(span)
-    if event.has_summary:
+    if has_summary:
         parts.append("요약 있는 글만")
-    if not event.expand_synonyms:
+    if not expand_synonyms:
         parts.append("동의어 확장 끔")
     return ", ".join(parts) or "없음"
+
+
+def describe_filters(event: SearchEvent) -> str:
+    """Filters of a search request in words, safe for a md table cell."""
+    return _describe(
+        dict(event.filters), event.at.year, has_summary=event.has_summary, expand_synonyms=event.expand_synonyms
+    )
+
+
+def describe_question_filters(event: QuestionEvent) -> str:
+    """Filters of an AI question in the same words as ``describe_filters``; "-" when the log line has none to read."""
+    if event.filters is None:
+        return "-"
+    filters = dict(item.split("=", 1) for item in event.filters.split())
+    return _describe(filters, event.at.year, has_summary=_parse_bool(filters.get("has_summary"), False))
+
+
+def filter_breakdown(descriptions: Sequence[str]) -> str:
+    """Table cell for the filters of several requests (oldest first): requests per filter set, most used first."""
+    counted = Counter(reversed(descriptions)).most_common()  # 요청 수가 같으면 최근에 쓴 조건이 먼저
+    if len(counted) == 1:
+        return counted[0][0]
+    lines = [f"{text}: {n}회" for text, n in counted[:FILTER_SHOW_MAX_COMBOS]]
+    rest = counted[FILTER_SHOW_MAX_COMBOS:]
+    if rest:
+        lines.append(f"외 {len(rest)}가지: {sum(n for _, n in rest)}회")
+    return "<br>".join(lines)
 
 
 def _fmt_time(value: datetime) -> str:
@@ -801,10 +839,12 @@ class Digest:
                     len(stat.zero_requests),
                     free,
                     dictionary,
+                    filter_breakdown([describe_filters(event) for event in stat.requests]),
                 ]
             )
-        headers = ["검색어", "횟수", "요청", "마지막", "결과 없던 요청", "지금(필터 없이)", "동의어"]
+        headers = ["검색어", "횟수", "요청", "마지막", "결과 없던 요청", "지금(필터 없이)", "동의어", "필터"]
         note = f"`횟수`는 같은 검색어를 {int(REPEAT_WINDOW.total_seconds() // 60)}분 안에 되풀이한 요청을 1회로 묶은 수, `요청`은 묶기 전 수다."
+        note += " `필터`는 요청 때 쓴 조건이고, 여러 가지면 조건마다 요청 수를 적는다."
         return [*lines, note, "", *_table(headers, rows, right=(1, 2, 4, 5)), ""]
 
     def _section_synonyms(self) -> list[str]:
@@ -833,7 +873,8 @@ class Digest:
             return [*lines, "없음.", ""]
         lines.append(
             "AI 질문은 어디서 보냈는지 로그에 없어 점검용 호출도 함께 세어진다. "
-            f"`잘렸을 수 있음`은 로그에 남는 앞 {QUESTION_LOG_CHARS}자에 닿은 질문이다."
+            f"`잘렸을 수 있음`은 로그에 남는 앞 {QUESTION_LOG_CHARS}자에 닿은 질문이다. "
+            f"`필터`는 질문 때 쓴 조건이고, 여러 가지면 조건마다 질문 수를 적는다. {_UNREADABLE_FILTER_NOTE}"
         )
         lines.append("")
         rows = []
@@ -853,15 +894,16 @@ class Digest:
                     _fmt_time(stat.last),
                     " · ".join(f"{label} {n}" for label, n in outcome.most_common()),
                     ", ".join(notes),
+                    filter_breakdown([describe_question_filters(event) for event in stat.events]),
                 ]
             )
-        return [*lines, *_table(["질문", "횟수", "마지막", "결과", "비고"], rows, right=(1,)), ""]
+        return [*lines, *_table(["질문", "횟수", "마지막", "결과", "비고", "필터"], rows, right=(1,)), ""]
 
     def _section_review(self) -> list[str]:
         lines = ["## 확인이 필요한 질문", ""]
         lines.append(
             "오류·문서 없음·답변 잘림·중단(사용자가 멈춤)·인용 0건인 요청. 리트리벌과 프롬프트 개선 후보다. "
-            "`필터`의 `-`는 필터를 읽지 못한 줄이다(대부분 필터를 남기기 전의 줄)."
+            + _UNREADABLE_FILTER_NOTE
         )
         lines.append("")
         rows = [
@@ -872,7 +914,7 @@ class Digest:
                 "-" if event.docs is None else event.docs,
                 "-" if event.cited is None else event.cited,
                 "-" if event.turn is None else event.turn,
-                "-" if event.filters is None else md_cell(event.filters) if event.filters else "없음",
+                describe_question_filters(event),
             ]
             for event, reasons in self.review_events
         ]
@@ -921,6 +963,7 @@ class Digest:
         return "\n".join(lines).rstrip("\n") + "\n"
 
 
+_UNREADABLE_FILTER_NOTE = "`필터`의 `-`는 필터를 읽지 못한 줄이다(대부분 필터를 남기기 전의 줄)."
 _QUESTION_STATUS_LABELS = {"ok": "정상", "error": "오류", "no_docs": "문서 없음", "aborted": "중단"}
 
 
