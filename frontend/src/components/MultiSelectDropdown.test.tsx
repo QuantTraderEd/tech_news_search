@@ -57,6 +57,27 @@ describe('MultiSelectDropdown pin buttons (I4-3)', () => {
     expect(onChange).toHaveBeenCalledWith(['d_ticker']);
   });
 
+  it('Enter on a focused pin button does not select the highlighted row', () => {
+    const { onChange } = openDropdown({ pinned: [], onTogglePin: vi.fn() });
+    const button = pin('딘스티커');
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    fireEvent.keyDown(button, { key: 'Enter' });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('listbox')).toBeTruthy();
+  });
+
+  it('Escape on a focused pin button closes the dropdown', () => {
+    const onOpenChange = vi.fn();
+    openDropdown({ pinned: [], onTogglePin: vi.fn(), onOpenChange });
+    const button = pin('딘스티커');
+    button.focus();
+    expect(onOpenChange).toHaveBeenLastCalledWith(true);
+    fireEvent.keyDown(button, { key: 'Escape' });
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
   it('reports open and close', () => {
     const onOpenChange = vi.fn();
     openDropdown({ onOpenChange });

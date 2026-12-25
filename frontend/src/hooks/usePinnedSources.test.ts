@@ -92,6 +92,33 @@ describe('usePinnedSources', () => {
     expect(result.current.layoutPins).toEqual(['bumgore']);
   });
 
+  it('a change from another browser tab while held updates pins only; layoutPins follows on release', () => {
+    window.localStorage.setItem(KEY, '["bumgore"]');
+    const { result } = renderHook(() => usePinnedSources('telegram'));
+    act(() => result.current.hold(true));
+    act(() => {
+      window.localStorage.setItem(KEY, '["valjuman","bumgore"]');
+      window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: '["valjuman","bumgore"]' }));
+    });
+    expect(result.current.pins).toEqual(['valjuman', 'bumgore']);
+    expect(result.current.layoutPins).toEqual(['bumgore']);
+    act(() => result.current.hold(false));
+    expect(result.current.layoutPins).toEqual(['valjuman', 'bumgore']);
+  });
+
+  it('stops listening to other browser tabs after unmount', () => {
+    const { result, unmount } = renderHook(() => usePinnedSources('telegram'));
+    unmount();
+    window.localStorage.setItem(KEY, '["valjuman"]');
+    // React ignores state updates after unmount, so a leaked listener shows only by reading the storage again.
+    const getItem = vi.spyOn(Storage.prototype, 'getItem');
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: '["valjuman"]' }));
+    });
+    expect(getItem).not.toHaveBeenCalled();
+    expect(result.current.pins).toEqual([]);
+  });
+
   it('move reorders the pins and writes them', () => {
     window.localStorage.setItem(KEY, '["bumgore","gone","d_ticker"]');
     const { result } = renderHook(() => usePinnedSources('telegram'));

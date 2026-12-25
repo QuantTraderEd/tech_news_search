@@ -132,6 +132,12 @@ describe('pickQuickChips', () => {
     expect(names(pickQuickChips(twice, [], ['bumgore'], 8)).filter((s) => s === 'bumgore')).toEqual(['bumgore']);
   });
 
+  it('draws a source that /stats lists twice as its first row', () => {
+    const twice = [...CHANNELS, ch('bumgore', 1)];
+    expect(pickQuickChips(twice, ['bumgore'], [], 8)[0]).toEqual(ch('bumgore', 584));
+    expect(pickQuickChips(twice, [], ['bumgore'], 8).at(-1)).toEqual(ch('bumgore', 584));
+  });
+
   it('returns nothing for an empty list', () => {
     expect(pickQuickChips([], ['bumgore'], ['bumgore'], 8)).toEqual([]);
   });

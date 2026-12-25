@@ -34,8 +34,10 @@ const chips = () =>
     .getAllByRole('button')
     .filter((b) => b.hasAttribute('aria-pressed') && !b.hasAttribute('aria-label'))
     .map((b) => withoutCount(b.textContent));
+const optionLabels = () => screen.getAllByRole('option').map((o) => o.textContent);
 const pin = (label: string) => screen.getByLabelText(`${label} 고정`);
 const openDropdown = (name: RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+const closeDropdown = () => fireEvent.click(screen.getByRole('button', { name: '닫기' }));
 
 describe('TwitterUserSelector pins (I4-3)', () => {
   beforeEach(() => window.localStorage.clear());
@@ -71,6 +73,27 @@ describe('TwitterUserSelector pins (I4-3)', () => {
     expect(screen.getByRole('button', { name: '2차 그룹 (5)' })).toBeTruthy();
     expect(screen.getAllByRole('option')[0]!.textContent).toContain('@SSSJeffPu');
     expect(pin('@SSSJeffPu').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('pins from the dropdown: saved at once, layout follows when the dropdown closes', () => {
+    const { onChange } = renderSelector();
+    openDropdown(/계정 검색/);
+    const before = optionLabels();
+    expect(before[0]).toContain('@wallstengine');
+    fireEvent.click(pin('@SSSJeffPu'));
+
+    expect(pin('@SSSJeffPu').getAttribute('aria-pressed')).toBe('true');
+    expect(window.localStorage.getItem(KEY)).toBe('["sssjeffpu"]');
+    expect(chips()).toEqual(['전체', ...TOP8]);
+    expect(optionLabels()).toEqual(before);
+
+    closeDropdown();
+    expect(chips()).toEqual(['전체', '고정됨@SSSJeffPu', ...TOP8.slice(0, 7)]);
+
+    openDropdown(/계정 검색/);
+    expect(optionLabels()[0]).toContain('@SSSJeffPu');
+    expect(optionLabels()[1]).toContain('@wallstengine');
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('reorders its own pins with Shift+arrow and marks pinned chips as draggable', () => {
