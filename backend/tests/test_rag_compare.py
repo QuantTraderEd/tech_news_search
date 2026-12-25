@@ -136,6 +136,34 @@ def test_unit_word_dae_is_not_a_connector(question) -> None:
     assert detect_comparison(question) == Detection(False, "no_cue")
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        # 앞뒤 낱말이 모두 개체 꼴이라 수량 검사만이 걸러 낸다
+        "한미반도체 TC본더 30 대 SK하이닉스 공급",
+        "DRAM 현물가 $30 대 HBM 가격",
+        "SK하이닉스 총50 대 TC본더 발주",
+        "한화세미텍 약30 대 SK하이닉스 공급",
+        "TC본더 +20 대 SK하이닉스 공급",
+        "엔비디아 GPU 100만 대 AMD 공급",
+        "환율 1400원 대 DRAM 가격",
+    ],
+)
+def test_quantity_before_dae_is_not_a_connector(question) -> None:
+    assert detect_comparison(question) == Detection(False, "no_cue")
+
+
+def test_dae_between_two_names_is_a_connector() -> None:
+    for question, sides in (
+        ("B200 대 H100 성능", ("B200", "H100")),  # 영문자로 시작하면 수량이 아니다
+        ("$MU 대 $SNDK 실적", ("$MU", "$SNDK")),
+        ("TSMC 대 삼성 파운드리 2나노", ("TSMC", "삼성")),
+        ("HBM 대 CXL", ("HBM", "CXL")),
+    ):
+        d = detect_comparison(question)
+        assert (d.reason, d.sides) == ("vs_connector", sides)
+
+
 # `A와 B와 C`: 조사 사슬은 join_particle, 쉼표 등으로 이어진 셋째 사전 낱말은 dictionary가 3자로 잡는다.
 JOINED_THREE = [
     ("삼성전자와 SK하이닉스와 마이크론 HBM 비교", "join_particle", ("삼성전자", "SK하이닉스", "마이크론"), ("삼성전자 HBM", "SK하이닉스 HBM", "마이크론 HBM")),

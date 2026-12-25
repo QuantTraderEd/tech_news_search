@@ -56,6 +56,8 @@ _FILLER_PARTICLES = ("를", "을", "은", "는", "만", "도")
 _PARTICLES = ("에서의", "으로", "에서", "이랑", "하고", "와", "과", "랑", "의", "은", "는", "이", "가", "을", "를", "간", "도")
 _JOIN_PARTICLES = ("이랑", "하고", "와", "과", "랑")
 _ENTITY_CHARS_RE = re.compile(r"[A-Za-z0-9]")
+# A quantity before the counter `대`: a number, or one after a sign or Korean prefix ("30", "$30", "약30"); not "B200".
+_QUANTITY_RE = re.compile(r"[^A-Za-z\d]*\d")
 # Period wording on the sides ("지난달 … vs 이번 주 …") means the user compares publication periods, which the subject
 # rules cannot do. Generic recency words ("최근", "현황") and bare years ("2027년") are not period wording.
 _PERIOD_WORD_RE = re.compile(
@@ -121,7 +123,7 @@ def _is_connector_at(tokens: list[str], i: int, dictionary: SynonymDictionary) -
     if i == 0 or i == len(tokens) - 1:
         return False
     before, after = strip_particle(tokens[i - 1], dictionary), strip_particle(tokens[i + 1], dictionary)
-    return not before[0].isdigit() and _entity_like(before, dictionary) and _entity_like(after, dictionary)
+    return not _QUANTITY_RE.match(before) and _entity_like(before, dictionary) and _entity_like(after, dictionary)
 
 
 def _join_base(token: str, dictionary: SynonymDictionary) -> str | None:
