@@ -1,7 +1,17 @@
-/** Pure helpers for RAG citation ordering, answer-completeness reporting and F1-1 follow-up conversations. */
+/**
+ * Pure helpers for RAG citation ordering, answer-completeness reporting, F1-1 follow-up conversations and F1-2
+ * comparison groups.
+ */
 
 import type { RagSession, RagTurn } from '../hooks/useRagStream';
-import type { RagConversationInput, RagFollowupMode, RagReference, RagStreamDoneData } from '../types/search';
+import type {
+  RagComparisonEcho,
+  RagComparisonGroup,
+  RagConversationInput,
+  RagFollowupMode,
+  RagReference,
+  RagStreamDoneData,
+} from '../types/search';
 import { extractCitedIndices } from './markdown';
 
 /**
@@ -167,3 +177,21 @@ export function pruneLedgerForTurn(session: RagSession, turnId: string): Record<
   return next;
 }
 
+// ---------------------------------------------------------------------------------------------
+// F1-2 subject comparison
+// ---------------------------------------------------------------------------------------------
+
+/** Citation number → comparison group (empty when no comparison was applied). */
+export function comparisonGroupByRef(echo: RagComparisonEcho | null | undefined): Map<number, RagComparisonGroup> {
+  const byRef = new Map<number, RagComparisonGroup>();
+  if (!echo?.applied) return byRef;
+  for (const group of echo.groups) {
+    for (const n of group.ref_indices) byRef.set(n, group);
+  }
+  return byRef;
+}
+
+/** Short on-screen name of a group: its letter, or 공통 for the documents found with the whole question. */
+export function comparisonGroupLabel(group: RagComparisonGroup): string {
+  return group.key === 'joint' ? '공통' : group.key;
+}
