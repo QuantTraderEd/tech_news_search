@@ -149,6 +149,10 @@ def test_unit_word_dae_is_not_a_connector(question) -> None:
         "TC본더 +20 대 SK하이닉스 공급",
         "엔비디아 GPU 100만 대 AMD 공급",
         "환율 1400원 대 DRAM 가격",
+        "DRAM 현물가 ₩3000 대 HBM 가격",
+        "DRAM 현물가 ~€20 대 HBM 가격",
+        "TC본더 최대30 대 SK하이닉스 공급",
+        "TC본더 연50 대 SK하이닉스 공급",
     ],
 )
 def test_quantity_before_dae_is_not_a_connector(question) -> None:
@@ -158,6 +162,8 @@ def test_quantity_before_dae_is_not_a_connector(question) -> None:
 def test_dae_between_two_names_is_a_connector() -> None:
     for question, sides in (
         ("B200 대 H100 성능", ("B200", "H100")),  # 영문자로 시작하면 수량이 아니다
+        ("제미나이3 대 GPT5", ("제미나이3", "GPT5")),  # 수량 접두어가 아닌 한글로 시작하면 이름이다
+        ("클로드4 대 GPT5", ("클로드4", "GPT5")),
         ("$MU 대 $SNDK 실적", ("$MU", "$SNDK")),
         ("TSMC 대 삼성 파운드리 2나노", ("TSMC", "삼성")),
         ("HBM 대 CXL", ("HBM", "CXL")),
