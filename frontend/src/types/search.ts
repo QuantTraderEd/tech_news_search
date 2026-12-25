@@ -416,7 +416,12 @@ export interface RagAskRequest {
   stream?: boolean;
   /** F1-1 follow-up context. `{turns: []}` marks the first turn of a conversation; absent = single question. */
   conversation?: RagConversationInput;
+  /** F1-2: present = the server may answer an "A vs B" question as a comparison; absent = plain analysis. */
+  compare?: RagCompareInput;
 }
+
+/** schemas.RagCompare: no options yet, its presence turns the automatic detection on (F1-2). */
+export type RagCompareInput = Record<string, never>;
 
 /** F1-1: how a follow-up retrieves its documents (`auto` = server rule). */
 export type RagFollowupMode = 'auto' | 'reanalyze' | 'search';
@@ -457,6 +462,30 @@ export interface RagConversationEcho {
   suggest: boolean;
 }
 
+/** One retrieval group of a comparison (F1-2). */
+export interface RagComparisonGroup {
+  /** Compared subjects in question order; 'joint' = documents found with the whole question. */
+  key: 'A' | 'B' | 'C' | 'joint';
+  name: string;
+  /** Search text that found this group's documents. */
+  query: string;
+  /** Citation numbers that belong to this group. */
+  ref_indices: number[];
+  /** Documents this group's search returned before merging. */
+  found: number;
+}
+
+/** `comparison` echo of the `references` event / JSON response (only for requests that carried `compare`). */
+export interface RagComparisonEcho {
+  applied: boolean;
+  /** null when not applied. */
+  kind: 'subject' | null;
+  /** Detection rule when applied, otherwise why it was not. */
+  reason: string;
+  /** Empty when not applied. */
+  groups: RagComparisonGroup[];
+}
+
 /** schemas.RagReference */
 export interface RagReference {
   ref_index: number;
@@ -493,6 +522,8 @@ export interface RagAskResponse {
   /** F1-1: present only for requests that carried `conversation` (new backends). */
   conversation?: RagConversationEcho;
   suggested_questions?: string[];
+  /** F1-2: present only for requests that carried `compare` (new backends). */
+  comparison?: RagComparisonEcho;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -507,6 +538,8 @@ export interface RagStreamReferencesData {
   references: RagReference[];
   /** F1-1 echo; undefined = the backend does not support follow-up questions. */
   conversation?: RagConversationEcho;
+  /** F1-2 echo; undefined = `compare` was not sent, or the backend does not support it or has it off. */
+  comparison?: RagComparisonEcho;
 }
 
 /** `event: suggestions` — up to 3 suggested follow-up questions, sent after `done` (F1-1). */

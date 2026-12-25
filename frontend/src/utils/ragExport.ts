@@ -9,7 +9,7 @@
 import type { RagSession, RagTurn } from '../hooks/useRagStream';
 import type { RagAskRequest, RagReference } from '../types/search';
 import { formatDateTime, shortChannelLabel, truncate } from './format';
-import { isTurnRunning, turnCitedOrder, type RagIncompleteReason } from './rag';
+import { comparisonGroupLabel, isTurnRunning, turnCitedOrder, type RagIncompleteReason } from './rag';
 import { NEWS_MEDIA_OPTIONS, SOURCE_TYPE_META } from './sources';
 import { safeExternalUrl } from './url';
 
@@ -160,6 +160,14 @@ export function describeRagFilters(request: RagAskRequest): string {
   return parts.join(' · ');
 }
 
+/** `- 비교: …` header line naming the compared sides (empty unless the first turn was answered as a comparison). */
+function comparisonHeader(session: RagSession): string[] {
+  const comparison = session.turns[0]!.comparison;
+  if (!comparison?.applied) return [];
+  const sides = comparison.groups.filter((group) => group.key !== 'joint');
+  return [`- 비교: ${sides.map((group) => `${comparisonGroupLabel(group)} ${escapeMarkdownInline(group.name)}`).join(' · ')}`];
+}
+
 const INCOMPLETE_TEXT: Record<RagIncompleteReason, (finishReason: string | null) => string> = {
   max_tokens: () => '출력 길이 제한에 도달해 답변이 중간에 끊겼습니다.',
   model_stopped: (reason) => `모델이 답변 생성을 중단했습니다${reason ? ` (사유: ${reason})` : ''}. 내용이 완결되지 않았을 수 있습니다.`,
@@ -216,6 +224,7 @@ export function buildTurnMarkdown(session: RagSession, index: number): string {
     header.push(`- 대화: ${escapeMarkdownInline(session.turns[0]!.question)} → 후속 질문 ${conversationTurnNumber(session, index)}`);
   }
   header.push(`- 조건: ${describeRagFilters(session.baseRequest)}`);
+  if (index === 0) header.push(...comparisonHeader(session));
   if (turn.model) header.push(`- 모델: ${escapeMarkdownInline(turn.model)}`);
   header.push(`- 인용: 근거 문서 ${turn.references.length}건 중 ${sources.length}건`);
   const note = incompleteNote(turn);
@@ -241,6 +250,7 @@ export function buildConversationMarkdown(session: RagSession): string {
     '',
     `- 분석 시각: ${kstDateTime(turns[0]!.startedAt)} (KST)`,
     `- 조건: ${describeRagFilters(session.baseRequest)}`,
+    ...comparisonHeader(session),
     ...(models.length ? [`- 모델: ${models.map(escapeMarkdownInline).join(', ')}`] : []),
     `- 질문: ${turns.length}개 (첫 질문 + 후속 질문 ${turns.length - 1}개)`,
     '',

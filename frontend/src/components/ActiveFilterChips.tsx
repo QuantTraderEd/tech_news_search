@@ -5,7 +5,9 @@ import type { StatsResponse } from '../types/search';
 import { shortChannelLabel } from '../utils/format';
 import { NEWS_MEDIA_OPTIONS } from '../utils/sources';
 
-type FilterPatch = Partial<Pick<SearchState, 'media' | 'category' | 'twitter_user' | 'telegram_channel' | 'date_from' | 'date_to' | 'has_summary'>>;
+type FilterPatch = Partial<
+  Pick<SearchState, 'media' | 'category' | 'twitter_user' | 'telegram_channel' | 'date_from' | 'date_to' | 'has_summary' | 'compare'>
+>;
 
 export interface ActiveFilterChipsProps {
   state: SearchState;
@@ -72,6 +74,14 @@ export function ActiveFilterChips({ state, stats, onChange }: ActiveFilterChipsP
       label: '✨ AI 요약 보유',
       className: 'bg-violet-50 text-violet-700 ring-violet-100',
       remove: { has_summary: false },
+    });
+  }
+  if (state.mode === 'rag' && state.compare === 'off') {
+    items.push({
+      key: 'compare',
+      label: '비교 분석 끔',
+      className: 'bg-indigo-50 text-indigo-700 ring-indigo-100',
+      remove: { compare: 'auto' },
     });
   }
 

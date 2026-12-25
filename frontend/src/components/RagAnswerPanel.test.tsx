@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RagSession, RagTurn } from '../hooks/useRagStream';
-import type { RagReference } from '../types/search';
+import type { RagComparisonEcho, RagReference } from '../types/search';
 import { buildConversationInput, mergeLedger } from '../utils/rag';
 import { RagAnswerPanel, type RagAnswerPanelProps } from './RagAnswerPanel';
 
@@ -298,5 +298,83 @@ describe('RagAnswerPanel — follow-up composer (F6)', () => {
     expect(onRetryTurn).toHaveBeenCalledWith('b');
     fireEvent.click(screen.getByRole('button', { name: /처음부터 다시 분석/ }));
     expect(onRun).toHaveBeenCalled();
+  });
+});
+
+describe('RagAnswerPanel — subject comparison (F1-2)', () => {
+  const question = '엔비디아 블랙웰 vs 구글 TPU 성능 비교';
+  const T12 = range(1, 12).map((n) => ref(n, 100 + n));
+  const comparison: RagComparisonEcho = {
+    applied: true,
+    kind: 'subject',
+    reason: 'vs_connector',
+    groups: [
+      { key: 'A', name: '엔비디아 블랙웰', query: '엔비디아 블랙웰 성능', ref_indices: [1, 2, 3, 4], found: 12 },
+      { key: 'B', name: '구글 TPU', query: '구글 TPU 성능', ref_indices: [5, 6, 7, 8], found: 12 },
+      { key: 'joint', name: '공통', query: question, ref_indices: [9, 10, 11, 12], found: 12 },
+    ],
+  };
+  /** The badge is found by its screen-reader text, which is real text (an aria-label on a plain span may be ignored). */
+  const badge = (container: HTMLElement, cardId: string) =>
+    within(container.querySelector<HTMLElement>(`#${cardId}`)!).queryByText('비교 묶음', { selector: '.sr-only' })
+      ?.parentElement ?? null;
+
+  it('marks each first-turn card with its group', () => {
+    // [9] is cited, so its card is in the cited list and the others are not: the badge follows the number.
+    const first = turn('a', question, T12, { comparison, citedIndices: [9], answer: '공통 근거 [9]' });
+    const { container, unmount } = renderPanel(session([first]));
+    for (const [n, label] of [
+      [1, 'A'],
+      [5, 'B'],
+      [9, '공통'],
+    ] as const) {
+      const el = badge(container, `rag-ref-t1-${n}`)!;
+      expect(el.textContent).toBe(`비교 묶음 ${label}`);
+      expect(el.querySelector('[aria-hidden]')).toBeNull();
+      expect(el.hasAttribute('aria-label')).toBe(false);
+      const visible = el.cloneNode(true) as HTMLElement;
+      visible.querySelector('.sr-only')!.remove();
+      expect(visible.textContent).toBe(label);
+    }
+    expect(screen.getByText('A 엔비디아 블랙웰 4건')).toBeTruthy();
+    unmount();
+
+    // No echo, or an echo that was not applied: the plain screen.
+    const skipped: RagComparisonEcho = { applied: false, kind: null, reason: 'no_cue', groups: [] };
+    for (const other of [undefined, null, skipped]) {
+      const plain = renderPanel(session([turn('a', question, T12, { comparison: other })]));
+      expect(plain.container.querySelectorAll('li[id^="rag-ref-t1-"]')).toHaveLength(12);
+      expect(plain.container.textContent).not.toContain('비교 묶음');
+      expect(screen.queryByText('비교 분석')).toBeNull();
+      plain.unmount();
+    }
+
+    // A follow-up turn reuses the numbers of the first turn but is not a comparison, whatever echo it carries.
+    const followup = turn('b', '그중 전력만', [ref(1, 101), ref(5, 105)], { comparison });
+    const talk = renderPanel(session([first, followup]));
+    expect(talk.container.querySelector('#rag-ref-t2-1')).not.toBeNull();
+    expect(badge(talk.container, 'rag-ref-t2-1')).toBeNull();
+    expect(badge(talk.container, 'rag-ref-t2-5')).toBeNull();
+    expect(screen.getAllByText('비교 분석')).toHaveLength(1);
+  });
+
+  it('hides the plain-analysis button when stale', () => {
+    const s = session([turn('a', question, T12, { comparison })]);
+    const onDisableCompare = vi.fn();
+    const { unmount } = renderPanel(s, { onDisableCompare });
+    fireEvent.click(screen.getByRole('button', { name: '일반 분석으로 다시' }));
+    expect(onDisableCompare).toHaveBeenCalledTimes(1);
+    unmount();
+
+    renderPanel(s, { onDisableCompare, stale: true });
+    expect(screen.getByText('비교 분석')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '일반 분석으로 다시' })).toBeNull();
+  });
+
+  it('mentions comparison on the empty screen', () => {
+    const { container, onAsk } = renderPanel(null, { question: '' });
+    expect(container.textContent).toContain('이동합니다. A vs B처럼 물으면 양쪽 근거를 고르게 찾아 비교합니다.');
+    fireEvent.click(screen.getByRole('button', { name: /엔비디아 블랙웰 vs 구글 TPU 비교$/ }));
+    expect(onAsk).toHaveBeenCalledWith('엔비디아 블랙웰 vs 구글 TPU 비교');
   });
 });

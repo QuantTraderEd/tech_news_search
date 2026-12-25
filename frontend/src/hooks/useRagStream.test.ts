@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RagStreamHandlers, RagStreamResult } from '../api/client';
 import type {
   RagAskRequest,
+  RagComparisonEcho,
   RagConversationEcho,
   RagReference,
   RagStreamDoneData,
@@ -112,6 +113,7 @@ function echo(turn: number, refIndices: number[], extra: Partial<RagConversation
 interface TurnScript {
   refs: RagReference[];
   echo?: RagConversationEcho;
+  comparison?: RagComparisonEcho;
   answer?: string;
   cited?: number[];
   done?: Partial<RagStreamDoneData> | null;
@@ -130,6 +132,7 @@ function scriptTurn(script: TurnScript) {
         retrieved_count: script.refs.length,
         references: script.refs,
         ...(script.echo ? { conversation: script.echo } : {}),
+        ...(script.comparison ? { comparison: script.comparison } : {}),
       };
       handlers.onReferences?.(references);
       if (signal.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'));
@@ -381,5 +384,72 @@ describe('useRagStream follow-up conversation', () => {
     await waitFor(() => expect(lastTurn(result.current.session)?.status).toBe('done'));
     act(() => result.current.askFollowup('하나 더', 'auto'));
     expect(streamMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// F1-2 subject comparison
+// ---------------------------------------------------------------------------------------------
+
+const COMPARISON: RagComparisonEcho = {
+  applied: true,
+  kind: 'subject',
+  reason: 'vs_connector',
+  groups: [
+    { key: 'A', name: 'A', query: 'A', ref_indices: range(1, 4), found: 12 },
+    { key: 'B', name: 'B', query: 'B', ref_indices: range(5, 8), found: 12 },
+    { key: 'joint', name: '공통', query: 'A vs B', ref_indices: range(9, 12), found: 12 },
+  ],
+};
+
+async function startComparison(script: Partial<TurnScript> = {}) {
+  scriptTurn({ refs: TURN1_REFS, echo: echo(1, range(1, 12)), comparison: COMPARISON, cited: [1, 5], ...script });
+  const hook = renderHook(() => useRagStream());
+  act(() => hook.result.current.start({ question: 'A vs B', top_k: 12, compare: {} }, 'cmp'));
+  await waitFor(() => expect(lastTurn(hook.result.current.session)?.status).toBe('done'));
+  return hook;
+}
+
+describe('useRagStream comparison (F1-2)', () => {
+  beforeEach(() => streamMock.mockReset());
+
+  it('sends compare only on the first turn', async () => {
+    const { result } = await startComparison();
+    expect(requestAt(0)).toEqual({
+      question: 'A vs B',
+      top_k: 12,
+      compare: {},
+      conversation: { turns: [], references: [], mode: 'auto', suggest: true },
+    });
+    expect(result.current.session!.baseRequest).toEqual({ question: 'A vs B', top_k: 12 });
+
+    streamMock.mockImplementationOnce(async (_req: unknown, handlers: RagStreamHandlers) => {
+      handlers.onError?.({ detail: 'Gemini 오류' });
+      return { answer: '', references: null, done: null, error: { detail: 'Gemini 오류' } };
+    });
+    act(() => result.current.askFollowup('A만 자세히', 'auto'));
+    await waitFor(() => expect(lastTurn(result.current.session)?.status).toBe('error'));
+    expect('compare' in requestAt(1)).toBe(false);
+
+    scriptTurn({ refs: [ref(1, 101)], echo: echo(2, [1]) });
+    act(() => result.current.retryTurn(lastTurn(result.current.session)!.id));
+    await waitFor(() => expect(lastTurn(result.current.session)?.status).toBe('done'));
+    expect(requestAt(2).question).toBe('A만 자세히');
+    expect('compare' in requestAt(2)).toBe(false);
+  });
+
+  it('keeps the comparison echo on the turn', async () => {
+    const { result } = await startComparison();
+    expect(lastTurn(result.current.session)?.comparison).toEqual(COMPARISON);
+
+    scriptTurn({ refs: [ref(1, 101)], echo: echo(2, [1]) });
+    act(() => result.current.askFollowup('A만 자세히', 'auto'));
+    await waitFor(() => expect(lastTurn(result.current.session)?.status).toBe('done'));
+    expect(result.current.session!.turns).toHaveLength(2);
+    expect(lastTurn(result.current.session)?.comparison).toBeNull();
+    expect(result.current.session!.turns[0]!.comparison).toEqual(COMPARISON);
+
+    const plain = await startComparison({ comparison: undefined });
+    expect(lastTurn(plain.result.current.session)?.comparison).toBeNull();
   });
 });
