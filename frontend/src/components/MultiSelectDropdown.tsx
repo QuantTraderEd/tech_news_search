@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { Check, ChevronDown, Pin, Search, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 
 import { formatNumber } from '../utils/format';
@@ -29,6 +29,12 @@ export interface MultiSelectDropdownProps {
   emptyText?: string;
   align?: 'left' | 'right';
   disabled?: boolean;
+  /** Pinned option values; only affects the pin buttons, never the option order. */
+  pinned?: readonly string[];
+  /** Pin buttons render only when this is given. */
+  onTogglePin?: (value: string) => void;
+  /** Called from an effect with the current state: once on mount (`false`), then on every open/close. Pass a stable function. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 function matches(option: MultiSelectOption, needle: string): boolean {
@@ -40,6 +46,19 @@ function matches(option: MultiSelectOption, needle: string): boolean {
     .split(/\s+/)
     .filter(Boolean)
     .every((part) => hay.includes(part));
+}
+
+/**
+ * One row per option. Options may share a `value`, so the key adds the option's position among them. It is counted
+ * over all options, not the search result, so a row keeps its key while the query changes.
+ */
+function toRows(options: MultiSelectOption[]): { key: string; option: MultiSelectOption }[] {
+  const seen = new Map<string, number>();
+  return options.map((option) => {
+    const nth = seen.get(option.value) ?? 0;
+    seen.set(option.value, nth + 1);
+    return { key: `${option.value}:${nth}`, option };
+  });
 }
 
 /**
@@ -57,6 +76,9 @@ export function MultiSelectDropdown({
   emptyText = '검색 결과가 없습니다.',
   align = 'left',
   disabled = false,
+  pinned,
+  onTogglePin,
+  onOpenChange,
 }: MultiSelectDropdownProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -67,7 +89,9 @@ export function MultiSelectDropdown({
   const listId = useId();
 
   const selectedSet = useMemo(() => new Set(selected), [selected]);
-  const filtered = useMemo(() => options.filter((o) => matches(o, query.trim())), [options, query]);
+  const pinnedSet = useMemo(() => new Set(pinned), [pinned]);
+  const rows = useMemo(() => toRows(options), [options]);
+  const filtered = useMemo(() => rows.filter((row) => matches(row.option, query.trim())), [rows, query]);
 
   useEffect(() => {
     if (!open) return;
@@ -83,6 +107,10 @@ export function MultiSelectDropdown({
       window.clearTimeout(timer);
     };
   }, [open]);
+
+  useEffect(() => {
+    onOpenChange?.(open);
+  }, [open, onOpenChange]);
 
   useEffect(() => setActiveIndex(0), [query, open]);
 
@@ -123,8 +151,8 @@ export function MultiSelectDropdown({
     } else if (event.key === 'Enter' && event.target === inputRef.current) {
       if (event.nativeEvent.isComposing) return;
       event.preventDefault();
-      const option = filtered[activeIndex];
-      if (option) toggle(option.value);
+      const row = filtered[activeIndex];
+      if (row) toggle(row.option.value);
     }
   };
 
@@ -215,17 +243,22 @@ export function MultiSelectDropdown({
 
           <ul ref={listRef} id={listId} role="listbox" aria-multiselectable="true" className="max-h-72 overflow-y-auto p-1.5">
             {filtered.length === 0 && <li className="px-3 py-6 text-center text-sm text-slate-400">{emptyText}</li>}
-            {filtered.map((option, index) => {
+            {filtered.map(({ key, option }, index) => {
               const checked = selectedSet.has(option.value);
+              const isPinned = pinnedSet.has(option.value);
               return (
-                <li key={option.value} role="option" aria-selected={checked} data-index={index}>
+                <li
+                  key={key}
+                  role="option"
+                  aria-selected={checked}
+                  data-index={index}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  className={`flex items-center rounded-lg transition ${index === activeIndex ? 'bg-slate-100' : ''}`}
+                >
                   <button
                     type="button"
                     onClick={() => toggle(option.value)}
-                    onMouseEnter={() => setActiveIndex(index)}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition ${
-                      index === activeIndex ? 'bg-slate-100' : ''
-                    }`}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm"
                   >
                     <span
                       className={`flex size-4 shrink-0 items-center justify-center rounded border ${
@@ -250,6 +283,20 @@ export function MultiSelectDropdown({
                       <span className="shrink-0 tabular-nums text-xs text-slate-400">{formatNumber(option.count)}</span>
                     )}
                   </button>
+                  {onTogglePin && (
+                    <button
+                      type="button"
+                      onClick={() => onTogglePin(option.value)}
+                      aria-pressed={isPinned}
+                      aria-label={`${option.label} 고정`}
+                      title={isPinned ? '고정 해제' : '빠른 칩 맨 앞에 고정'}
+                      className={`mr-1 flex size-8 shrink-0 items-center justify-center rounded-lg transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                        isPinned ? 'text-amber-500' : 'text-slate-300 hover:text-slate-500'
+                      }`}
+                    >
+                      <Pin className={`size-4 ${isPinned ? 'fill-current' : ''}`} aria-hidden />
+                    </button>
+                  )}
                 </li>
               );
             })}
