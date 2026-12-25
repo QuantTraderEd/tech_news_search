@@ -67,6 +67,16 @@ describe('usePinnedSources', () => {
     expect(result.current.pins).toEqual([]);
   });
 
+  it('a toggle after a change from another browser tab keeps that change', () => {
+    const { result } = renderHook(() => usePinnedSources('telegram'));
+    act(() => {
+      window.localStorage.setItem(KEY, '["valjuman"]');
+      window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: '["valjuman"]' }));
+    });
+    act(() => result.current.toggle('bumgore'));
+    expect(window.localStorage.getItem(KEY)).toBe('["valjuman","bumgore"]');
+  });
+
   it('works in memory when storage throws', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('denied', 'SecurityError');
@@ -81,6 +91,16 @@ describe('usePinnedSources', () => {
     expect(result.current.pins).toEqual(['bumgore', 'd_ticker']);
   });
 
+  it('unpins the last pin in memory when storage refuses to remove the key', () => {
+    window.localStorage.setItem(KEY, '["bumgore"]');
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError');
+    });
+    const { result } = renderHook(() => usePinnedSources('telegram'));
+    act(() => result.current.toggle('bumgore'));
+    expect(result.current.pins).toEqual([]);
+  });
+
   it('holds layoutPins still while held and catches up on release', () => {
     const { result } = renderHook(() => usePinnedSources('telegram'));
     act(() => result.current.hold(true));
@@ -90,6 +110,14 @@ describe('usePinnedSources', () => {
     expect(window.localStorage.getItem(KEY)).toBe('["bumgore"]');
     act(() => result.current.hold(false));
     expect(result.current.layoutPins).toEqual(['bumgore']);
+  });
+
+  it('a second hold(true) keeps the layout of the first one', () => {
+    const { result } = renderHook(() => usePinnedSources('telegram'));
+    act(() => result.current.hold(true));
+    act(() => result.current.toggle('bumgore'));
+    act(() => result.current.hold(true));
+    expect(result.current.layoutPins).toEqual([]);
   });
 
   it('a change from another browser tab while held updates pins only; layoutPins follows on release', () => {
@@ -107,16 +135,14 @@ describe('usePinnedSources', () => {
   });
 
   it('stops listening to other browser tabs after unmount', () => {
-    const { result, unmount } = renderHook(() => usePinnedSources('telegram'));
+    const added = vi.spyOn(window, 'addEventListener');
+    const removed = vi.spyOn(window, 'removeEventListener');
+    const { unmount } = renderHook(() => usePinnedSources('telegram'));
+    const onStorage = added.mock.calls.filter(([type]) => type === 'storage').map(([, handler]) => handler);
+    expect(onStorage).toHaveLength(1);
+    expect(removed).not.toHaveBeenCalledWith('storage', onStorage[0]);
     unmount();
-    window.localStorage.setItem(KEY, '["valjuman"]');
-    // React ignores state updates after unmount, so a leaked listener shows only by reading the storage again.
-    const getItem = vi.spyOn(Storage.prototype, 'getItem');
-    act(() => {
-      window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: '["valjuman"]' }));
-    });
-    expect(getItem).not.toHaveBeenCalled();
-    expect(result.current.pins).toEqual([]);
+    expect(removed).toHaveBeenCalledWith('storage', onStorage[0]);
   });
 
   it('move reorders the pins and writes them', () => {

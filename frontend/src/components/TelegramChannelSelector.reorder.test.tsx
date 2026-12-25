@@ -83,6 +83,19 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     expect(onChange).toHaveBeenCalledWith(['bumgore']);
   });
 
+  it.each([
+    [15, 10, true],
+    [10, 15, true],
+    [14, 10, false],
+    [10, 14, false],
+  ])('a press at (10, 10) moved to (%i, %i): drag is %s (5px in any direction)', (x, y, isDrag) => {
+    renderSelector(['bumgore', 'd_ticker']);
+    press('bumgore');
+    moveTo(null, x, y);
+    expect(slot('bumgore').hasAttribute('data-dragging')).toBe(isDrag);
+    release();
+  });
+
   it('dropping anywhere but a pinned chip changes nothing', () => {
     const { onChange } = renderSelector(['bumgore', 'd_ticker']);
     press('bumgore');
@@ -122,6 +135,18 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     fireEvent.pointerCancel(document.body, { pointerId: 1 });
     expect(document.querySelector('[data-dragging], [data-drop]')).toBeNull();
     expect(pinnedOrder()).toEqual(['bumgore', 'd_ticker']);
+  });
+
+  it('a key other than Escape leaves the drag alone, and the row text is not selectable meanwhile', () => {
+    renderSelector(['bumgore', 'd_ticker']);
+    expect(slot('bumgore').closest('.select-none')).toBeNull();
+    press('bumgore');
+    moveTo(chipOf('d_ticker'), 120, 10);
+    fireEvent.keyDown(document.body, { key: 'a' });
+    expect(slot('bumgore').hasAttribute('data-dragging')).toBe(true);
+    expect(slot('bumgore').closest('.select-none')).not.toBeNull();
+    release();
+    expect(slot('bumgore').closest('.select-none')).toBeNull();
   });
 
   it('after Escape the click fired by the release is swallowed, and only that one', async () => {
@@ -243,6 +268,11 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     expect(document.querySelector('[data-dragging]')).toBeNull();
     fireEvent.pointerUp(document.body, { pointerId: 2 });
     release();
+
+    fireEvent.pointerDown(chipOf('bumgore'), { clientX: 10, clientY: 10, pointerId: 1, button: 0, isPrimary: false }); // a second finger
+    moveTo(chipOf('d_ticker'), 120, 10);
+    expect(document.querySelector('[data-dragging]')).toBeNull();
+    release();
     expect(pinnedOrder()).toEqual(['bumgore', 'd_ticker']);
   });
 
@@ -251,6 +281,7 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     expect(screen.getByRole('button', { name: /@aether/ }).closest('[data-pin-source]')).toBeNull();
     expect(slot('bumgore').className).toContain('touch-pan-y');
     expect(chipOf('bumgore').getAttribute('title')).toBe('@bumgore · 끌어서 순서 변경 (Shift+←/→)');
+    expect(screen.getByRole('button', { name: /@aether/ }).getAttribute('title')).toBe('@aether');
   });
 
   it('one pin alone keeps every touch gesture and cannot be dragged', () => {
@@ -285,6 +316,14 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     fireEvent.keyDown(screen.getByRole('button', { name: /@aether/ }), { key: 'ArrowRight', shiftKey: true }); // not pinned
     expect(pinnedOrder()).toEqual(['d_ticker', 'bumgore', 'kkkontemp']);
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('Shift+arrow on a pinned chip is taken from the browser; at the end of the row it announces nothing', () => {
+    renderSelector(['bumgore', 'd_ticker']);
+    expect(shift('d_ticker', 'ArrowRight')).toBe(false); // false: default prevented (text selection)
+    expect(screen.queryByText(/번째로 옮겼습니다/)).toBeNull();
+    expect(shift('d_ticker', 'ArrowLeft')).toBe(false);
+    expect(screen.getByText('2개 중 1번째로 옮겼습니다')).toBeTruthy();
   });
 
   it.each(['altKey', 'ctrlKey', 'metaKey'])('Shift+arrow with %s is left to the browser', (modifier) => {

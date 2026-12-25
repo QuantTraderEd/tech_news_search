@@ -107,4 +107,40 @@ describe('TwitterUserSelector pins (I4-3)', () => {
     expect(window.localStorage.getItem(KEY)).toBe('["drnhj","sssjeffpu"]');
     expect(window.localStorage.getItem(PIN_STORAGE_KEYS.telegram)).toBeNull();
   });
+
+  it('a drag reorders without selecting, and a keyboard move is announced', () => {
+    window.localStorage.setItem(KEY, '["sssjeffpu","drnhj"]');
+    const { onChange } = renderSelector();
+    const chip = (source: string) => document.querySelector<HTMLElement>(`[data-pin-source="${source}"] button`)!;
+    document.elementFromPoint = () => chip('drnhj'); // jsdom has no layout
+    try {
+      fireEvent.pointerDown(chip('sssjeffpu'), { clientX: 10, clientY: 10, pointerId: 1, button: 0, isPrimary: true });
+      fireEvent.pointerMove(document.body, { clientX: 120, clientY: 10, pointerId: 1, buttons: 1 });
+      fireEvent.pointerUp(document.body, { clientX: 120, clientY: 10, pointerId: 1 });
+    } finally {
+      Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+    fireEvent.click(chip('sssjeffpu')); // the click a browser fires right after pointerup
+    expect(onChange).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(KEY)).toBe('["drnhj","sssjeffpu"]');
+
+    fireEvent.keyDown(chip('sssjeffpu'), { key: 'ArrowLeft', shiftKey: true });
+    expect(screen.getByText('2개 중 1번째로 옮겼습니다').getAttribute('aria-live')).toBe('polite');
+  });
+
+  it('titles: the hint only on pinned chips, no group part for an unknown group', () => {
+    window.localStorage.setItem(KEY, '["nogroup","drnhj"]');
+    renderSelector({ users: [...USERS, { source: 'nogroup', label: '@nogroup', group: '', count: 1 }] });
+    const title = (name: RegExp) => screen.getByRole('button', { name }).getAttribute('title');
+    expect(title(/@nogroup/)).toBe('끌어서 순서 변경 (Shift+←/→)');
+    expect(title(/@wallstengine/)).toBe('1차 그룹');
+  });
+
+  it('compact variant draws only the dropdown', () => {
+    window.localStorage.setItem(KEY, '["sssjeffpu"]');
+    renderSelector({ variant: 'compact' });
+    expect(chips()).toEqual([]);
+    openDropdown(/𝕏 사용자/);
+    expect(optionLabels()[0]).toContain('@SSSJeffPu');
+  });
 });

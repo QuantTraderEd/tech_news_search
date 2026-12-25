@@ -44,6 +44,9 @@ describe('TelegramChannelSelector pins (I4-3)', () => {
     window.localStorage.setItem(KEY, '["bumgore","d_ticker"]');
     renderSelector();
     expect(chips()).toEqual(['전체', '고정됨@bumgore', '고정됨@d_ticker', ...TOP8.slice(0, 6)]);
+    const icons = (name: RegExp) => [...screen.getByRole('button', { name }).querySelectorAll('svg')];
+    expect(icons(/@bumgore/).map((icon) => icon.getAttribute('aria-hidden'))).toEqual(['true']);
+    expect(icons(/@aether/)).toEqual([]);
   });
 
   it('pins from the dropdown: saved at once, layout follows when the dropdown closes', () => {

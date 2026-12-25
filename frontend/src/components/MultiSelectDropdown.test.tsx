@@ -33,6 +33,20 @@ describe('MultiSelectDropdown pin buttons (I4-3)', () => {
     expect(pin('딘스티커').closest('button button')).toBeNull();
   });
 
+  it('fills the icon of a pinned row only, and hovering a pin button highlights its row', () => {
+    openDropdown({ pinned: ['bumgore'], onTogglePin: vi.fn() });
+    const icon = (label: string) => pin(label).querySelector('svg')!.getAttribute('class');
+    expect(icon('시장이야기 by 제이슨')).toContain('fill-current');
+    expect(pin('시장이야기 by 제이슨').className).toContain('text-amber-500');
+    expect(icon('딘스티커')).not.toContain('fill-current');
+    expect(pin('딘스티커').className).not.toContain('text-amber-500');
+
+    const row = pin('딘스티커').closest('li')!;
+    expect(row.className).not.toContain('bg-slate-100');
+    fireEvent.mouseOver(pin('딘스티커'));
+    expect(row.className).toContain('bg-slate-100');
+  });
+
   it('pins without selecting and selects without pinning', () => {
     const onTogglePin = vi.fn();
     const { onChange } = openDropdown({ pinned: [], onTogglePin });

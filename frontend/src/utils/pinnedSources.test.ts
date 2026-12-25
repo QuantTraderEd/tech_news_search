@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { MAX_STORED_PINS, movePin, orderByPins, parsePins, pickQuickChips, togglePin } from './pinnedSources';
+import { MAX_STORED_PINS, PIN_STORAGE_KEYS, movePin, orderByPins, parsePins, pickQuickChips, togglePin } from './pinnedSources';
 
 const ch = (source: string, count: number) => ({ source, label: source, count });
 // 로컬 DB(2026-12-23)의 건수순 상위 12개 채널
@@ -11,6 +11,13 @@ const CHANNELS = [
 ];
 const names = (items: readonly { source: string }[]) => items.map((i) => i.source);
 const TOP8 = names(CHANNELS.slice(0, 8));
+
+it('storage keys never change: users would lose their pins', () => {
+  expect(PIN_STORAGE_KEYS).toEqual({
+    twitter: 'tech_news_search.pinned.twitter',
+    telegram: 'tech_news_search.pinned.telegram',
+  });
+});
 
 describe('parsePins', () => {
   it.each<[string | null | undefined, string[]]>([
