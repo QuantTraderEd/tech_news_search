@@ -103,6 +103,26 @@ describe('usePinnedSources', () => {
     expect(window.localStorage.getItem(KEY)).toBe('["gone","d_ticker","bumgore"]');
   });
 
+  it('move while held reorders the held layout too, in one render; a held toggle still waits', () => {
+    window.localStorage.setItem(KEY, '["bumgore","d_ticker","kkkontemp"]');
+    let renders = 0;
+    const { result } = renderHook(() => {
+      renders += 1;
+      return usePinnedSources('telegram');
+    });
+    act(() => result.current.hold(true));
+    act(() => result.current.toggle('valjuman'));
+    const before = renders;
+    act(() => result.current.move('bumgore', 'd_ticker'));
+    expect(renders - before).toBe(1);
+    expect(result.current.layoutPins).toEqual(['d_ticker', 'bumgore', 'kkkontemp']);
+    expect(result.current.pins).toEqual(['d_ticker', 'bumgore', 'kkkontemp', 'valjuman']);
+    expect(window.localStorage.getItem(KEY)).toBe('["d_ticker","bumgore","kkkontemp","valjuman"]');
+
+    act(() => result.current.hold(false));
+    expect(result.current.layoutPins).toEqual(['d_ticker', 'bumgore', 'kkkontemp', 'valjuman']);
+  });
+
   it('changes pins and layoutPins in the same render (layoutPins never trails by a commit)', () => {
     let renders = 0;
     const { result } = renderHook(() => {

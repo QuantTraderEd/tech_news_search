@@ -68,14 +68,23 @@ export function usePinReorder(visible: readonly string[], onMove: (source: strin
 
   const startPress = (source: string, event: ReactPointerEvent<HTMLElement>) => {
     if (!sortable || event.button !== 0 || !event.isPrimary) return;
-    detachRef.current?.(); // a press whose release never reached the page
+    // A press whose release never reached the page may have left its listeners and drag marks.
+    detachRef.current?.();
+    setDrag(null);
     const { pointerId, clientX: startX, clientY: startY } = event;
     let dragged = false;
     let abandoned = false;
     let over: string | null = null;
 
     const onPointerMove = (e: PointerEvent) => {
-      if (e.pointerId !== pointerId || abandoned) return;
+      if (e.pointerId !== pointerId) return;
+      if (e.buttons === 0) {
+        // The release was missed. Its click is long gone, so there is none to swallow.
+        detach();
+        setDrag(null);
+        return;
+      }
+      if (abandoned) return;
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
       if (!dragged && Math.hypot(dx, dy) < PIN_DRAG_THRESHOLD_PX) return;

@@ -26,7 +26,7 @@ let under: Element | null = null;
 const press = (source: string) => fireEvent.pointerDown(chipOf(source), { clientX: 10, clientY: 10, pointerId: 1, button: 0, isPrimary: true });
 const moveTo = (target: Element | null, clientX: number, clientY: number) => {
   under = target;
-  fireEvent.pointerMove(document.body, { clientX, clientY, pointerId: 1 });
+  fireEvent.pointerMove(document.body, { clientX, clientY, pointerId: 1, buttons: 1 });
 };
 const release = () => fireEvent.pointerUp(document.body, { pointerId: 1 });
 const shift = (source: string, key: 'ArrowLeft' | 'ArrowRight') => fireEvent.keyDown(chipOf(source), { key, shiftKey: true });
@@ -149,7 +149,32 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     expect(document.querySelector('[data-drop]')).toBeNull();
     release();
     expect(setItem).not.toHaveBeenCalled();
-    setItem.mockRestore();
+  });
+
+  it('a move without a pressed button abandons the drag (its release was missed)', () => {
+    const { onChange } = renderSelector(['bumgore', 'd_ticker']);
+    press('bumgore');
+    moveTo(chipOf('d_ticker'), 120, 10);
+    fireEvent.pointerMove(document.body, { clientX: 125, clientY: 10, pointerId: 1, buttons: 0 });
+    expect(document.querySelector('[data-dragging], [data-drop]')).toBeNull();
+    moveTo(chipOf('d_ticker'), 130, 10); // that press is over: a later one must not bring it back
+    expect(document.querySelector('[data-dragging]')).toBeNull();
+    release();
+    expect(stored()).toBe('["bumgore","d_ticker"]');
+    fireEvent.click(chipOf('bumgore'));
+    expect(onChange).toHaveBeenCalledWith(['bumgore']);
+  });
+
+  it('a new press clears a drag whose release was missed', () => {
+    const { onChange } = renderSelector(['bumgore', 'd_ticker']);
+    press('bumgore');
+    moveTo(chipOf('d_ticker'), 120, 10);
+    press('d_ticker');
+    expect(document.querySelector('[data-dragging], [data-drop]')).toBeNull();
+    release();
+    fireEvent.click(chipOf('d_ticker'));
+    expect(onChange).toHaveBeenCalledWith(['d_ticker']);
+    expect(stored()).toBe('["bumgore","d_ticker"]');
   });
 
   it('the release or cancel of another pointer does not end the drag', () => {
@@ -171,7 +196,6 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     moveTo(chipOf('d_ticker'), 120, 10);
     unmount();
     expect(removed.mock.calls.map(([type]) => type)).toEqual(expect.arrayContaining(['pointermove', 'pointerup', 'pointercancel', 'keydown']));
-    removed.mockRestore();
     release();
     expect(stored()).toBe('["bumgore","d_ticker"]');
   });
@@ -185,7 +209,7 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
 
     press('bumgore');
     under = chipOf('d_ticker');
-    fireEvent.pointerMove(document.body, { clientX: 120, clientY: 10, pointerId: 2 });
+    fireEvent.pointerMove(document.body, { clientX: 120, clientY: 10, pointerId: 2, buttons: 1 });
     expect(document.querySelector('[data-dragging]')).toBeNull();
     fireEvent.pointerUp(document.body, { pointerId: 2 });
     release();
@@ -231,5 +255,25 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     fireEvent.keyDown(screen.getByRole('button', { name: /@aether/ }), { key: 'ArrowRight', shiftKey: true }); // not pinned
     expect(pinnedOrder()).toEqual(['d_ticker', 'bumgore', 'kkkontemp']);
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each(['altKey', 'ctrlKey', 'metaKey'])('Shift+arrow with %s is left to the browser', (modifier) => {
+    renderSelector(['bumgore', 'd_ticker']);
+    const notPrevented = fireEvent.keyDown(chipOf('bumgore'), { key: 'ArrowRight', shiftKey: true, [modifier]: true });
+    expect(notPrevented).toBe(true);
+    expect(pinnedOrder()).toEqual(['bumgore', 'd_ticker']);
+  });
+
+  it('Shift+→ keeps moving the chip while the dropdown is open', () => {
+    renderSelector(['bumgore', 'd_ticker', 'kkkontemp']);
+    fireEvent.click(screen.getByRole('button', { name: /채널 검색/ }));
+    chipOf('bumgore').focus();
+    shift('bumgore', 'ArrowRight');
+    expect(pinnedOrder()).toEqual(['d_ticker', 'bumgore', 'kkkontemp']);
+    shift('bumgore', 'ArrowRight');
+    expect(pinnedOrder()).toEqual(['d_ticker', 'kkkontemp', 'bumgore']);
+    expect(stored()).toBe('["d_ticker","kkkontemp","bumgore"]');
+    expect(screen.getByText('3개 중 3번째로 옮겼습니다')).toBeTruthy();
+    expect(screen.getByRole('listbox')).toBeTruthy();
   });
 });

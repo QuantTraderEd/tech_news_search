@@ -13,10 +13,10 @@ import { PIN_STORAGE_KEYS, movePin, parsePins, togglePin, type PinKind } from '.
 export interface PinnedSources {
   /** Current pins in pin order. Pin icons are drawn from this. */
   pins: string[];
-  /** Pins used for the chip row and list order: frozen by `hold(true)`, back to `pins` on `hold(false)`. */
+  /** Pins used for the chip row and list order. After `hold(true)` toggles wait until `hold(false)`; moves show at once. */
   layoutPins: string[];
   toggle: (source: string) => void;
-  /** Move `source` to `target`'s place and store the new order. */
+  /** Move `source` to `target`'s place and store the new order. Applies to `layoutPins` even while held. */
   move: (source: string, target: string) => void;
   /** Pass to `MultiSelectDropdown`'s `onOpenChange`. */
   hold: (held: boolean) => void;
@@ -41,7 +41,7 @@ function writePins(kind: PinKind, pins: string[]): void {
 
 export function usePinnedSources(kind: PinKind): PinnedSources {
   const [pins, setPins] = useState(() => readPins(kind));
-  // The pins at the moment `hold(true)` was called; null while not held.
+  // The pins at the moment `hold(true)` was called, plus later moves; null while not held.
   const [heldPins, setHeldPins] = useState<string[] | null>(null);
   // Latest pins for the callbacks, so they stay stable and storage is written outside state updaters.
   const pinsRef = useRef(pins);
@@ -74,6 +74,8 @@ export function usePinnedSources(kind: PinKind): PinnedSources {
       const next = movePin(pinsRef.current, source, target);
       writePins(kind, next);
       apply(next);
+      // Shift+arrow works on the chips while the dropdown is open: a frozen order would undo each move with the next one.
+      setHeldPins((prev) => prev && movePin(prev, source, target));
     },
     [kind, apply],
   );
