@@ -219,13 +219,13 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
   it('only pinned chips sit in a drag slot, and one pin alone is not draggable', () => {
     renderSelector(['bumgore', 'd_ticker']);
     expect(screen.getByRole('button', { name: /@aether/ }).closest('[data-pin-source]')).toBeNull();
-    expect(slot('bumgore').className).toContain('touch-none');
+    expect(slot('bumgore').className).toContain('touch-pan-y');
     expect(chipOf('bumgore').getAttribute('title')).toBe('@bumgore · 끌어서 순서 변경 (Shift+←/→)');
   });
 
-  it('one pin alone keeps touch scrolling and cannot be dragged', () => {
+  it('one pin alone keeps every touch gesture and cannot be dragged', () => {
     renderSelector(['bumgore']);
-    expect(slot('bumgore').className).not.toContain('touch-none');
+    expect(slot('bumgore').className).not.toContain('touch-pan-y');
     press('bumgore');
     moveTo(screen.getByRole('button', { name: /@aether/ }), 300, 10);
     expect(document.querySelector('[data-dragging]')).toBeNull();

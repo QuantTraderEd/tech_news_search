@@ -2,6 +2,8 @@
  * I4-3: reorder the pinned chips of a chip row by dragging or with Shift+←/→.
  *
  * - Pointer Events, not HTML5 drag: Firefox does not start a native drag on a `<button>`, and touch needs the same code.
+ * - On touch (`touch-pan-y`) a swipe that starts vertically scrolls: the browser takes it over with `pointercancel`,
+ *   which abandons the drag. One that starts sideways is a drag and may then go to any line of the row.
  * - Knows nothing about storage: it only calls `onMove`.
  */
 
@@ -161,7 +163,7 @@ export function usePinReorder(visible: readonly string[], onMove: (source: strin
       'data-pin-source': source,
       className: [
         SLOT_CLASS,
-        sortable && 'touch-none cursor-grab [&>button]:cursor-grab',
+        sortable && 'touch-pan-y cursor-grab [&>button]:cursor-grab',
         isDragging && 'pointer-events-none relative z-10 opacity-70',
       ]
         .filter(Boolean)
