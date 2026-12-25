@@ -22,7 +22,7 @@ import pytest
 import app.cli.usage_digest_cli as cli
 from app.main import _APP_LOG_FORMAT
 from app.config import get_settings
-from app.rag.service import RagService, FollowupLog, RagRequestLog, GenerationOutcome
+from app.rag.service import FILTER_LOG_MAX_ITEMS, RagService, FollowupLog, RagRequestLog, GenerationOutcome
 from app.db.connection import init_db, db_session
 from app.search.repository import SearchFilters
 from app.cli.usage_digest_cli import KST
@@ -156,7 +156,7 @@ def test_search_entry_keeps_filters_and_drops_ip_and_user_agent() -> None:
     assert event.has_summary is True and event.expand_synonyms is False
     assert event.browser is True and event.response_size == 640 and event.page == 1
     assert SECRET_IP not in repr(event) and "SecretAgent" not in repr(event)
-    assert cli.describe_filters(event) == "텔레그램, 텔레그램 채널 1개, 03-10~03-12 (3일), 요약 있는 글만, 동의어 확장 끔"
+    assert cli.describe_filters(event) == "텔레그램, 텔레그램 채널 chan\\_a, 03-10~03-12 (3일), 요약 있는 글만, 동의어 확장 끔"
 
 
 def test_non_search_entries_are_ignored() -> None:
@@ -552,7 +552,7 @@ def test_digest_markdown_sections_and_counts(tmp_path: Path) -> None:
         "1",
         "2",
         "03-18 11:00",
-        "텔레그램, 텔레그램 채널 1개, 03-15~03-17 (3일)",
+        "텔레그램, 텔레그램 채널 chan\\_b, 03-15~03-17 (3일)",
         "DB에 없는 기간",
         "3",
         "없음",
@@ -594,7 +594,128 @@ def test_review_table_shows_request_filters(tmp_path: Path) -> None:
     text = (out / "usage_digest_20260306_20260320.md").read_text(encoding="utf-8")
     assert "| 시각 | 질문 | 이유 | 문서 | 인용 | 차례 | 필터 |" in text
     rows = _table_rows(text, "확인이 필요한 질문")
-    assert [row[-1] for row in rows] == ["telegram\\_channel=chan\\_b date\\_from=2026-03-15", "없음", "-"]
+    assert [row[-1] for row in rows] == ["텔레그램 채널 chan\\_b, 03-15~", "없음", "-"]
+
+
+def _digest_text(tmp_path: Path, searches: list[dict[str, Any]], questions: list[dict[str, Any]]) -> str:
+    out = tmp_path / "out"
+    runner = FakeRunner(searches, questions)
+    assert cli.main(["--days", "14", "--no-db", "--output-dir", str(out)], now=NOW, runner=runner) == 0
+    return (out / "usage_digest_20260306_20260320.md").read_text(encoding="utf-8")
+
+
+def test_filter_names_are_listed_up_to_the_cap() -> None:
+    names = [f"user{i:02d}" for i in range(12)]
+    ten, twelve = _entry_events(
+        [req("2026-03-18 10:00", f"q=abc&source_type=twitter&twitter_user={','.join(names[:n])}") for n in (10, 12)]
+    )
+    assert cli.describe_filters(ten) == "X, X 계정 " + "·".join(names[:10])
+    assert cli.describe_filters(twelve) == "X, X 계정 " + "·".join(names[:10]) + " 외 2개"
+
+
+def test_list_filter_without_any_name_is_left_out() -> None:
+    (event,) = _entry_events([req("2026-03-18 10:00", "q=abc&source_type=,&twitter_user=,%20,&date_from=2026-03-10")])
+    assert cli.describe_filters(event) == "03-10~"
+
+
+def test_period_filter_shows_the_year_when_it_is_not_the_request_year() -> None:
+    (event,) = _entry_events([req("2026-03-18 10:00", "q=abc&date_from=2025-12-30&date_to=2026-01-02")])
+    assert cli.describe_filters(event) == "2025-12-30~01-02 (4일)"
+
+
+def test_question_filters_from_the_apps_real_log_line_read_like_search_filters(caplog: pytest.LogCaptureFixture) -> None:
+    """The same request filters give the same words, whether they come from a URL or from the app's log line."""
+    users = [f"user{i:02d}" for i in range(12)]
+    log = RagRequestLog(
+        mode="json",
+        question="필터 가상 질문",
+        started=0.0,
+        status="ok",
+        filters=SearchFilters(
+            source_type="twitter,news", media="etnews", twitter_user=",".join(users), telegram_channel="chan_a",
+            category="반도체", date_from="2026-03-10", date_to="2026-03-12", has_summary=True,
+        ),
+    )
+    question = cli.parse_question_entry({"timestamp": _ts("2026-03-18 10:00"), "textPayload": _real_log_text(log, caplog)})
+    (search,) = _entry_events(
+        [
+            req(
+                "2026-03-18 10:00",
+                f"q=abc&source_type=twitter,news&media=etnews&twitter_user={','.join(users)}&telegram_channel=chan_a"
+                "&category=%EB%B0%98%EB%8F%84%EC%B2%B4&date_from=2026-03-10&date_to=2026-03-12&has_summary=true",
+            )
+        ]
+    )
+    assert question is not None
+    assert cli.describe_question_filters(question) == cli.describe_filters(search) == (
+        "X·뉴스, 언론사 etnews, X 계정 " + "·".join(users[:10]) + " 외 2개, 텔레그램 채널 chan\\_a, 분야 반도체, "
+        "03-10~03-12 (3일), 요약 있는 글만"
+    )
+    assert cli.FILTER_SHOW_MAX_ITEMS == FILTER_LOG_MAX_ITEMS  # the log line's `+K` comes after exactly this many
+
+
+def test_search_table_counts_requests_per_filter(tmp_path: Path) -> None:
+    channel = "q=abc&source_type=telegram&telegram_channel=chan_a&date_from=2026-03-16&date_to=2026-03-18"
+    searches = [
+        req("2026-03-18 09:00", channel),
+        req("2026-03-18 09:01", channel),
+        req("2026-03-18 09:02", "q=abc"),
+        req("2026-03-18 10:00", "q=single&source_type=twitter&twitter_user=user_a"),
+        req("2026-03-18 10:01", "q=single&source_type=twitter&twitter_user=user_a"),
+        req("2026-03-18 11:00", "q=plain"),
+    ]
+    text = _digest_text(tmp_path, searches, [])
+    assert "| 검색어 | 횟수 | 요청 | 마지막 | 결과 없던 요청 | 지금(필터 없이) | 동의어 | 필터 |" in text
+    cells = {row[0]: row[-1] for row in _table_rows(text, "많이 쓴 검색어")}
+    assert cells == {
+        "abc": "텔레그램, 텔레그램 채널 chan\\_a, 03-16~03-18 (3일): 2회<br>없음: 1회",
+        "single": "X, X 계정 user\\_a",
+        "plain": "없음",
+    }
+
+
+def test_question_table_counts_requests_per_filter(tmp_path: Path) -> None:
+    users = " filters=4 source_type=twitter twitter_user=user_a,user_b date_from=2026-03-16 date_to=2026-03-18"
+    questions = [
+        rag("2026-03-18 12:00", rag_line("여러 조건 질문")),
+        rag("2026-03-18 12:10", rag_line("여러 조건 질문", filters=users)),
+        rag("2026-03-18 12:20", rag_line("여러 조건 질문", filters=users)),
+        rag("2026-03-18 12:30", rag_line("필터 없는 질문", filters=" filters=0")),
+        rag("2026-03-18 12:40", rag_line("옛 형식 질문")),
+    ]
+    text = _digest_text(tmp_path, [], questions)
+    assert "| 질문 | 횟수 | 마지막 | 결과 | 비고 | 필터 |" in text
+    cells = {row[0]: row[-1] for row in _table_rows(text, "AI 질문 (많이 쓴 순, 전체 목록)")}
+    assert cells == {
+        "여러 조건 질문": "X, X 계정 user\\_a·user\\_b, 03-16~03-18 (3일): 2회<br>-: 1회",
+        "필터 없는 질문": "없음",
+        "옛 형식 질문": "-",
+    }
+
+
+def test_filter_cell_is_capped_and_its_counts_add_up(tmp_path: Path) -> None:
+    searches = [req(f"2026-03-18 09:{i:02d}", f"q=abc&source_type=twitter&twitter_user=user{i}") for i in range(7)]
+    searches.append(req("2026-03-18 09:30", "q=abc&source_type=twitter&twitter_user=user0"))
+    (row,) = _table_rows(_digest_text(tmp_path, searches, []), "많이 쓴 검색어")
+    # most requests first, then the most recent
+    assert row[-1].split("<br>") == [
+        "X, X 계정 user0: 2회",
+        "X, X 계정 user6: 1회",
+        "X, X 계정 user5: 1회",
+        "X, X 계정 user4: 1회",
+        "X, X 계정 user3: 1회",
+        "외 2가지: 2회",
+    ]
+    assert row[2] == "8"
+
+
+def test_hostile_filter_values_do_not_break_the_tables(tmp_path: Path) -> None:
+    value = "a%7Cb%0Ac%3Cbr%3E%3Cscript%3E"  # a|b, newline, <br>, <script>
+    searches = [req("2026-03-18 09:00", f"q=abc&twitter_user={value}&date_from=%7Cx")]
+    questions = [rag("2026-03-18 12:00", rag_line("질문", filters=" filters=2 twitter_user=a|b<br> date_from=|x"))]
+    text = _digest_text(tmp_path, searches, questions)
+    assert [row[-1] for row in _table_rows(text, "많이 쓴 검색어")] == ["X 계정 a\\|b ⏎ c&lt;br&gt;&lt;script&gt;, \\|x~"]
+    assert [row[-1] for row in _table_rows(text, "AI 질문 (많이 쓴 순, 전체 목록)")] == ["X 계정 a\\|b&lt;br&gt;, \\|x~"]
 
 
 def test_md_cell_keeps_one_line_and_escapes_markup() -> None:
