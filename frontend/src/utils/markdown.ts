@@ -3,8 +3,8 @@
  *
  * Produces a plain data structure (no HTML strings) that React renders as elements:
  * headings (#..####), bullet / ordered lists (with one nesting level), blockquotes, horizontal
- * rules, GFM pipe tables, fenced code blocks (``` / ~~~), paragraphs, and inline **bold**, `code`,
- * and citation badges `[1]`, `[1, 2]`.
+ * rules, GFM pipe tables, fenced code blocks (``` / ~~~), paragraphs, and inline **bold**, *emphasis*,
+ * `code`, `<br>` line breaks, and citation badges `[1]`, `[1, 2]`. Any other HTML tag stays literal text.
  * Unclosed markers during streaming simply render as literal text until completed; an unclosed code
  * fence renders as an open code block, and a table appears as soon as its delimiter row starts.
  */
@@ -12,6 +12,8 @@
 export type InlineToken =
   | { type: 'text'; text: string }
   | { type: 'bold'; children: InlineToken[] }
+  | { type: 'em'; children: InlineToken[] }
+  | { type: 'br' }
   | { type: 'code'; text: string }
   | { type: 'cite'; indices: number[]; raw: string };
 
@@ -57,7 +59,12 @@ export function extractCitedIndices(text: string, maxIndex: number, allowed?: Re
   return cited;
 }
 
-const INLINE_RE = /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]/g;
+/**
+ * Alternatives: bold (`**` / `__`), code, citation, line-break tag, emphasis. Emphasis is deliberately narrow so
+ * that multiplication signs (`256*256*2`, `2 * 3`) and footnote asterisks (`10억 달러*`) stay literal.
+ */
+const INLINE_RE =
+  /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]|(<[bB][rR](?: ?\/)?>)|(?<![A-Za-z0-9*])\*(?!\s)([^*\n]+)(?<!\s)\*(?![A-Za-z0-9*])/g;
 
 export function parseInline(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
@@ -72,7 +79,7 @@ export function parseInline(text: string): InlineToken[] {
   for (const match of text.matchAll(INLINE_RE)) {
     const index = match.index ?? 0;
     pushText(text.slice(lastIndex, index));
-    const [raw, bold1, bold2, code, cite] = match;
+    const [raw, bold1, bold2, code, cite, br, em] = match;
     if (bold1 !== undefined || bold2 !== undefined) {
       tokens.push({ type: 'bold', children: parseInline(bold1 ?? bold2 ?? '') });
     } else if (code !== undefined) {
@@ -83,6 +90,10 @@ export function parseInline(text: string): InlineToken[] {
         .map((n) => Number.parseInt(n.trim(), 10))
         .filter((n) => Number.isInteger(n) && n > 0);
       tokens.push({ type: 'cite', indices, raw });
+    } else if (br !== undefined) {
+      tokens.push({ type: 'br' });
+    } else if (em !== undefined) {
+      tokens.push({ type: 'em', children: parseInline(em) });
     }
     lastIndex = index + raw.length;
   }
