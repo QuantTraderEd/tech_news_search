@@ -5,3 +5,6 @@ import { afterEach } from 'vitest';
 afterEach(() => {
   cleanup();
 });
+
+// jsdom does not implement scrollIntoView; MultiSelectDropdown calls it when its list opens.
+if (!Element.prototype.scrollIntoView) Element.prototype.scrollIntoView = () => {};

@@ -1,3 +1,4 @@
+import { Pin } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import { formatNumber } from '../utils/format';
@@ -10,10 +11,12 @@ export interface ChipProps {
   /** Tailwind classes applied when active (defaults to indigo). */
   activeClassName?: string;
   title?: string;
+  /** Shows a pin mark before the label (I4-3). */
+  pinned?: boolean;
 }
 
 /** Toggleable filter chip with optional count. */
-export function Chip({ active, onClick, children, count, activeClassName, title }: ChipProps) {
+export function Chip({ active, onClick, children, count, activeClassName, title, pinned = false }: ChipProps) {
   return (
     <button
       type="button"
@@ -26,6 +29,12 @@ export function Chip({ active, onClick, children, count, activeClassName, title 
           : 'bg-white text-slate-600 ring-slate-200 hover:bg-slate-50 hover:text-slate-900'
       }`}
     >
+      {pinned && (
+        <>
+          <Pin className="size-3 shrink-0" aria-hidden />
+          <span className="sr-only">고정됨</span>
+        </>
+      )}
       <span className="truncate">{children}</span>
       {count !== undefined && (
         <span className={`tabular-nums text-[11px] ${active ? 'opacity-80' : 'text-slate-400'}`}>{formatNumber(count)}</span>
