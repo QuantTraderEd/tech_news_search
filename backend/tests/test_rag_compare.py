@@ -1,0 +1,133 @@
+"""F1-2 RAG subject comparison ("A vs B"): rule-based detection of comparison questions. No DB access, no Gemini call."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.rag.compare import Detection, detect_comparison
+from app.search.synonyms import build_synonym_dictionary
+
+# (질문, 규칙, 대상, 대상별 검색 글). `대` 보정을 넣은 시제품의 출력 그대로다(2026-12-25, develop 5e9fe0f).
+POSITIVE = [
+    ("CoWoS vs EMIB", "vs_connector", ("CoWoS", "EMIB"), ("CoWoS", "EMIB")),
+    ("CoWoS vs EMIB 생산량 비교", "vs_connector", ("CoWoS", "EMIB"), ("CoWoS 생산량", "EMIB 생산량")),
+    ("엔비디아 블랙웰 vs 구글 TPU 성능 비교", "vs_connector", ("엔비디아 블랙웰", "구글 TPU"), ("엔비디아 블랙웰 성능", "구글 TPU 성능")),
+    ("삼성전자 SK하이닉스 HBM4 경쟁력 비교", "dictionary", ("삼성전자", "SK하이닉스"), ("삼성전자 HBM4 경쟁력", "SK하이닉스 HBM4 경쟁력")),
+    ("삼성전자 vs SK하이닉스 HBM4 경쟁력 비교", "vs_connector", ("삼성전자", "SK하이닉스"), ("삼성전자 HBM4 경쟁력", "SK하이닉스 HBM4 경쟁력")),
+    ("삼성전자와 SK하이닉스의 HBM4 경쟁력 비교", "join_particle", ("삼성전자", "SK하이닉스"), ("삼성전자 HBM4 경쟁력", "SK하이닉스 HBM4 경쟁력")),
+    ("HBM4 수율 삼성전자 vs SK하이닉스", "vs_connector", ("삼성전자", "SK하이닉스"), ("삼성전자 HBM4 수율", "SK하이닉스 HBM4 수율")),
+    ("삼성전자 HBM4 vs SK하이닉스 HBM4", "vs_connector", ("삼성전자 HBM4", "SK하이닉스 HBM4"), ("삼성전자 HBM4", "SK하이닉스 HBM4")),
+    ("DRAM 가격 vs NAND 가격 전망", "vs_connector", ("DRAM 가격", "NAND 가격"), ("DRAM 가격 전망", "NAND 가격 전망")),
+    ("삼성전자 파운드리 vs TSMC", "vs_connector", ("삼성전자", "TSMC"), ("삼성전자 파운드리", "TSMC 파운드리")),
+    ("엔비디아 vs AMD AI 가속기 점유율", "vs_connector", ("엔비디아", "AMD"), ("엔비디아 AI 가속기 점유율", "AMD AI 가속기 점유율")),
+    ("TSMC N2 vs 삼성 2나노 수율 비교", "vs_connector", ("TSMC N2", "삼성 2나노"), ("TSMC N2 수율", "삼성 2나노 수율")),
+    ("TSMC 대 삼성 파운드리 2나노", "vs_connector", ("TSMC", "삼성"), ("TSMC 파운드리 2나노", "삼성 파운드리 2나노")),
+    ("TSMC와 인텔 파운드리 비교", "join_particle", ("TSMC", "인텔"), ("TSMC 파운드리", "인텔 파운드리")),
+    ("CoWoS와 EMIB 차이", "join_particle", ("CoWoS", "EMIB"), ("CoWoS", "EMIB")),
+    ("DDR4와 DDR5 가격 차이", "join_particle", ("DDR4", "DDR5"), ("DDR4 가격", "DDR5 가격")),
+    ("HBM3E랑 HBM4 차이점 알려줘", "join_particle", ("HBM3E", "HBM4"), ("HBM3E", "HBM4")),
+    ("DRAM NAND 가격 전망 비교", "dictionary", ("DRAM", "NAND"), ("DRAM 가격 전망", "NAND 가격 전망")),
+    ("엔비디아 AMD 브로드컴 AI 칩 매출 비교", "dictionary", ("엔비디아", "AMD", "브로드컴"), ("엔비디아 AI 칩 매출", "AMD AI 칩 매출", "브로드컴 AI 칩 매출")),
+    ("삼성전자 vs SK하이닉스 vs 마이크론 HBM 점유율", "vs_connector", ("삼성전자", "SK하이닉스", "마이크론"), ("삼성전자 HBM 점유율", "SK하이닉스 HBM 점유율", "마이크론 HBM 점유율")),
+    ("TSMC vs 삼성 vs 인텔 2나노급 공정 비교", "vs_connector", ("TSMC", "삼성", "인텔"), ("TSMC 2나노급 공정", "삼성 2나노급 공정", "인텔 2나노급 공정")),
+    ("오픈AI vs 앤스로픽 매출", "vs_connector", ("오픈AI", "앤스로픽"), ("오픈AI 매출", "앤스로픽 매출")),
+    ("클로드와 제미나이 코딩 성능 비교", "join_particle", ("클로드", "제미나이"), ("클로드 코딩 성능", "제미나이 코딩 성능")),
+    ("Blackwell versus TPU", "vs_connector", ("Blackwell", "TPU"), ("Blackwell", "TPU")),
+    ("$MU vs $SNDK 실적", "vs_connector", ("$MU", "$SNDK"), ("$MU 실적", "$SNDK 실적")),
+    ("구글과 메타의 AI 인프라 투자 비교해줘", "join_particle", ("구글", "메타"), ("구글 AI 인프라 투자", "메타 AI 인프라 투자")),
+    ("마이크론 vs 인텔 실적 비교", "vs_connector", ("마이크론", "인텔"), ("마이크론 실적", "인텔 실적")),
+    ("애플 vs 메타 AI 전략 비교", "vs_connector", ("애플", "메타"), ("애플 AI 전략", "메타 AI 전략")),
+    ("한미반도체 vs 한화세미텍 TC본더", "vs_connector", ("한미반도체", "한화세미텍"), ("한미반도체 TC본더", "한화세미텍 TC본더")),
+    # 알려진 한계: 기대는 ("유리기판", "실리콘 인터포저")지만 양쪽 토큰 수를 맞추는 규칙이 B를 한 토큰으로 자른다.
+    ("유리기판 vs 실리콘 인터포저 장단점 비교", "vs_connector", ("유리기판", "실리콘"), ("유리기판 인터포저 장단점", "실리콘 인터포저 장단점")),
+    ("엔비디아 블랙웰 현황 vs 구글 TPU 현황", "vs_connector", ("엔비디아 블랙웰", "구글 TPU"), ("엔비디아 블랙웰 현황", "구글 TPU 현황")),
+    ("2026년 vs 2027년 HBM 수요 전망", "vs_connector", ("2026년", "2027년"), ("2026년 전망 HBM 수요", "2027년 전망 HBM 수요")),
+    ("최근 삼성전자 vs SK하이닉스 HBM4 수율", "vs_connector", ("삼성전자", "SK하이닉스"), ("삼성전자 최근 HBM4 수율", "SK하이닉스 최근 HBM4 수율")),
+    ("지난달 삼성전자 vs SK하이닉스 실적", "vs_connector", ("삼성전자", "SK하이닉스"), ("삼성전자 지난달 실적", "SK하이닉스 지난달 실적")),
+    # 대소문자, 쉼표, 화면 예시 칩, `대` 보정을 통과하는 문장
+    ("삼성전자 VS SK하이닉스", "vs_connector", ("삼성전자", "SK하이닉스"), ("삼성전자", "SK하이닉스")),
+    ("삼성전자, SK하이닉스 비교", "dictionary", ("삼성전자", "SK하이닉스"), ("삼성전자", "SK하이닉스")),
+    ("엔비디아 블랙웰 vs 구글 TPU 비교", "vs_connector", ("엔비디아 블랙웰", "구글 TPU"), ("엔비디아 블랙웰", "구글 TPU")),
+    ("삼성전자 대 SK하이닉스", "vs_connector", ("삼성전자", "SK하이닉스"), ("삼성전자", "SK하이닉스")),
+    ("B200 대 H100 성능", "vs_connector", ("B200", "H100"), ("B200 성능", "H100 성능")),
+]
+
+NEGATIVE = [
+    ("지난달 DRAM 전망 vs 이번 주 전망 비교", "time_expression"),
+    ("3분기 vs 4분기 DRAM 가격", "time_expression"),
+    ("11월 vs 12월 HBM 수급 전망", "time_expression"),
+    ("상반기 vs 하반기 파운드리 수주", "time_expression"),
+    ("작년 vs 올해 AI 투자", "time_expression"),
+    ("어제 vs 오늘 반도체 주가", "time_expression"),
+    ("11월과 12월 HBM 전망 비교", "time_expression"),
+    ("삼성전자 3분기 vs SK하이닉스 4분기 실적", "time_expression"),
+    ("2027 2028년 글로벌 전력 수급 격차를 비교해 줄 수 있나요", "not_detected"),
+    ("HBM 가격과 수급 전망 비교", "not_detected"),
+    ("증권사별 목표주가 차이", "not_detected"),
+    ("vs", "not_detected"),
+    ("비교", "not_detected"),
+    ("DDR5 RDIMM 현물가와 계약가의 괴리 원인은 무엇인가요?", "no_cue"),
+    ("DDR4와 DDR5 주요 제품별 가격 변동 폭을 표로 정리해 줘", "no_cue"),
+    ("SK하이닉스 인텔 오하이오 공장 인수", "no_cue"),
+    ("앤스로픽 IPO 공모가와 시장 반응", "no_cue"),
+    ("유리기판 양산 일정과 주요 업체", "no_cue"),
+    ("TSMC 2나노 양산 일정과 고객사", "no_cue"),
+    ("엔비디아 HBM 공급망 및 패키징 동향", "no_cue"),
+    ("삼성전자 전년 대비 영업이익", "no_cue"),
+    ("회사별 CoWoS 할당량", "no_cue"),
+    ("삼성전자 목표가 추이", "no_cue"),
+    ("", "no_cue"),
+    ("삼성전자vsSK하이닉스", "no_cue"),  # 붙여 쓴 vs는 단서가 아니다
+    ("삼성전자 vs", "empty_side"),
+    ("vs SK하이닉스", "empty_side"),
+    ("삼성전자 vs 삼성전자", "same_side"),
+    ("A vs B vs C vs D", "too_many_sides"),
+]
+
+UNIT_WORD = [  # 수량 단위 `대`는 연결어가 아니다(4.3절 보정)
+    "한미반도체 TC본더 30 대 수주",
+    "ASML EUV 장비 50 대 출하 전망",
+    "TC본더 몇 대 발주했나",
+    "엔비디아 GPU 100만 대 판매",
+    "원/달러 환율 1400원 대 진입",
+    "삼성전자 대",
+    "미국 대 중국 반도체 규제",  # 알려진 한계: 사전에 없는 한글 대상
+]
+
+
+@pytest.mark.parametrize(("question", "rule", "sides", "side_texts"), POSITIVE)
+def test_detect_positive_cases(question, rule, sides, side_texts) -> None:
+    d = detect_comparison(question)
+    assert (d.applied, d.reason, d.sides, d.side_texts) == (True, rule, sides, side_texts)
+
+
+@pytest.mark.parametrize(("question", "reason"), NEGATIVE)
+def test_detect_negative_cases(question, reason) -> None:
+    assert detect_comparison(question) == Detection(False, reason)
+
+
+@pytest.mark.parametrize("question", UNIT_WORD)
+def test_unit_word_dae_is_not_a_connector(question) -> None:
+    assert detect_comparison(question) == Detection(False, "no_cue")
+
+
+def test_known_limit_two_word_dictionary_term() -> None:
+    d = detect_comparison("삼성전자 vs Samsung Electronics HBM")  # 같은 회사인데 적용된다
+    assert d.applied and d.sides == ("삼성전자", "Samsung")
+
+
+def test_dictionary_rule_uses_the_given_dictionary() -> None:
+    custom = build_synonym_dictionary(
+        {
+            "version": 4,
+            "groups": [
+                {"category": "company", "terms": ["알파칩", "alphachip"]},
+                {"category": "company", "terms": ["베타칩", "betachip"]},
+            ],
+        }
+    )
+    question = "알파칩 베타칩 매출 비교"
+    assert detect_comparison(question) == Detection(False, "not_detected")
+    d = detect_comparison(question, dictionary=custom)
+    assert (d.reason, d.sides, d.side_texts) == ("dictionary", ("알파칩", "베타칩"), ("알파칩 매출", "베타칩 매출"))
+    assert detect_comparison("알파칩 alphachip 매출 비교", dictionary=custom) == Detection(False, "not_detected")
