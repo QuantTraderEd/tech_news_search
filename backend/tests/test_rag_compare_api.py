@@ -38,6 +38,19 @@ def test_http_compare_json_and_sse(tmp_path: Path) -> None:
     assert set(both) == PLAIN_JSON_KEYS | {"conversation", "suggested_questions", "comparison"}
 
 
+def test_http_no_documents_keeps_the_echo(tmp_path: Path) -> None:
+    app, prompts, _ = _app(tmp_path)
+    client = TestClient(app)
+    empty = {**BASE, "date_from": "2030-01-01", "compare": {}}  # 필터 안에 글이 없다
+    for extra in ({}, CONV):
+        body = client.post(URL, json={**empty, **extra}).json()
+        assert body["references"] == [] and body["comparison"]["applied"] is True
+        assert [(g["ref_indices"], g["found"]) for g in body["comparison"]["groups"]] == [([], 0)] * 3
+        name, data = _sse(client.post(URL, json={**empty, **extra, "stream": True}).text)[0]
+        assert name == "references" and data["references"] == [] and data["comparison"] == body["comparison"]
+    assert prompts == []
+
+
 def test_http_without_compare_is_unchanged(tmp_path: Path) -> None:
     client = TestClient(_app(tmp_path)[0])
     plain = client.post(URL, json=BASE).json()

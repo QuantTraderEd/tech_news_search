@@ -412,3 +412,17 @@ def test_entities_cover_every_term_and_alias() -> None:
         assert d.groups[index] == (d.lookup.get(key) or d.aliases[key][1])
     # 기존 조회는 그대로다
     assert d.group_for("$NVDA") == d.group_for("엔비디아") and d.alias_for("ANT") is not None
+
+
+def test_entity_for_returns_group_index_and_category() -> None:
+    d = build_synonym_dictionary(
+        _doc(
+            _group("가나다", "ABC"),
+            _group("라마바", "$DEF", category="technology", input_aliases=["라마사", "DEF"]),
+            _group("사아자", "GHI", category="product"),
+            version=4,
+        )
+    )
+    assert d.entity_for("가나다") == d.entity_for("abc") == d.entity_for("$ABC") == (0, "company")
+    assert d.entity_for("라마바") == d.entity_for("라마사") == d.entity_for("DEF") == d.entity_for("$def") == (1, "technology")
+    assert d.entity_for("GHI") == (2, "product")

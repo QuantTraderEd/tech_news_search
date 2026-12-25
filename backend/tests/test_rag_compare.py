@@ -11,6 +11,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from app.config import get_settings
 from tests.test_rag import _seed_rag_db, _topic_embed_fn
 from app.rag.compare import (
     COMPARE_RULES,
@@ -29,6 +30,7 @@ from app.rag.embedder import GeminiEmbedder
 from app.rag.followup import ConversationInput
 from app.rag.retriever import EMBED_QUESTION, RetrievedDoc, HybridRetriever
 from app.search.synonyms import DEFAULT_DICTIONARY, build_synonym_dictionary
+from app.search.repository import SearchFilters
 from tests.test_rag_followup import TURN1, LEDGER, DEVELOP_LOG_RE, _conv, _events, _service, _strip_elapsed
 from app.cli.usage_digest_cli import parse_question_text
 
@@ -256,6 +258,26 @@ def test_counter_dae_stays_in_the_shared_text() -> None:
     assert detect_comparison("삼성전자 대 SK하이닉스 장비 몇 대 도입").shared == "장비 몇 대 도입"
 
 
+@pytest.mark.parametrize(
+    ("question", "reason"),
+    [
+        ("A" * 41 + " vs B", "side_too_long"),
+        ("TSMC vs a1 b2 c3 d4 vs 인텔", "side_too_long"),  # 가운데 부분이 4토큰
+        ("삼성전자 SK하이닉스 DRAM NAND 비교", "ambiguous_categories"),
+        ("삼성전자 SK하이닉스 마이크론 인텔 비교", "too_many_sides"),
+        ("엔비디아 vs NVDA", "same_side"),  # 글자는 다르고 사전 그룹이 같다
+        ("%_ vs ^", "no_keywords"),
+    ],
+)
+def test_reasons_of_the_shared_checks(question, reason) -> None:
+    assert detect_comparison(question) == Detection(False, reason)
+
+
+def test_side_length_limits_are_inclusive() -> None:
+    assert detect_comparison("A" * 40 + " vs B").applied
+    assert detect_comparison("TSMC vs a1 b2 c3 vs 인텔").sides == ("TSMC", "a1 b2 c3", "인텔")
+
+
 def test_known_limit_two_word_dictionary_term() -> None:
     d = detect_comparison("삼성전자 vs Samsung Electronics HBM")  # 같은 회사인데 적용된다
     assert d.applied and d.sides == ("삼성전자", "Samsung")
@@ -321,10 +343,11 @@ def test_plan_comparison() -> None:
 
 def test_compare_prompt_layout() -> None:
     plan = plan_comparison(Q3, top_k=12, first_turn=True)
-    seen: list[tuple[int, str]] = []
+    seen: list[tuple[int, str, list[str], int]] = []
 
     def render(number, doc, matcher, head_extra):
-        seen.append((number, doc))
+        text = "엔비디아 구글 TPU"
+        seen.append((number, doc, [text[hit.start : hit.end] for hit in matcher.find(text)], head_extra))
         return f"[{number}] {doc}", number == 2  # 2번만 발췌
 
     prompt = build_compare_user_prompt(
@@ -341,7 +364,8 @@ def test_compare_prompt_layout() -> None:
         "--- B: 구글 TPU 관련 문서 ---\n\n[3] d3\n\n"
         "\n위 참고 문서만을 근거로 [번호]를 인용하여 비교 대상을 비교 분석해 주세요."
     )
-    assert seen == [(1, "d1"), (2, "d2"), (3, "d3")]
+    # 발췌 용어는 문서가 속한 묶음의 키워드다
+    assert seen == [(1, "d1", ["엔비디아"], 550), (2, "d2", ["엔비디아"], 550), (3, "d3", ["구글"], 550)]
     full = build_compare_user_prompt(
         Q3, plan, [[], [(1, "d1")], [(2, "d2"), (3, "d3")]], [[], [], []], 0, lambda n, doc, m, h: (f"[{n}] {doc}", False)
     )
@@ -353,14 +377,14 @@ def test_compare_prompt_layout() -> None:
 
 def test_comparison_echo_and_rules() -> None:
     plan = plan_comparison(Q3, top_k=12, first_turn=True)
-    assert comparison_echo(plan, merge_groups(LISTS3, 12), [5, 5, 5]) == {
+    assert comparison_echo(plan, merge_groups(LISTS3, 12), [12, 3, 0]) == {
         "applied": True,
         "kind": "subject",
         "reason": "vs_connector",
         "groups": [
-            {"key": "A", "name": "엔비디아 블랙웰", "query": "엔비디아 블랙웰 성능", "ref_indices": [1, 2, 3, 4], "found": 5},
-            {"key": "B", "name": "구글 TPU", "query": "구글 TPU 성능", "ref_indices": [5, 6, 7, 8], "found": 5},
-            {"key": "joint", "name": "공통", "query": Q3, "ref_indices": [9, 10, 11, 12], "found": 5},
+            {"key": "A", "name": "엔비디아 블랙웰", "query": "엔비디아 블랙웰 성능", "ref_indices": [1, 2, 3, 4], "found": 12},
+            {"key": "B", "name": "구글 TPU", "query": "구글 TPU 성능", "ref_indices": [5, 6, 7, 8], "found": 3},
+            {"key": "joint", "name": "공통", "query": Q3, "ref_indices": [9, 10, 11, 12], "found": 0},
         ],
     }
     assert comparison_echo(ComparePlan(False, None, "no_cue"), None, ()) == {
@@ -392,12 +416,15 @@ def test_retrieve_with_injected_query_vec(tmp_path: Path) -> None:
     docs, keywords = retriever.retrieve(DRAM_Q, top_k=3, query_vec=vec)
     assert [d.id for d in docs] == [d.id for d in base_docs] and keywords == base_keywords
     assert len(calls) == 1  # embed_questions의 한 번뿐이다
+    assert [d.vector_score for d in docs] == [d.vector_score for d in base_docs]
+    assert any(d.vector_score is not None for d in docs)  # 주입한 벡터로 검색했다
     calls.clear()
     fts_docs, _ = retriever.retrieve(DRAM_Q, top_k=3, query_vec=None)
     assert calls == [] and fts_docs and all(d.vector_score is None for d in fts_docs)
     vectors = retriever.embed_questions(["DRAM 가격", "GPQA benchmark", "전고체 배터리"])
     assert calls == [(["DRAM 가격", "GPQA benchmark", "전고체 배터리"], "RETRIEVAL_QUERY")]
     assert len(vectors) == 3 and all(v is not None for v in vectors)
+    assert [int(np.argmax(v)) for v in vectors] == [0, 2, 4]  # 입력 순서(_topic_embed_fn의 주제별 자리)
 
 
 def test_embed_questions_failure_and_unconfigured(tmp_path: Path, caplog) -> None:
@@ -530,6 +557,81 @@ def test_conversation_first_turn_with_compare(tmp_path: Path) -> None:
     assert answer.comparison == data["comparison"] and answer.to_dict()["conversation"]["turn"] == 1
 
 
+class Recording(Scripted):
+    """묶음마다 다른 벡터를 주고 받은 필터·벡터를 적는다. 문서에는 그것을 찾은 검색 글이 남는다."""
+
+    def embed_questions(self, texts):
+        self.embedded.append(list(texts))
+        return [np.full(8, i, dtype=np.float32) for i, _ in enumerate(texts, start=1)]
+
+    def retrieve(self, question, *, filters=None, top_k=12, query_vec=EMBED_QUESTION):
+        self.calls.append((question, filters, float(query_vec[0])))
+        body = "앞 " * 900 + f"{question} 표지 " + "뒤 " * 900  # 키워드를 찾아야만 발췌에 들어가는 자리
+        docs = [replace(_doc(i), relevant_text=f"{question}#{i}", clean_content=body) for i in self.lists.get(question, [])]
+        return docs[:top_k], [question.split()[0]]
+
+
+def test_groups_get_the_filters_their_vector_and_their_own_documents(tmp_path: Path) -> None:
+    retriever = Recording(LISTS)
+    rag, seen = _rag(tmp_path, retriever)
+    filters = SearchFilters(source_type="news")
+    answer = rag.ask(Q, filters=filters, compare=CompareInput())
+    assert retriever.calls == [(QA, filters, 1.0), (QB, filters, 2.0), (Q, filters, 3.0)]
+    owner = {number: group["query"] for group in answer.comparison["groups"] for number in group["ref_indices"]}
+    assert [ref.relevant_text for ref in answer.references] == [f"{owner[r.ref_index]}#{r.id}" for r in answer.references]
+    # 두 묶음이 함께 찾은 1번 문서는 A의 것, 7번 문서는 먼저 뽑은 공통의 것이다
+    assert {r.id: owner[r.ref_index] for r in answer.references if r.id in (1, 7)} == {1: QA, 7: Q}
+    # 발췌는 그 묶음의 키워드(`알파칩` / `베타칩`)로 만든다
+    assert seen[-1][1].count(f"{QA} 표지") == 4 and seen[-1][1].count(f"{QB} 표지") == 4
+
+
+def test_expanded_keywords_are_unique_ignoring_case(tmp_path: Path) -> None:
+    class SharedKeywords(Scripted):
+        def retrieve(self, question, **kwargs):
+            docs, keywords = super().retrieve(question, **kwargs)
+            return docs, ["HBM" if question == Q else "hbm", *keywords]
+
+    rag, _ = _rag(tmp_path, SharedKeywords(LISTS))
+    assert rag.ask(Q, compare=CompareInput()).expanded_keywords == ["HBM", f"kw-{Q}", f"kw-{QA}", f"kw-{QB}"]
+
+
+def test_failing_group_search_is_logged_with_the_compare_fields(tmp_path: Path, caplog) -> None:
+    class Failing(Scripted):
+        def retrieve(self, question, **kwargs):
+            if question == QB:
+                raise RuntimeError("db locked")
+            return super().retrieve(question, **kwargs)
+
+    rag, seen = _rag(tmp_path, Failing(LISTS))
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        with pytest.raises(RuntimeError, match="db locked"):
+            rag.ask(Q, compare=CompareInput())
+        with pytest.raises(RuntimeError, match="db locked"):
+            list(rag.ask_stream(Q, compare=CompareInput()))
+    lines = _request_lines(caplog)
+    assert len(lines) == 2 and seen == []
+    for line in lines:
+        assert line.startswith("RAG request: status=error ") and " error=RuntimeError: db locked" in line
+        assert " compare=subject compare_reason=vs_connector compare_groups=- compare_embed=3 question=" in line
+
+
+def test_conversation_without_documents_keeps_the_echo(tmp_path: Path) -> None:
+    rag, seen = _rag(tmp_path, Scripted({}))
+    answer = rag.ask(Q, conversation=ConversationInput(), compare=CompareInput())
+    assert answer.references == [] and seen == []
+    assert answer.comparison["applied"] is True and [g["found"] for g in answer.comparison["groups"]] == [0, 0, 0]
+    assert answer.to_dict()["comparison"] == answer.comparison
+    events = list(rag.ask_stream(Q, conversation=ConversationInput(), compare=CompareInput()))
+    assert events[0][1]["references"] == [] and events[0][1]["comparison"] == answer.comparison
+
+
+def test_switch_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RAG_COMPARE_ENABLED", raising=False)
+    assert get_settings().rag_compare_enabled is True
+    monkeypatch.setenv("RAG_COMPARE_ENABLED", "false")
+    assert get_settings().rag_compare_enabled is False
+
+
 def test_one_side_empty(tmp_path: Path) -> None:
     rag, seen = _rag(tmp_path, Scripted({QA: [1, 2, 3], QB: [], Q: [1, 4, 5]}))
     answer = rag.ask(Q, top_k=12, compare=CompareInput())
@@ -549,6 +651,7 @@ def test_all_groups_empty(tmp_path: Path, caplog) -> None:
     assert answer.comparison["applied"] is True
     assert [(g["ref_indices"], g["found"]) for g in answer.comparison["groups"]] == [([], 0)] * 3
     assert events[0][1]["comparison"] == answer.comparison and events[1] == ("delta", {"text": _NO_DOCS_MESSAGE})
+    assert len(_request_lines(caplog)) == 2
     assert all("status=no_docs" in line and " compare_groups=A:0/0,B:0/0,joint:0/0 " in line for line in _request_lines(caplog))
 
 
