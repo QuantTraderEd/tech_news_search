@@ -17,7 +17,7 @@ SCRIPT_NAME="scripts/$(basename "$0")"
 CLOUD_RUN_SERVICE="${CLOUD_RUN_SERVICE:-tech-news-search-api}"
 CLOUD_RUN_REGION="${CLOUD_RUN_REGION:-asia-northeast3}"
 JOB_NAMES=("tech-news-search-scheduler-trigger" "tech-news-search-2nd-scheduler-trigger")
-JOB_SCHEDULES=("40 1,8,12,20 * * *" "0 8,19,22 * * *")   # JOB_NAMES 와 같은 순서
+JOB_SCHEDULES=("40 1,8,12,20 * * *" "0 8,14,19,22 * * *")   # JOB_NAMES 와 같은 순서
 SCHEDULER_JOB="${SCHEDULER_JOB:-}"   # 비어 있으면 두 작업 모두 (run 은 첫 작업만)
 SCHEDULER_LOCATION="${SCHEDULER_LOCATION:-asia-northeast3}"
 SCHEDULER_SA_NAME="sa-pvt-pjt-cloudschd"   # SCHEDULER_SA 가 없을 때 쓰는 계정 이름
@@ -72,7 +72,7 @@ apply 옵션:
   ${SCRIPT_NAME} apply --paused -y
   ${SCRIPT_NAME} run -y
   ${SCRIPT_NAME} pause -y
-  SCHEDULER_JOB=${JOB_NAMES[1]} ${SCRIPT_NAME} apply --schedule '5 8,19,22 * * *' -y
+  SCHEDULER_JOB=${JOB_NAMES[1]} ${SCRIPT_NAME} apply --schedule '5 8,14,19,22 * * *' -y
 USAGE
 }
 
