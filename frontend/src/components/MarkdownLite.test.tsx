@@ -118,6 +118,13 @@ describe('MarkdownLite — line breaks and emphasis', () => {
     expect(container.textContent).toBe('수치는 근거 없음');
   });
 
+  it('keeps heading content in one flex item so that <br> between elements still breaks the line', () => {
+    const { container } = render(<MarkdownLite text="### **가**<br>**나**" refCount={0} />);
+    const heading = container.querySelector('h4');
+    expect(heading?.children).toHaveLength(2); // accent bar + content
+    expect(Array.from(heading?.children[1]?.children ?? []).map((el) => el.tagName)).toEqual(['STRONG', 'BR', 'STRONG']);
+  });
+
   it('renders every <br> of a recorded comparison answer', () => {
     const { container } = render(<MarkdownLite text={RECORDED_COMPARE_TABLE} refCount={12} />);
     expect(container.querySelectorAll('tbody tr')).toHaveLength(2);

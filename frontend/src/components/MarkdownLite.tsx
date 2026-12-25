@@ -101,7 +101,8 @@ function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLite
       return (
         <h4 key={key} className="mt-4 mb-1.5 flex items-center gap-2 text-[15px] font-bold text-slate-900 first:mt-0">
           <span className="h-4 w-1 rounded-full bg-indigo-500" aria-hidden />
-          {content}
+          {/* One flex item: a <br> placed directly in the flex container would not break the line. */}
+          <span className="min-w-0">{content}</span>
         </h4>
       );
     }
