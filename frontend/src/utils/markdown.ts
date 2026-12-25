@@ -62,9 +62,12 @@ export function extractCitedIndices(text: string, maxIndex: number, allowed?: Re
 /**
  * Alternatives: bold (`**` / `__`), code, citation, line-break tag, emphasis. Emphasis is deliberately narrow so
  * that multiplication signs (`256*256*2`, `2 * 3`) and footnote asterisks (`10억 달러*`) stay literal.
+ * No lookbehind: browsers without it (Safari < 16.4) would reject the whole bundle as a syntax error, so
+ * `parseInline` checks the character before an opening `*` itself.
  */
 const INLINE_RE =
-  /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]|(<[bB][rR](?: ?\/)?>)|(?<![A-Za-z0-9*])\*(?!\s)([^*\n]+)(?<!\s)\*(?![A-Za-z0-9*])/g;
+  /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]|(<[bB][rR](?: ?\/)?>)|\*(?!\s)([^*\n]*[^*\s])\*(?![A-Za-z0-9*])/g;
+const EM_BLOCKING_PREV_RE = /[A-Za-z0-9*]/;
 
 export function parseInline(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
@@ -76,10 +79,17 @@ export function parseInline(text: string): InlineToken[] {
     else tokens.push({ type: 'text', text: value });
   };
 
-  for (const match of text.matchAll(INLINE_RE)) {
-    const index = match.index ?? 0;
-    pushText(text.slice(lastIndex, index));
+  // Own copy per call: `lastIndex` is moved by hand below and must not leak into the recursive calls.
+  const re = new RegExp(INLINE_RE);
+  for (let match = re.exec(text); match; match = re.exec(text)) {
+    const index = match.index;
     const [raw, bold1, bold2, code, cite, br, em] = match;
+    if (em !== undefined && EM_BLOCKING_PREV_RE.test(text.charAt(index - 1))) {
+      // Not an opening `*`: rescan right after it so that tokens inside the rejected span survive.
+      re.lastIndex = index + 1;
+      continue;
+    }
+    pushText(text.slice(lastIndex, index));
     if (bold1 !== undefined || bold2 !== undefined) {
       tokens.push({ type: 'bold', children: parseInline(bold1 ?? bold2 ?? '') });
     } else if (code !== undefined) {

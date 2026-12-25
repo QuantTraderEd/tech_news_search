@@ -150,6 +150,29 @@ describe('parseInline', () => {
       },
     );
 
+    it('opens right after a citation', () => {
+      expect(parseInline('[1]*x*')).toEqual([
+        { type: 'cite', indices: [1], raw: '[1]' },
+        { type: 'em', children: txt('x') },
+      ]);
+    });
+
+    it.each([
+      ['a*b [1] *c*', ' '],
+      ['a*b [1]* *c*', '* '],
+    ])('keeps the citation and emphasis after the rejected asterisk in %s', (source, between) => {
+      expect(parseInline(source)).toEqual([
+        { type: 'text', text: 'a*b ' },
+        { type: 'cite', indices: [1], raw: '[1]' },
+        { type: 'text', text: between },
+        { type: 'em', children: txt('c') },
+      ]);
+    });
+
+    it.each(['**a*', '*a**'])('leaves the unbalanced %s as plain text', (source) => {
+      expect(parseInline(source)).toEqual(txt(source));
+    });
+
     it('does not change **bold**', () => {
       expect(parseInline('**굵게**')).toEqual([{ type: 'bold', children: txt('굵게') }]);
       expect(parseInline('**a** *b*')).toEqual([
