@@ -1,12 +1,14 @@
-"""F1-2 RAG subject comparison ("A vs B"): detection, plan, merge, prompt, echo and query-vector injection.
+"""F1-2 RAG subject comparison ("A vs B"): detection, plan, merge, prompt, echo, query-vector injection and service.
 
-No Gemini call: the retriever tests use a temporary DB and fake embedders.
+No Gemini call: temporary DBs, fake embedders and generators, and a scripted retriever for the service tests.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from tests.test_rag import _seed_rag_db, _topic_embed_fn
@@ -14,6 +16,7 @@ from app.rag.compare import (
     COMPARE_RULES,
     Detection,
     ComparePlan,
+    CompareInput,
     merge_groups,
     comparison_echo,
     plan_comparison,
@@ -21,9 +24,13 @@ from app.rag.compare import (
     build_compare_user_prompt,
 )
 from app.rag.excerpt import EXCERPT_NOTE
+from app.rag.service import _NO_DOCS_MESSAGE, _SYSTEM_INSTRUCTION, RagService
 from app.rag.embedder import GeminiEmbedder
-from app.rag.retriever import HybridRetriever
+from app.rag.followup import ConversationInput
+from app.rag.retriever import EMBED_QUESTION, RetrievedDoc, HybridRetriever
 from app.search.synonyms import build_synonym_dictionary
+from tests.test_rag_followup import TURN1, LEDGER, DEVELOP_LOG_RE, _conv, _events, _service, _strip_elapsed
+from app.cli.usage_digest_cli import parse_question_text
 
 # (질문, 규칙, 대상, 대상별 검색 글). `대` 보정을 넣은 시제품의 출력 그대로다(2026-12-25, develop 5e9fe0f).
 POSITIVE = [
@@ -288,3 +295,198 @@ def test_embed_questions_failure_and_unconfigured(tmp_path: Path, caplog) -> Non
     assert no_key.embed_questions(["a"]) == [None]
     zeros = GeminiEmbedder(settings=cfg, embed_fn=lambda texts, task_type: [[0.0] * 8 for _ in texts])
     assert HybridRetriever(settings=cfg, embedder=zeros).embed_questions(["a"]) == [None]
+
+
+Q = "알파칩 vs 베타칩 생산량 비교"
+QA, QB = "알파칩 생산량", "베타칩 생산량"
+LISTS = {QA: [1, 2, 3, 4, 5], QB: [6, 7, 8, 9, 10], Q: [1, 7, 11, 12, 13]}
+PLAIN_Q = "HBM 수급 전망"  # 비교 단서가 없다
+NOT_APPLIED = {"applied": False, "kind": None, "reason": "no_cue", "groups": []}
+
+
+def _doc(doc_id: int) -> RetrievedDoc:
+    return RetrievedDoc(
+        id=doc_id, source_type="news", source="thelec", source_label="디일렉", published_date="2026-12-01",
+        published_at="2026-12-01T00:00:00+00:00", title=f"제목 {doc_id}", url=f"https://example.com/{doc_id}",
+        summary=None, clean_content=f"본문 {doc_id}", original_text="", relevant_text=f"본문 {doc_id}",
+    )
+
+
+class Scripted:
+    """대본 리트리버: 검색 글 → 문서 id 목록."""
+
+    def __init__(self, lists: dict[str, list[int]]) -> None:
+        self.lists, self.embedded, self.calls = lists, [], []
+
+    def embed_questions(self, texts):
+        self.embedded.append(list(texts))
+        return [np.ones(8, dtype=np.float32) for _ in texts]
+
+    def retrieve(self, question, *, filters=None, top_k=12, query_vec=EMBED_QUESTION):
+        self.calls.append((question, top_k, query_vec is not EMBED_QUESTION))
+        return [_doc(i) for i in self.lists.get(question, [])][:top_k], [f"kw-{question}"]
+
+    def invalidate_cache(self) -> None: ...
+
+
+class OldSignature(Scripted):
+    """`query_vec`를 모르는 리트리버: 비교가 적용되지 않는 요청은 지금과 같은 인자로만 불러야 한다."""
+
+    def embed_questions(self, texts):
+        raise AssertionError("embed_questions must not be called")
+
+    def retrieve(self, question, *, filters=None, top_k=12):
+        self.calls.append((question, top_k, False))
+        return [_doc(i) for i in self.lists.get(question, [])][:top_k], [f"kw-{question}"]
+
+
+def _rag(tmp_path: Path, retriever, **overrides):
+    cfg = replace(_seed_rag_db(tmp_path), **overrides)  # 설정만 쓴다. 검색은 대본 리트리버가 한다
+    seen: list[tuple[str, str]] = []
+    rag = RagService(
+        settings=cfg,
+        retriever=retriever,
+        generate_fn=lambda s, u: seen.append((s, u)) or "답 [1][5][9]",
+        stream_fn=lambda s, u: seen.append((s, u)) or iter(["답 [1][5][9]"]),
+        suggest_fn=lambda s, p: "[]",
+    )
+    return rag, seen
+
+
+def _request_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("RAG request:")]
+
+
+def test_requests_without_applied_compare_call_the_retriever_as_before(tmp_path: Path) -> None:
+    rag, seen = _rag(tmp_path, OldSignature({PLAIN_Q: [1, 2]}))
+    plain = rag.ask(PLAIN_Q)
+    assert "comparison" not in plain.to_dict()
+    echoed = rag.ask(PLAIN_Q, compare=CompareInput())
+    assert echoed.comparison == NOT_APPLIED and seen[0] == seen[1]  # 프롬프트는 같고 메아리만 붙는다
+    assert "comparison" not in list(rag.ask_stream(PLAIN_Q))[0][1]
+    events = list(rag.ask_stream(PLAIN_Q, conversation=ConversationInput(), compare=CompareInput()))
+    assert events[0][1]["comparison"] == NOT_APPLIED and list(events[0][1])[-2:] == ["conversation", "comparison"]
+    assert len(set(seen)) == 1
+
+
+def test_subject_compare_numbers_groups_and_prompt(tmp_path: Path) -> None:
+    retriever = Scripted(LISTS)
+    rag, seen = _rag(tmp_path, retriever)
+    answer = rag.ask(Q, top_k=12, compare=CompareInput())
+    assert retriever.embedded == [[QA, QB, Q]]  # 임베딩 호출 1회에 글 3개
+    assert retriever.calls == [(QA, 12, True), (QB, 12, True), (Q, 12, True)]
+    assert [ref.id for ref in answer.references] == [1, 2, 3, 4, 6, 8, 9, 10, 7, 11, 12, 13]
+    assert [ref.ref_index for ref in answer.references] == list(range(1, 13))
+    assert [(g["key"], g["name"], g["query"], g["ref_indices"], g["found"]) for g in answer.comparison["groups"]] == [
+        ("A", "알파칩", QA, [1, 2, 3, 4], 5),
+        ("B", "베타칩", QB, [5, 6, 7, 8], 5),
+        ("joint", "공통", Q, [9, 10, 11, 12], 5),
+    ]
+    assert (answer.comparison["applied"], answer.comparison["kind"], answer.comparison["reason"]) == (True, "subject", "vs_connector")
+    assert answer.expanded_keywords == [f"kw-{Q}", f"kw-{QA}", f"kw-{QB}"]
+    assert [ref.ref_index for ref in answer.references if ref.cited] == [1, 5, 9] and answer.cited_count == 3
+    system, user = seen[-1]
+    assert system == _SYSTEM_INSTRUCTION + COMPARE_RULES
+    assert user.startswith(
+        f"질문: {Q}\n\n=== 비교 대상 ===\nA: 알파칩 관련 문서 [1]~[4]\nB: 베타칩 관련 문서 [5]~[8]\n"
+        "공통: 질문 전체로 찾은 문서 [9]~[12] (여러 대상을 함께 다룬 문서일 수 있음)\n\n=== 참고 문서 목록 ===\n\n"
+    )
+    marks = ["--- A: 알파칩 관련 문서 ---", "[1] 출처:", "--- B: 베타칩 관련 문서 ---", "[5] 출처:", "--- 공통: 질문 전체로 찾은 문서 ---", "[9] 출처:"]
+    assert [user.index(m) for m in marks] == sorted(user.index(m) for m in marks)
+    events = list(rag.ask_stream(Q, top_k=12, compare=CompareInput()))
+    name, data = events[0]
+    assert name == "references" and list(data)[-1] == "comparison" and data["comparison"] == answer.comparison
+    assert [ref["id"] for ref in data["references"]] == [ref.id for ref in answer.references]
+    assert seen[-1] == (system, user)  # JSON과 스트림의 프롬프트가 같다
+
+
+def test_conversation_first_turn_with_compare(tmp_path: Path) -> None:
+    rag, seen = _rag(tmp_path, Scripted(LISTS))
+    data = list(rag.ask_stream(Q, top_k=12, conversation=ConversationInput(), compare=CompareInput()))[0][1]
+    assert list(data)[-2:] == ["conversation", "comparison"]
+    assert data["conversation"]["ref_indices"] == list(range(1, 13)) and data["conversation"]["mode_reason"] == "first_turn"
+    assert data["comparison"]["applied"] is True and seen[-1][0] == _SYSTEM_INSTRUCTION + COMPARE_RULES
+    answer = rag.ask(Q, top_k=12, conversation=ConversationInput(), compare=CompareInput())
+    assert answer.comparison == data["comparison"] and answer.to_dict()["conversation"]["turn"] == 1
+
+
+def test_one_side_empty(tmp_path: Path) -> None:
+    rag, seen = _rag(tmp_path, Scripted({QA: [1, 2, 3], QB: [], Q: [1, 4, 5]}))
+    answer = rag.ask(Q, top_k=12, compare=CompareInput())
+    assert [(g["key"], g["ref_indices"], g["found"]) for g in answer.comparison["groups"]] == [
+        ("A", [1, 2, 3], 3), ("B", [], 0), ("joint", [4, 5], 3),
+    ]
+    assert [ref.id for ref in answer.references] == [1, 2, 3, 4, 5]
+    assert "B: 베타칩 관련 문서 없음\n" in seen[-1][1] and "--- B:" not in seen[-1][1]
+
+
+def test_all_groups_empty(tmp_path: Path, caplog) -> None:
+    rag, seen = _rag(tmp_path, Scripted({}))
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        answer = rag.ask(Q, top_k=12, compare=CompareInput())
+        events = list(rag.ask_stream(Q, top_k=12, compare=CompareInput()))
+    assert answer.answer == _NO_DOCS_MESSAGE and answer.references == [] and seen == []  # 생성 호출 없음
+    assert answer.comparison["applied"] is True
+    assert [(g["ref_indices"], g["found"]) for g in answer.comparison["groups"]] == [([], 0)] * 3
+    assert events[0][1]["comparison"] == answer.comparison and events[1] == ("delta", {"text": _NO_DOCS_MESSAGE})
+    assert all("status=no_docs" in line and " compare_groups=A:0/0,B:0/0,joint:0/0 " in line for line in _request_lines(caplog))
+
+
+def test_followup_turn_ignores_compare(tmp_path: Path) -> None:
+    # _service · _conv · _events · _strip_elapsed · TURN1 · LEDGER는 tests.test_rag_followup의 것
+    rag, calls, _ = _service(tmp_path)
+    plain = _events(rag, "그중 표로 정리해줘", _conv([TURN1], LEDGER))
+    with_compare = _events(rag, "그중 표로 정리해줘", _conv([TURN1], LEDGER), compare=CompareInput())
+    assert calls.answers[-1] == calls.answers[-2]  # 같은 프롬프트
+    assert with_compare[0][1].pop("comparison") == {"applied": False, "kind": None, "reason": "followup_turn", "groups": []}
+    assert _strip_elapsed(with_compare) == _strip_elapsed(plain)
+
+
+def test_switch_off_ignores_compare(tmp_path: Path, caplog) -> None:
+    rag, seen = _rag(tmp_path, OldSignature({Q: [1, 2]}), rag_compare_enabled=False)
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        answer = rag.ask(Q, compare=CompareInput())
+    assert "comparison" not in answer.to_dict() and seen[-1][0] == _SYSTEM_INSTRUCTION
+    assert "comparison" not in list(rag.ask_stream(Q, compare=CompareInput()))[0][1]
+    assert DEVELOP_LOG_RE.match(_request_lines(caplog)[0])
+
+
+def test_log_line_fields(tmp_path: Path, caplog) -> None:
+    rag, _ = _rag(tmp_path, Scripted({**LISTS, PLAIN_Q: [1, 2]}))
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        rag.ask(Q, top_k=12, compare=CompareInput())
+        rag.ask(PLAIN_Q, compare=CompareInput())
+        rag.ask(PLAIN_Q)
+    applied, skipped, plain = _request_lines(caplog)
+    assert " compare=subject compare_reason=vs_connector compare_groups=A:4/5,B:4/5,joint:4/5 compare_embed=3 question=" in applied
+    assert " compare=none compare_reason=no_cue compare_groups=- compare_embed=0 question=" in skipped
+    assert DEVELOP_LOG_RE.match(plain) and "compare" not in plain  # DEVELOP_LOG_RE는 tests.test_rag_followup의 것
+    for line, question in ((applied, Q), (skipped, PLAIN_Q)):  # 정리 배치(I5-9) 파서가 그대로 읽는다
+        parsed_question, fields = parse_question_text(line)
+        assert parsed_question == question and fields["status"] == "ok" and fields["filters"] == "" and "turn" not in fields
+    assert parse_question_text(applied)[1]["docs"] == "12"
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_compare_on_a_real_db_with_one_embedding_call(tmp_path: Path, caplog, fail: bool) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    query_calls: list[list[str]] = []
+
+    def embed_fn(texts, task_type):
+        if task_type == "RETRIEVAL_QUERY":
+            query_calls.append(list(texts))
+            if fail:
+                raise RuntimeError("quota")
+        return _topic_embed_fn(texts, task_type)
+
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=embed_fn, max_attempts=1)
+    embedder.embed_pending()
+    rag = RagService(settings=cfg, embedder=embedder, generate_fn=lambda s, u: "답 [1]")
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        answer = rag.ask("DRAM vs GPQA", top_k=6, compare=CompareInput())  # 실패해도 예외가 없다
+    assert query_calls == [["DRAM", "GPQA", "DRAM vs GPQA"]]
+    assert answer.comparison["applied"] is True and answer.references
+    numbers = [n for group in answer.comparison["groups"] for n in group["ref_indices"]]
+    assert numbers == list(range(1, len(answer.references) + 1))
+    assert len({ref.id for ref in answer.references}) == len(answer.references)
+    assert f" compare_embed={0 if fail else 3} question=" in _request_lines(caplog)[-1]
