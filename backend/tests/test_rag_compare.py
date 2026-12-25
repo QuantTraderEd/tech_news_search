@@ -1,9 +1,15 @@
-"""F1-2 RAG subject comparison ("A vs B"): detection, plan, merge, prompt and echo. No DB access, no Gemini call."""
+"""F1-2 RAG subject comparison ("A vs B"): detection, plan, merge, prompt, echo and query-vector injection.
+
+No Gemini call: the retriever tests use a temporary DB and fake embedders.
+"""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from tests.test_rag import _seed_rag_db, _topic_embed_fn
 from app.rag.compare import (
     COMPARE_RULES,
     Detection,
@@ -15,6 +21,8 @@ from app.rag.compare import (
     build_compare_user_prompt,
 )
 from app.rag.excerpt import EXCERPT_NOTE
+from app.rag.embedder import GeminiEmbedder
+from app.rag.retriever import HybridRetriever
 from app.search.synonyms import build_synonym_dictionary
 
 # (질문, 규칙, 대상, 대상별 검색 글). `대` 보정을 넣은 시제품의 출력 그대로다(2026-12-25, develop 5e9fe0f).
@@ -233,3 +241,50 @@ def test_comparison_echo_and_rules() -> None:
     }
     assert COMPARE_RULES.startswith("\n\n비교 분석 규칙:\n6. ") and len(COMPARE_RULES) == 314
     assert "\n7. " in COMPARE_RULES and "\n8. " in COMPARE_RULES and "근거 없음" in COMPARE_RULES
+
+
+DRAM_Q = "DRAM 가격 추이 및 분석"
+
+
+def test_retrieve_with_injected_query_vec(tmp_path: Path) -> None:
+    cfg = _seed_rag_db(tmp_path)
+    calls: list[tuple[list[str], str]] = []
+
+    def embed_fn(texts, task_type):
+        calls.append((list(texts), task_type))
+        return _topic_embed_fn(texts, task_type)
+
+    embedder = GeminiEmbedder(settings=cfg, embed_fn=embed_fn)
+    embedder.embed_pending()
+    retriever = HybridRetriever(settings=cfg, embedder=embedder)
+    calls.clear()
+    base_docs, base_keywords = retriever.retrieve(DRAM_Q, top_k=3)
+    assert calls == [([DRAM_Q], "RETRIEVAL_QUERY")]  # 기본값은 지금처럼 직접 임베딩한다
+    calls.clear()
+    (vec,) = retriever.embed_questions([DRAM_Q])
+    docs, keywords = retriever.retrieve(DRAM_Q, top_k=3, query_vec=vec)
+    assert [d.id for d in docs] == [d.id for d in base_docs] and keywords == base_keywords
+    assert len(calls) == 1  # embed_questions의 한 번뿐이다
+    calls.clear()
+    fts_docs, _ = retriever.retrieve(DRAM_Q, top_k=3, query_vec=None)
+    assert calls == [] and fts_docs and all(d.vector_score is None for d in fts_docs)
+    vectors = retriever.embed_questions(["DRAM 가격", "GPQA benchmark", "전고체 배터리"])
+    assert calls == [(["DRAM 가격", "GPQA benchmark", "전고체 배터리"], "RETRIEVAL_QUERY")]
+    assert len(vectors) == 3 and all(v is not None for v in vectors)
+
+
+def test_embed_questions_failure_and_unconfigured(tmp_path: Path, caplog) -> None:
+    cfg = _seed_rag_db(tmp_path)
+
+    def boom(texts, task_type):
+        raise RuntimeError("quota")
+
+    failing = HybridRetriever(settings=cfg, embedder=GeminiEmbedder(settings=cfg, embed_fn=boom, max_attempts=1))
+    with caplog.at_level("WARNING", logger="app.rag.retriever"):
+        assert failing.embed_questions(["a", "b"]) == [None, None]
+    assert "Query embedding failed" in caplog.text
+    assert failing.embed_questions([]) == []
+    no_key = HybridRetriever(settings=cfg, embedder=GeminiEmbedder(settings=cfg))
+    assert no_key.embed_questions(["a"]) == [None]
+    zeros = GeminiEmbedder(settings=cfg, embed_fn=lambda texts, task_type: [[0.0] * 8 for _ in texts])
+    assert HybridRetriever(settings=cfg, embedder=zeros).embed_questions(["a"]) == [None]

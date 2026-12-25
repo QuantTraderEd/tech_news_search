@@ -27,7 +27,7 @@ import re
 import json
 import logging
 import sqlite3
-from typing import Any
+from typing import Any, Final
 from pathlib import Path
 from datetime import date, datetime, timezone, timedelta
 from dataclasses import field, dataclass
@@ -50,6 +50,9 @@ from app.search.repository import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Default of retrieve(query_vec=): embed the question here. None already means "no vector, keywords only".
+EMBED_QUESTION: Final = object()
 
 _TOKEN_SPLIT_RE = re.compile(r"[^\w가-힣$+\-#]+", re.UNICODE)
 
@@ -709,6 +712,24 @@ class HybridRetriever:
             return None
         return query_vec
 
+    def embed_questions(self, texts: Sequence[str]) -> list[np.ndarray | None]:
+        """Query embeddings of ``texts`` in input order from one API call, for ``retrieve(query_vec=)`` (F1-2).
+
+        An entry is None where ``_embed_question`` would return None; an API error makes all of them None.
+        """
+        if not texts:
+            return []
+        if not self.embedder.is_configured():
+            return [None] * len(texts)
+
+        try:
+            vectors = self.embedder.embed_texts(list(texts), task_type="RETRIEVAL_QUERY")
+        except Exception as exc:
+            logger.warning("Query embedding failed; falling back to FTS-only retrieval: %s", exc)
+            return [None] * len(texts)
+
+        return [None if int(v.size) == 0 or float(np.linalg.norm(v)) <= 1e-12 else v for v in vectors]
+
     def _vector_candidates_for(
         self,
         conn: Any,
@@ -888,6 +909,7 @@ class HybridRetriever:
         recency: bool | None = None,
         dedup: bool | None = None,
         relevance_floor: bool | None = None,
+        query_vec: Any = EMBED_QUESTION,
     ) -> tuple[list[RetrievedDoc], list[str]]:
         """Retrieve Top-K relevant documents via hybrid Vector + FTS5 RRF fusion.
 
@@ -896,6 +918,9 @@ class HybridRetriever:
         time intent in the question and no explicit ``date_from`` / ``date_to`` filter: an explicit range is the
         user's own time scope. The relevance floor needs a question embedding and at least one vector candidate; it
         never shrinks the result below ``top_k`` while the pool has enough candidates.
+
+        ``query_vec`` replaces the question embedding with one from ``embed_questions`` (F1-2: no API call here);
+        None searches by keywords only.
 
         Returns (retrieved_docs, expanded_keywords).
         """
@@ -924,7 +949,8 @@ class HybridRetriever:
         pool = max(int(candidate_pool), int(top_k) * 2)
 
         with db_session(self.db_path, settings=self.settings) as conn:
-            query_vec = self._embed_question(cleaned_q)
+            if query_vec is EMBED_QUESTION:
+                query_vec = self._embed_question(cleaned_q)
             vec_hits, chunk_matches = (
                 self._vector_candidates_for(
                     conn, query_vec, filter_where, filter_params, pool, filters=effective_filters
