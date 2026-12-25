@@ -51,8 +51,8 @@ export function usePinnedSources(kind: PinKind): PinnedSources {
   const [heldPins, setHeldPins] = useState<string[] | null>(null);
   // Latest pins for the callbacks, so they stay stable and storage is written outside state updaters.
   const pinsRef = useRef(pins);
-  /** Ids of the pointers that are down anywhere on the page. */
-  const pressedRef = useRef(new Set<number>());
+  /** Pointers that are down anywhere on the page: id to `pointerType`. */
+  const pressedRef = useRef(new Map<number, string>());
   /** `hold(false)` came during a press and waits for the end of it. */
   const releasePendingRef = useRef(false);
 
@@ -83,7 +83,14 @@ export function usePinnedSources(kind: PinKind): PinnedSources {
     };
     const onPointerDown = (event: PointerEvent) => {
       window.clearTimeout(timer);
-      pressed.add(event.pointerId);
+      // A primary press means no other pointer of its type is down: one still listed lost its `pointerup`. Touch and pen
+      // ids are new on every press, so nothing else would ever remove it.
+      if (event.isPrimary) {
+        pressed.forEach((type, id) => {
+          if (type === event.pointerType) pressed.delete(id);
+        });
+      }
+      pressed.set(event.pointerId, event.pointerType);
     };
     const onPointerUp = (event: PointerEvent) => {
       pressed.delete(event.pointerId);

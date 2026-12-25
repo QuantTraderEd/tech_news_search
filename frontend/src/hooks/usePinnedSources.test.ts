@@ -211,6 +211,8 @@ describe('usePinnedSources: a press that closes the dropdown (I4-3)', () => {
   });
 
   const down = (pointerId = 1) => fireEvent.pointerDown(document.body, { pointerId });
+  const touchDown = (pointerId: number, isPrimary: boolean) =>
+    fireEvent.pointerDown(document.body, { pointerId, pointerType: 'touch', isPrimary });
   const up = (pointerId = 1) => fireEvent.pointerUp(document.body, { pointerId });
   const cancel = (pointerId = 1) => fireEvent.pointerCancel(document.body, { pointerId });
   const click = () => fireEvent.click(document.body);
@@ -233,13 +235,19 @@ describe('usePinnedSources: a press that closes the dropdown (I4-3)', () => {
     expect(layout()).toEqual([]);
     up();
     expect(layout()).toEqual([]);
-    const during: string[][] = [];
-    const onClick = () => during.push(layout());
-    document.body.addEventListener('click', onClick);
     click();
-    document.body.removeEventListener('click', onClick);
-    expect(during).toEqual([[]]);
     expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('listens for that click in the bubble phase, so the clicked chip handles it before the layout changes', () => {
+    // Not checked by reading the layout during the click: `act` would hide a release that came too early.
+    const added = vi.spyOn(window, 'addEventListener');
+    const removed = vi.spyOn(window, 'removeEventListener');
+    const { unmount } = heldWithOnePin();
+    const clicks = added.mock.calls.filter(([type]) => type === 'click');
+    expect(clicks).toEqual([['click', expect.any(Function)]]);
+    unmount();
+    expect(removed.mock.calls.filter(([type]) => type === 'click')).toEqual(clicks);
   });
 
   it('releases the layout by itself when no click follows the release', () => {
@@ -290,6 +298,48 @@ describe('usePinnedSources: a press that closes the dropdown (I4-3)', () => {
     cancel(3);
     expect(layout()).toEqual([]);
     up(1);
+    click();
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('a touch whose pointerup never came does not hold the layout after the next touch', () => {
+    const { result } = renderHook(() => usePinnedSources('telegram'));
+    touchDown(2, true);
+    act(() => result.current.hold(true));
+    act(() => result.current.toggle('bumgore'));
+    touchDown(3, true);
+    act(() => result.current.hold(false));
+    expect(result.current.layoutPins).toEqual([]);
+    up(3);
+    click();
+    expect(result.current.layoutPins).toEqual(['bumgore']);
+    expect(result.current.layoutPins).toEqual(result.current.pins);
+  });
+
+  it('a second finger does not end the press of the first one', () => {
+    const { hold, layout } = heldWithOnePin();
+    touchDown(2, true);
+    hold(false);
+    touchDown(3, false);
+    up(3);
+    click();
+    wait(5000);
+    expect(layout()).toEqual([]);
+    up(2);
+    click();
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('a primary press of another pointer type does not end a touch', () => {
+    const { hold, layout } = heldWithOnePin();
+    touchDown(2, true);
+    hold(false);
+    fireEvent.pointerDown(document.body, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    up(1);
+    click();
+    wait(5000);
+    expect(layout()).toEqual([]);
+    up(2);
     click();
     expect(layout()).toEqual(['bumgore']);
   });
