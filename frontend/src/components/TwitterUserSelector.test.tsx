@@ -72,4 +72,16 @@ describe('TwitterUserSelector pins (I4-3)', () => {
     expect(screen.getAllByRole('option')[0]!.textContent).toContain('@SSSJeffPu');
     expect(pin('@SSSJeffPu').getAttribute('aria-pressed')).toBe('true');
   });
+
+  it('reorders its own pins with Shift+arrow and marks pinned chips as draggable', () => {
+    window.localStorage.setItem(KEY, '["sssjeffpu","drnhj"]');
+    renderSelector();
+    const chip = (source: string) => document.querySelector<HTMLElement>(`[data-pin-source="${source}"] button`)!;
+    expect(chip('drnhj').getAttribute('title')).toBe('2차 그룹 · 끌어서 순서 변경 (Shift+←/→)');
+    chip('sssjeffpu').focus();
+    fireEvent.keyDown(chip('sssjeffpu'), { key: 'ArrowRight', shiftKey: true });
+    expect(chips().slice(0, 3)).toEqual(['전체', '고정됨@DrNHJ', '고정됨@SSSJeffPu']);
+    expect(window.localStorage.getItem(KEY)).toBe('["drnhj","sssjeffpu"]');
+    expect(window.localStorage.getItem(PIN_STORAGE_KEYS.telegram)).toBeNull();
+  });
 });

@@ -7,6 +7,9 @@ export const PIN_STORAGE_KEYS: Record<PinKind, string> = {
   twitter: 'tech_news_search.pinned.twitter',
 };
 
+/** End of a pinned chip's `title`. */
+export const PIN_REORDER_HINT = '끌어서 순서 변경 (Shift+←/→)';
+
 /** Guard against a runaway stored list, not a limit shown to the user. */
 export const MAX_STORED_PINS = 200;
 const MAX_PIN_CHARS = 100;
