@@ -153,6 +153,10 @@ def test_unit_word_dae_is_not_a_connector(question) -> None:
         "DRAM 현물가 ~€20 대 HBM 가격",
         "TC본더 최대30 대 SK하이닉스 공급",
         "TC본더 연50 대 SK하이닉스 공급",
+        "TC본더 ¥30 대 SK하이닉스 공급",
+        "TC본더 -30 대 SK하이닉스 공급",
+        "TC본더 최소30 대 SK하이닉스 공급",
+        "TC본더 각30 대 SK하이닉스 공급",
     ],
 )
 def test_quantity_before_dae_is_not_a_connector(question) -> None:
@@ -228,6 +232,22 @@ def test_joined_pair_stays_a_pair() -> None:
     ):
         d = detect_comparison(question)
         assert (d.reason, d.side_texts) == ("join_particle", texts)
+
+
+@pytest.mark.parametrize(
+    ("question", "sides", "shared"),
+    [
+        ("HBM 시장 삼성전자와 SK하이닉스 점유율 비교", ("삼성전자", "SK하이닉스"), "HBM 시장 점유율"),  # 쌍이 문장 가운데
+        ("TSMC와 협력하는 엔비디아와 AMD 물량 비교", ("엔비디아", "AMD"), "TSMC 협력하는 물량"),  # 첫 후보는 쌍이 아니다
+    ],
+)
+def test_joined_pair_inside_the_sentence(question, sides, shared) -> None:
+    d = detect_comparison(question)
+    assert (d.reason, d.sides, d.shared) == ("join_particle", sides, shared)
+
+
+def test_joined_pair_needs_an_entity_first() -> None:
+    assert detect_comparison("수급과 HBM4 가격 비교") == Detection(False, "not_detected")
 
 
 # 이음 조사 규칙은 사전 분류를 따지지 않는다. 기대값은 af720f7의 출력이다.
