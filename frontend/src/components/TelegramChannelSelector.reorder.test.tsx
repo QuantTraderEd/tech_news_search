@@ -165,6 +165,36 @@ describe('TelegramChannelSelector pin order (I4-3)', () => {
     expect(onChange).toHaveBeenCalledWith(['bumgore']);
   });
 
+  it('drops on the chip under the pointer at the release, not on the last one the pointer moved over', () => {
+    renderSelector(['bumgore', 'd_ticker', 'kkkontemp']);
+    const at: [number, number][] = [];
+    document.elementFromPoint = (x, y) => {
+      at.push([x, y]);
+      return under;
+    };
+    const releaseOver = (target: Element | null) => {
+      under = target; // the page scrolled under a still pointer
+      fireEvent.pointerUp(document.body, { clientX: 120, clientY: 10, pointerId: 1 });
+      expect(at.at(-1)).toEqual([120, 10]);
+    };
+
+    press('bumgore');
+    moveTo(chipOf('d_ticker'), 120, 10);
+    releaseOver(null);
+    expect(pinnedOrder()).toEqual(['bumgore', 'd_ticker', 'kkkontemp']);
+
+    press('bumgore');
+    moveTo(chipOf('d_ticker'), 120, 10);
+    releaseOver(chipOf('bumgore'));
+    expect(pinnedOrder()).toEqual(['bumgore', 'd_ticker', 'kkkontemp']);
+
+    press('bumgore');
+    moveTo(chipOf('d_ticker'), 120, 10);
+    releaseOver(chipOf('kkkontemp'));
+    expect(pinnedOrder()).toEqual(['d_ticker', 'kkkontemp', 'bumgore']);
+    expect(stored()).toBe('["d_ticker","kkkontemp","bumgore"]');
+  });
+
   it('a new press clears a drag whose release was missed', () => {
     const { onChange } = renderSelector(['bumgore', 'd_ticker']);
     press('bumgore');

@@ -49,8 +49,14 @@ interface DragState {
   over: string | null;
 }
 
-const SLOT_CLASS =
-  'inline-flex max-w-full shrink-0 rounded-full data-[drop=before]:shadow-[-3px_0_0_0_var(--color-amber-500)] data-[drop=after]:shadow-[3px_0_0_0_var(--color-amber-500)]';
+const SLOT_CLASS = 'inline-flex max-w-full shrink-0 rounded-full';
+
+/**
+ * Band on the side of the target slot where the chip will land. `::after` repeats it above the dragged chip (`z-10`),
+ * which may cover the slot's own. The slot itself stays below: its chip would hide the dragged one.
+ */
+const DROP_CLASS =
+  'relative data-[drop=before]:shadow-[-4px_0_0_0_var(--color-amber-500)] data-[drop=after]:shadow-[4px_0_0_0_var(--color-amber-500)] after:absolute after:inset-0 after:z-20 after:rounded-full after:[box-shadow:inherit]';
 
 function pinSourceAt(x: number, y: number): string | null {
   return document.elementFromPoint(x, y)?.closest('[data-pin-source]')?.getAttribute('data-pin-source') ?? null;
@@ -78,6 +84,11 @@ export function usePinReorder(visible: readonly string[], onMove: (source: strin
     let abandoned = false;
     let over: string | null = null;
 
+    const targetAt = (e: PointerEvent) => {
+      const hit = pinSourceAt(e.clientX, e.clientY);
+      // On the first move the dragged slot does not have `pointer-events: none` yet, so it can hit itself.
+      return hit === source ? null : hit;
+    };
     const onPointerMove = (e: PointerEvent) => {
       if (e.pointerId !== pointerId) return;
       if (e.buttons === 0) {
@@ -91,9 +102,7 @@ export function usePinReorder(visible: readonly string[], onMove: (source: strin
       const dy = e.clientY - startY;
       if (!dragged && Math.hypot(dx, dy) < PIN_DRAG_THRESHOLD_PX) return;
       dragged = true;
-      const hit = pinSourceAt(e.clientX, e.clientY);
-      // On the first move the dragged slot does not have `pointer-events: none` yet, so it can hit itself.
-      over = hit === source ? null : hit;
+      over = targetAt(e);
       setDrag({ source, dx, dy, over });
     };
     const abandon = () => {
@@ -113,7 +122,10 @@ export function usePinReorder(visible: readonly string[], onMove: (source: strin
       if (over !== null) onMove(source, over);
     };
     const onPointerUp = (e: PointerEvent) => {
-      if (e.pointerId === pointerId) release();
+      if (e.pointerId !== pointerId) return;
+      // The page may have scrolled under a still pointer since the last move.
+      if (dragged && !abandoned) over = targetAt(e);
+      release();
     };
     const onPointerCancel = (e: PointerEvent) => {
       if (e.pointerId !== pointerId) return;
@@ -176,6 +188,7 @@ export function usePinReorder(visible: readonly string[], onMove: (source: strin
       props.style = { transform: `translate(${drag.dx}px, ${drag.dy}px)` };
     }
     if (drag?.over === source) {
+      props.className += ` ${DROP_CLASS}`;
       props['data-drop'] = visible.indexOf(drag.source) < visible.indexOf(source) ? 'after' : 'before';
     }
     return props;
