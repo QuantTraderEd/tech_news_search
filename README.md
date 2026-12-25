@@ -439,7 +439,7 @@ Cloud Scheduler 작업 두 개가 정한 시각마다 운영 서비스의 `POST 
 | 작업 | 기본 일정 (한국 시간, 매일) |
 | --- | --- |
 | `tech-news-search-scheduler-trigger` | 01:40·08:40·12:40·20:40 (`40 1,8,12,20 * * *`) |
-| `tech-news-search-2nd-scheduler-trigger` | 08:00·19:00·22:00 (`0 8,19,22 * * *`) |
+| `tech-news-search-2nd-scheduler-trigger` | 08:00·14:00·19:00·22:00 (`0 8,14,19,22 * * *`) |
 
 ```bash
 scripts/scheduler_prod.sh status              # 작업 설정·상태·마지막 실행 (읽기만)
