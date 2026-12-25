@@ -231,6 +231,31 @@ def test_different_categories_leave_the_dictionary_rule_to_decide() -> None:
     assert detect_comparison("삼성전자와 HBM4 경쟁력 비교").reason == "join_particle"
 
 
+@pytest.mark.parametrize(
+    ("question", "side_texts"),
+    [
+        ("삼성전자와 하이닉스 비교해 주세요", ("삼성전자", "하이닉스")),
+        ("HBM4와 HBM3E 차이가 뭐야", ("HBM4", "HBM3E")),
+        ("CoWoS와 EMIB 차이가 뭔가요?", ("CoWoS", "EMIB")),
+        ("삼성전자 vs SK하이닉스 HBM4 비교해서 정리해줘", ("삼성전자 HBM4", "SK하이닉스 HBM4")),
+        ("엔비디아 AMD 매출 비교하고 정리해 줄래", ("엔비디아 매출", "AMD 매출")),
+        ("엔비디아 AMD 매출 비교한 표 부탁해", ("엔비디아 매출 표", "AMD 매출 표")),
+    ],
+)
+def test_request_phrasing_is_not_searched(question, side_texts) -> None:
+    assert detect_comparison(question).side_texts == side_texts
+
+
+def test_words_ending_like_a_particle_are_kept() -> None:
+    assert detect_comparison("삼성전자와 SK하이닉스 분석가 의견 차이").shared == "분석가 의견"
+
+
+def test_counter_dae_stays_in_the_shared_text() -> None:
+    d = detect_comparison("삼성전자 vs SK하이닉스 장비 몇 대 도입")  # 연결어가 아닌 `대`
+    assert (d.sides, d.shared) == (("삼성전자", "SK하이닉스"), "장비 몇 대 도입")
+    assert detect_comparison("삼성전자 대 SK하이닉스 장비 몇 대 도입").shared == "장비 몇 대 도입"
+
+
 def test_known_limit_two_word_dictionary_term() -> None:
     d = detect_comparison("삼성전자 vs Samsung Electronics HBM")  # 같은 회사인데 적용된다
     assert d.applied and d.sides == ("삼성전자", "Samsung")

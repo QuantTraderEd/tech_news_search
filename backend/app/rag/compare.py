@@ -50,6 +50,7 @@ _FILLERS = frozenset(
         "비교", "비교해", "비교해줘", "비교해주세요", "비교분석", "비교하면", "비교표", "차이", "차이점", "차이는", "차이를",
         "분석", "분석해줘", "정리", "정리해줘", "정리해", "알려줘", "알려주세요", "설명해줘", "해줘", "해주세요", "줘",
         "어때", "어떤가", "중", "누가", "어디가", "뭐가", "무엇이", "더", "각각", "간", "및",
+        "주세요", "줄래", "부탁해", "뭐야", "뭔가요", "비교해서", "비교하고", "비교한", "차이가",
     }
 )
 _FILLER_PARTICLES = ("를", "을", "은", "는", "만", "도")
@@ -184,7 +185,7 @@ def _finish(rule: str, sides: list[str], shared_tokens: list[str], dictionary: S
     kept: list[str] = []
     for token in shared_tokens:
         low = token.lower()
-        if _is_filler(token) or low in _CONNECTORS or low in seen:
+        if _is_filler(token) or low in seen:
             continue
         seen.add(low)
         kept.append(token)
