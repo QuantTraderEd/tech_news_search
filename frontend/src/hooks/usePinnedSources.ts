@@ -13,7 +13,10 @@ import { PIN_STORAGE_KEYS, movePin, parsePins, togglePin, type PinKind } from '.
 export interface PinnedSources {
   /** Current pins in pin order. Pin icons are drawn from this. */
   pins: string[];
-  /** Pins used for the chip row and list order. After `hold(true)` toggles wait until `hold(false)`; moves show at once. */
+  /**
+   * Pins used for the chip row and list order. After `hold(true)` toggles wait until `hold(false)`; moves show at once.
+   * A `hold(false)` while a pointer is down takes effect once that press is over.
+   */
   layoutPins: string[];
   toggle: (source: string) => void;
   /** Move `source` to `target`'s place and store the new order. Applies to `layoutPins` even while held. */
@@ -21,6 +24,9 @@ export interface PinnedSources {
   /** Pass to `MultiSelectDropdown`'s `onOpenChange`. */
   hold: (held: boolean) => void;
 }
+
+/** How long after `pointerup` a press counts as one without a `click` (a drag). A touch `click` comes in a later task. */
+const CLICK_WAIT_MS = 350;
 
 function readPins(kind: PinKind): string[] {
   try {
@@ -45,6 +51,10 @@ export function usePinnedSources(kind: PinKind): PinnedSources {
   const [heldPins, setHeldPins] = useState<string[] | null>(null);
   // Latest pins for the callbacks, so they stay stable and storage is written outside state updaters.
   const pinsRef = useRef(pins);
+  /** Ids of the pointers that are down anywhere on the page. */
+  const pressedRef = useRef(new Set<number>());
+  /** `hold(false)` came during a press and waits for the end of it. */
+  const releasePendingRef = useRef(false);
 
   const apply = useCallback((next: string[]) => {
     pinsRef.current = next;
@@ -59,6 +69,50 @@ export function usePinnedSources(kind: PinKind): PinnedSources {
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, [kind, apply]);
+
+  // A press outside the dropdown closes it before the press becomes a click. Laying the chips out again right then
+  // would put another chip under the pointer, so the click would be lost or select that one.
+  useEffect(() => {
+    const pressed = pressedRef.current;
+    let timer: number | undefined;
+    const release = () => {
+      window.clearTimeout(timer);
+      if (!releasePendingRef.current) return;
+      releasePendingRef.current = false;
+      setHeldPins(null);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      window.clearTimeout(timer);
+      pressed.add(event.pointerId);
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      pressed.delete(event.pointerId);
+      if (pressed.size > 0 || !releasePendingRef.current) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(release, CLICK_WAIT_MS);
+    };
+    const onPointerCancel = (event: PointerEvent) => {
+      pressed.delete(event.pointerId);
+      if (pressed.size === 0) release();
+    };
+    const onClick = () => {
+      if (pressed.size === 0) release();
+    };
+    // Capture: a handler that stops the event must not leave a pointer counted as down.
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerCancel, true);
+    // Not capture: the clicked chip must get the event first.
+    window.addEventListener('click', onClick);
+    return () => {
+      window.clearTimeout(timer);
+      pressed.clear();
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
+      window.removeEventListener('click', onClick);
+    };
+  }, []);
 
   const toggle = useCallback(
     (source: string) => {
@@ -81,6 +135,8 @@ export function usePinnedSources(kind: PinKind): PinnedSources {
   );
 
   const hold = useCallback((held: boolean) => {
+    releasePendingRef.current = !held && pressedRef.current.size > 0;
+    if (releasePendingRef.current) return;
     const current = pinsRef.current;
     setHeldPins((prev) => (held ? (prev ?? current) : null));
   }, []);

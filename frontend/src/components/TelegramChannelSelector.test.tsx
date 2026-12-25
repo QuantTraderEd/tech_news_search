@@ -112,4 +112,24 @@ describe('TelegramChannelSelector pins (I4-3)', () => {
     expect(optionLabels().slice(0, 2)).toEqual(['@d_ticker', '@aether']);
     expect(pin('@d_ticker').getAttribute('aria-pressed')).toBe('true');
   });
+
+  it('pressing a chip right after pinning selects that chip: the row moves only after the click', () => {
+    const { onChange } = renderSelector();
+    openDropdown();
+    fireEvent.click(pin('@bumgore'));
+    const chip = screen.getByRole('button', { name: /@valjuman/, pressed: false, description: '@valjuman' });
+
+    fireEvent.pointerDown(chip, { pointerId: 1, button: 0, isPrimary: true });
+    fireEvent.mouseDown(chip);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(chips()).toEqual(['전체', ...TOP8]);
+
+    fireEvent.pointerUp(chip, { pointerId: 1 });
+    fireEvent.mouseUp(chip);
+    expect(chips()).toEqual(['전체', ...TOP8]);
+    fireEvent.click(chip);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(['valjuman']);
+    expect(chips()).toEqual(['전체', '고정됨@bumgore', ...TOP8.slice(0, 7)]);
+  });
 });

@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, fireEvent, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { PIN_STORAGE_KEYS } from '../utils/pinnedSources';
@@ -170,5 +170,159 @@ describe('usePinnedSources', () => {
     expect(result.current.toggle).toBe(toggle);
     expect(result.current.move).toBe(move);
     expect(result.current.hold).toBe(hold);
+  });
+});
+
+describe('usePinnedSources: a press that closes the dropdown (I4-3)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    window.localStorage.clear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    window.localStorage.clear();
+  });
+
+  const down = (pointerId = 1) => fireEvent.pointerDown(document.body, { pointerId });
+  const up = (pointerId = 1) => fireEvent.pointerUp(document.body, { pointerId });
+  const cancel = (pointerId = 1) => fireEvent.pointerCancel(document.body, { pointerId });
+  const click = () => fireEvent.click(document.body);
+  const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+
+  /** Dropdown open, `bumgore` pinned in it: the layout is still empty. */
+  function heldWithOnePin() {
+    const rendered = renderHook(() => usePinnedSources('telegram'));
+    act(() => rendered.result.current.hold(true));
+    act(() => rendered.result.current.toggle('bumgore'));
+    const { result } = rendered;
+    return { ...rendered, hold: (held: boolean) => act(() => result.current.hold(held)), layout: () => result.current.layoutPins };
+  }
+
+  it('releases the layout after the click of that press, however long the press is', () => {
+    const { hold, layout } = heldWithOnePin();
+    down();
+    hold(false);
+    wait(5000);
+    expect(layout()).toEqual([]);
+    up();
+    expect(layout()).toEqual([]);
+    const during: string[][] = [];
+    const onClick = () => during.push(layout());
+    document.body.addEventListener('click', onClick);
+    click();
+    document.body.removeEventListener('click', onClick);
+    expect(during).toEqual([[]]);
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('releases the layout by itself when no click follows the release', () => {
+    const { hold, layout } = heldWithOnePin();
+    down();
+    hold(false);
+    up();
+    wait(100); // a touch click may come a moment after pointerup
+    expect(layout()).toEqual([]);
+    wait(250);
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('releases the layout at once on pointercancel', () => {
+    const { hold, layout } = heldWithOnePin();
+    down();
+    hold(false);
+    cancel();
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('a new press while the release waits puts it off until that press is over', () => {
+    const { hold, layout } = heldWithOnePin();
+    down();
+    hold(false);
+    up();
+    wait(300);
+    down();
+    wait(5000);
+    click(); // the late click of the first press
+    expect(layout()).toEqual([]);
+    up();
+    wait(300);
+    expect(layout()).toEqual([]);
+    click();
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('waits until every pointer is up', () => {
+    const { hold, layout } = heldWithOnePin();
+    down(1);
+    hold(false);
+    down(2);
+    up(2);
+    wait(5000);
+    expect(layout()).toEqual([]);
+    down(3);
+    cancel(3);
+    expect(layout()).toEqual([]);
+    up(1);
+    click();
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('hold(true) while the release waits keeps the layout held', () => {
+    const { hold, layout } = heldWithOnePin();
+    down();
+    hold(false);
+    up();
+    hold(true);
+    wait(5000);
+    click();
+    expect(layout()).toEqual([]);
+    hold(false);
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('releases at once when no pointer is down, also right after a press', () => {
+    const { hold, layout } = heldWithOnePin();
+    down();
+    up();
+    hold(false);
+    expect(layout()).toEqual(['bumgore']);
+  });
+
+  it('while the release waits, a move shows at once and toggles and other tabs still wait', () => {
+    window.localStorage.setItem(KEY, '["d_ticker","kkkontemp"]');
+    const { result } = renderHook(() => usePinnedSources('telegram'));
+    act(() => result.current.hold(true));
+    down();
+    act(() => result.current.hold(false));
+    act(() => result.current.toggle('bumgore'));
+    act(() => result.current.move('d_ticker', 'kkkontemp'));
+    expect(result.current.layoutPins).toEqual(['kkkontemp', 'd_ticker']);
+    act(() => {
+      window.localStorage.setItem(KEY, '["valjuman"]');
+      window.dispatchEvent(new StorageEvent('storage', { key: KEY }));
+    });
+    expect(result.current.layoutPins).toEqual(['kkkontemp', 'd_ticker']);
+    up();
+    wait(350);
+    expect(result.current.layoutPins).toEqual(['valjuman']);
+    expect(result.current.layoutPins).toBe(result.current.pins);
+  });
+
+  it('unmounting while the release waits leaves no timer and no window listener', () => {
+    const added = vi.spyOn(window, 'addEventListener');
+    const removed = vi.spyOn(window, 'removeEventListener');
+    const { hold, unmount } = heldWithOnePin();
+    down();
+    hold(false);
+    up();
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'click']) {
+      const call = added.mock.calls.find(([t]) => t === type);
+      expect(call, type).toBeDefined();
+      expect(removed).toHaveBeenCalledWith(...call!);
+    }
   });
 });
