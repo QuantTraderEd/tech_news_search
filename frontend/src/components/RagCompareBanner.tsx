@@ -15,11 +15,14 @@ function groupText(group: RagComparisonGroup): string {
   return group.key === 'joint' ? `${label} ${count}` : `${label} ${group.name} ${count}`;
 }
 
-/** Warning for a compared side with at most one document (null = enough, or not a side). */
+/**
+ * Warning for a compared side whose own search found at most one document (null = enough, or not a side).
+ * Not `ref_indices`: a found document may be listed under another group.
+ */
 function thinSideWarning(group: RagComparisonGroup): string | null {
-  if (group.key === 'joint' || group.ref_indices.length > 1) return null;
+  if (group.key === 'joint' || group.found > 1) return null;
   const side = `${comparisonGroupLabel(group)}(${group.name})`;
-  return group.ref_indices.length === 1 ? `${side} 근거가 1건뿐입니다.` : `${side} 근거 문서를 찾지 못했습니다.`;
+  return group.found === 1 ? `${side} 근거가 1건뿐입니다.` : `${side} 근거 문서를 찾지 못했습니다.`;
 }
 
 /** F1-2: what an "A vs B" answer compared and how many documents each side got. Draws nothing unless applied. */
