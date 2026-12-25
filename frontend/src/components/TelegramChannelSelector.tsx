@@ -1,8 +1,10 @@
 import { Radio } from 'lucide-react';
 import { useMemo } from 'react';
 
+import { usePinnedSources } from '../hooks/usePinnedSources';
 import type { TelegramChannelStat } from '../types/search';
 import { shortChannelLabel } from '../utils/format';
+import { orderByPins, pickQuickChips } from '../utils/pinnedSources';
 import { telegramHandle } from '../utils/sources';
 import { Chip } from './Chip';
 import { MultiSelectDropdown, type MultiSelectOption } from './MultiSelectDropdown';
@@ -29,9 +31,11 @@ export function TelegramChannelSelector({
     [channels],
   );
 
+  const { pins, layoutPins, toggle: togglePin, hold } = usePinnedSources('telegram');
+
   const options: MultiSelectOption[] = useMemo(
     () =>
-      sorted.map((c) => {
+      orderByPins(sorted, layoutPins).map((c) => {
         const short = shortChannelLabel(c.label);
         const handle = telegramHandle(c.label, c.source);
         return {
@@ -41,7 +45,7 @@ export function TelegramChannelSelector({
           count: c.count,
         };
       }),
-    [sorted],
+    [sorted, layoutPins],
   );
 
   const dropdown = (
@@ -51,6 +55,9 @@ export function TelegramChannelSelector({
       options={options}
       selected={selected}
       onChange={onChange}
+      pinned={pins}
+      onTogglePin={togglePin}
+      onOpenChange={hold}
       searchPlaceholder="채널명 또는 @채널 검색"
       emptyText={channels === null ? '채널 목록을 불러오는 중…' : '일치하는 채널이 없습니다.'}
     />
@@ -58,9 +65,7 @@ export function TelegramChannelSelector({
 
   if (variant === 'compact') return dropdown;
 
-  const quick = sorted.slice(0, quickCount);
-  const quickSet = new Set(quick.map((c) => c.source));
-  const extraSelected = sorted.filter((c) => selected.includes(c.source) && !quickSet.has(c.source));
+  const chips = pickQuickChips(sorted, layoutPins, selected, quickCount);
   const toggle = (source: string) =>
     onChange(selected.includes(source) ? selected.filter((s) => s !== source) : [...selected, source]);
 
@@ -70,11 +75,12 @@ export function TelegramChannelSelector({
       <Chip active={selected.length === 0} onClick={() => onChange([])} activeClassName="bg-sky-600 text-white ring-sky-600">
         전체
       </Chip>
-      {[...quick, ...extraSelected].map((c) => (
+      {chips.map((c) => (
         <Chip
           key={c.source}
           active={selected.includes(c.source)}
           onClick={() => toggle(c.source)}
+          pinned={layoutPins.includes(c.source)}
           count={c.count}
           activeClassName="bg-sky-600 text-white ring-sky-600"
           title={c.label}

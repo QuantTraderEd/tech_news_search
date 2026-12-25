@@ -1,7 +1,9 @@
 import { AtSign } from 'lucide-react';
 import { useMemo } from 'react';
 
+import { usePinnedSources } from '../hooks/usePinnedSources';
 import type { TwitterUserStat } from '../types/search';
+import { orderByPins, pickQuickChips } from '../utils/pinnedSources';
 import { twitterGroupLabel } from '../utils/sources';
 import { Chip } from './Chip';
 import { MultiSelectDropdown, type MultiSelectOption } from './MultiSelectDropdown';
@@ -19,15 +21,17 @@ export interface TwitterUserSelectorProps {
 export function TwitterUserSelector({ users, selected, onChange, variant = 'full', quickCount = 8 }: TwitterUserSelectorProps) {
   const sorted = useMemo(() => [...(users ?? [])].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)), [users]);
 
+  const { pins, layoutPins, toggle: togglePin, hold } = usePinnedSources('twitter');
+
   const options: MultiSelectOption[] = useMemo(
     () =>
-      sorted.map((u) => ({
+      orderByPins(sorted, layoutPins).map((u) => ({
         value: u.source,
         label: u.label.startsWith('@') ? u.label : `@${u.label}`,
         count: u.count,
         tag: twitterGroupLabel(u.group) ?? undefined,
       })),
-    [sorted],
+    [sorted, layoutPins],
   );
 
   const bulkActions = useMemo(
@@ -45,6 +49,9 @@ export function TwitterUserSelector({ users, selected, onChange, variant = 'full
       options={options}
       selected={selected}
       onChange={onChange}
+      pinned={pins}
+      onTogglePin={togglePin}
+      onOpenChange={hold}
       searchPlaceholder="@handle 검색 (예: SemiAnalysis)"
       bulkActions={bulkActions}
       emptyText={users === null ? '계정 목록을 불러오는 중…' : '일치하는 계정이 없습니다.'}
@@ -53,9 +60,7 @@ export function TwitterUserSelector({ users, selected, onChange, variant = 'full
 
   if (variant === 'compact') return dropdown;
 
-  const quick = sorted.slice(0, quickCount);
-  const quickSet = new Set(quick.map((u) => u.source));
-  const extraSelected = sorted.filter((u) => selected.includes(u.source) && !quickSet.has(u.source));
+  const chips = pickQuickChips(sorted, layoutPins, selected, quickCount);
   const toggle = (source: string) =>
     onChange(selected.includes(source) ? selected.filter((s) => s !== source) : [...selected, source]);
 
@@ -65,11 +70,12 @@ export function TwitterUserSelector({ users, selected, onChange, variant = 'full
       <Chip active={selected.length === 0} onClick={() => onChange([])} activeClassName="bg-slate-900 text-white ring-slate-900">
         전체
       </Chip>
-      {[...quick, ...extraSelected].map((u) => (
+      {chips.map((u) => (
         <Chip
           key={u.source}
           active={selected.includes(u.source)}
           onClick={() => toggle(u.source)}
+          pinned={layoutPins.includes(u.source)}
           count={u.count}
           activeClassName="bg-slate-900 text-white ring-slate-900"
           title={twitterGroupLabel(u.group) ?? undefined}
