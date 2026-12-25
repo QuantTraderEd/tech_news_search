@@ -40,8 +40,7 @@ JOINT_KEY = "joint"
 JOINT_NAME = "공통"
 GROUP_KEYS = ("A", "B", "C")
 
-_TOKEN_RE = re.compile(r"[^\s,·:;()\[\]{}<>「」『』\"'“”‘’?!]+")
-_LIST_SEPARATOR_RE = re.compile(r"\s*[,·]\s*")  # the whole text between two tokens of a list ("B, C")
+_SPLIT_RE = re.compile(r"[\s,·:;()\[\]{}<>「」『』\"'“”‘’?!]+")
 _CONNECTORS = frozenset({"vs", "vs.", "versus", "대"})
 # Comparison cue anywhere in the question (connector tokens are found separately).
 _CUE_RE = re.compile(r"비교|차이|(?<![A-Za-z])(?:vs\.?|versus)(?![A-Za-z])", re.IGNORECASE)
@@ -138,36 +137,22 @@ def _join_base(token: str, dictionary: SynonymDictionary) -> str | None:
     return None
 
 
-def _tokenize(text: str) -> tuple[list[str], set[int]]:
-    """Tokens of the question, and the positions of those that a list separator joins to the token before."""
-    tokens: list[str] = []
-    listed: set[int] = set()
-    end = 0
-    for match in _TOKEN_RE.finditer(text):
-        if _LIST_SEPARATOR_RE.fullmatch(text, end, match.start()):
-            listed.add(len(tokens))
-        tokens.append(match.group())
-        end = match.end()
-    return tokens, listed
+def _joined_sides(tokens: list[str], dictionary: SynonymDictionary) -> tuple[int, list[str]]:
+    """First run of adjacent sides joined by particles ("A와 B", "A와 B와 C"): its first position and the sides.
 
-
-def _joined_sides(tokens: list[str], listed: set[int], dictionary: SynonymDictionary) -> tuple[int, list[str]]:
-    """First run of adjacent sides: "A와 B", continued by particles or list separators ("A와 B와 C", "A와 B, C").
-
-    Returns the position of its first token and the sides. A dictionary term further on is the topic, not a side
-    ("SK하이닉스와 마이크론의 엔비디아 HBM 공급 비중").
+    Whatever follows a side without a join particle is the topic, even after a comma ("TSMC와 인텔, 2나노 수율").
     """
     for start, token in enumerate(tokens):
         first = _join_base(token, dictionary)
         if first is None:
             continue
         sides = [first]
-        for position in range(start + 1, len(tokens)):
-            side = strip_particle(tokens[position], dictionary)
+        for following in tokens[start + 1 :]:
+            side = strip_particle(following, dictionary)
             if not _entity_like(side, dictionary) or _is_filler(side) or _is_stopword(side):
                 break
             sides.append(side)
-            if _join_base(tokens[position], dictionary) != side and position + 1 not in listed:
+            if _join_base(following, dictionary) != side:
                 break
         if len(sides) > 1:
             return start, sides
@@ -217,7 +202,7 @@ def detect_comparison(question: str, *, dictionary: SynonymDictionary | None = N
     if dictionary is None:
         dictionary = DEFAULT_DICTIONARY
     text = (question or "").strip()
-    tokens, listed = _tokenize(text)
+    tokens = [tok for tok in _SPLIT_RE.split(text) if tok]
     # Rule 1: explicit connector tokens (vs / versus / 대); a connector is itself a cue.
     cuts = [
         i for i, tok in enumerate(tokens) if tok.lower() in _CONNECTORS and _is_connector_at(tokens, i, dictionary)
@@ -268,8 +253,8 @@ def detect_comparison(question: str, *, dictionary: SynonymDictionary | None = N
         # Stopwords first ("최근"), then the non-side tokens around the sides in reading order.
         return _finish("vs_connector", sides, [*shared, *prefix, *suffix_tokens], dictionary)
 
-    # Rule 2: "A와 B(의) ... 비교|차이", "A와 B와 C ..." or "A와 B, C ..." with entity-like sides.
-    start, joined = _joined_sides(tokens, listed, dictionary)
+    # Rule 2: "A와 B(의) ... 비교|차이" or "A와 B와 C ..." with entity-like sides.
+    start, joined = _joined_sides(tokens, dictionary)
     if len(joined) > COMPARE_MAX_SIDES:
         return Detection(False, "too_many_sides")
     if joined and not _mixes_categories(joined, dictionary):
