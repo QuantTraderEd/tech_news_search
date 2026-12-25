@@ -49,6 +49,19 @@ function matches(option: MultiSelectOption, needle: string): boolean {
 }
 
 /**
+ * One row per option. Options may share a `value`, so the key adds the option's position among them. It is counted
+ * over all options, not the search result, so a row keeps its key while the query changes.
+ */
+function toRows(options: MultiSelectOption[]): { key: string; option: MultiSelectOption }[] {
+  const seen = new Map<string, number>();
+  return options.map((option) => {
+    const nth = seen.get(option.value) ?? 0;
+    seen.set(option.value, nth + 1);
+    return { key: `${option.value}:${nth}`, option };
+  });
+}
+
+/**
  * Searchable multi-select dropdown with live filtering, per-option counts, bulk group toggles,
  * reset, outside-click / ESC close, and ↑/↓/Enter keyboard navigation.
  */
@@ -77,7 +90,8 @@ export function MultiSelectDropdown({
 
   const selectedSet = useMemo(() => new Set(selected), [selected]);
   const pinnedSet = useMemo(() => new Set(pinned), [pinned]);
-  const filtered = useMemo(() => options.filter((o) => matches(o, query.trim())), [options, query]);
+  const rows = useMemo(() => toRows(options), [options]);
+  const filtered = useMemo(() => rows.filter((row) => matches(row.option, query.trim())), [rows, query]);
 
   useEffect(() => {
     if (!open) return;
@@ -137,8 +151,8 @@ export function MultiSelectDropdown({
     } else if (event.key === 'Enter' && event.target === inputRef.current) {
       if (event.nativeEvent.isComposing) return;
       event.preventDefault();
-      const option = filtered[activeIndex];
-      if (option) toggle(option.value);
+      const row = filtered[activeIndex];
+      if (row) toggle(row.option.value);
     }
   };
 
@@ -229,12 +243,12 @@ export function MultiSelectDropdown({
 
           <ul ref={listRef} id={listId} role="listbox" aria-multiselectable="true" className="max-h-72 overflow-y-auto p-1.5">
             {filtered.length === 0 && <li className="px-3 py-6 text-center text-sm text-slate-400">{emptyText}</li>}
-            {filtered.map((option, index) => {
+            {filtered.map(({ key, option }, index) => {
               const checked = selectedSet.has(option.value);
               const isPinned = pinnedSet.has(option.value);
               return (
                 <li
-                  key={option.value}
+                  key={key}
                   role="option"
                   aria-selected={checked}
                   data-index={index}

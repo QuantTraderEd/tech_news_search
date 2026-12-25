@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { MultiSelectDropdown, type MultiSelectDropdownProps, type MultiSelectOption } from './MultiSelectDropdown';
 
@@ -66,5 +66,48 @@ describe('MultiSelectDropdown pin buttons (I4-3)', () => {
     fireEvent.click(screen.getByRole('button', { name: /채널 검색/ }));
     fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Escape' });
     expect(onOpenChange).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe('MultiSelectDropdown rows sharing a value (I4-3)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // `/stats` can list one X account twice (another group, or another spelling of its name).
+  const TWICE: MultiSelectOption[] = [
+    { value: 'wallstengine', label: '@wallstengine' },
+    { value: 'news2082680', label: '@news2082680', tag: '1차' },
+    { value: 'benbajarin', label: '@BenBajarin' },
+    { value: 'news2082680', label: '@news2082680', tag: '2차' },
+  ];
+  const rows = () => screen.queryAllByRole('option').map((o) => o.textContent);
+  const search = (query: string) => fireEvent.change(screen.getByRole('searchbox'), { target: { value: query } });
+
+  it('lists exactly the search result at every step, without duplicate key warnings', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const all = ['@wallstengine', '@news20826801차', '@BenBajarin', '@news20826802차'];
+    openDropdown({ options: TWICE });
+    expect(rows()).toEqual(all);
+    search('wall');
+    expect(rows()).toEqual(['@wallstengine']);
+    search('ben');
+    expect(rows()).toEqual(['@BenBajarin']);
+    search('news');
+    expect(rows()).toEqual(['@news20826801차', '@news20826802차']);
+    search('');
+    expect(rows()).toEqual(all);
+    expect(consoleError.mock.calls.filter((args) => args.join(' ').includes('same key'))).toEqual([]);
+  });
+
+  it('keeps the same row element when a search hides the other row of its value', () => {
+    openDropdown({
+      options: [
+        { value: 'arronwei3n', label: '@Arronwei3n', secondary: 'first' },
+        { value: 'arronwei3n', label: '@arronwei3n', secondary: 'second' },
+      ],
+    });
+    const second = screen.getAllByRole('option')[1];
+    search('second');
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('option')).toBe(second);
   });
 });
