@@ -156,10 +156,8 @@ function ReferenceCard({
           {reference.ref_index}
         </span>
         {groupLabel && (
-          <span
-            aria-label={`비교 묶음 ${groupLabel}`}
-            className="inline-flex h-6 min-w-6 items-center justify-center rounded-md bg-indigo-50 px-1.5 font-bold text-indigo-700 ring-1 ring-inset ring-indigo-200"
-          >
+          <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-md bg-indigo-50 px-1.5 font-bold text-indigo-700 ring-1 ring-inset ring-indigo-200">
+            <span className="sr-only">비교 묶음 </span>
             {groupLabel}
           </span>
         )}

@@ -314,8 +314,10 @@ describe('RagAnswerPanel — subject comparison (F1-2)', () => {
       { key: 'joint', name: '공통', query: question, ref_indices: [9, 10, 11, 12], found: 12 },
     ],
   };
+  /** The badge is found by its screen-reader text, which is real text (an aria-label on a plain span may be ignored). */
   const badge = (container: HTMLElement, cardId: string) =>
-    container.querySelector(`#${cardId} [aria-label^="비교 묶음"]`);
+    within(container.querySelector<HTMLElement>(`#${cardId}`)!).queryByText('비교 묶음', { selector: '.sr-only' })
+      ?.parentElement ?? null;
 
   it('marks each first-turn card with its group', () => {
     // [9] is cited, so its card is in the cited list and the others are not: the badge follows the number.
@@ -327,8 +329,12 @@ describe('RagAnswerPanel — subject comparison (F1-2)', () => {
       [9, '공통'],
     ] as const) {
       const el = badge(container, `rag-ref-t1-${n}`)!;
-      expect(el.textContent).toBe(label);
-      expect(el.getAttribute('aria-label')).toBe(`비교 묶음 ${label}`);
+      expect(el.textContent).toBe(`비교 묶음 ${label}`);
+      expect(el.querySelector('[aria-hidden]')).toBeNull();
+      expect(el.hasAttribute('aria-label')).toBe(false);
+      const visible = el.cloneNode(true) as HTMLElement;
+      visible.querySelector('.sr-only')!.remove();
+      expect(visible.textContent).toBe(label);
     }
     expect(screen.getByText('A 엔비디아 블랙웰 4건')).toBeTruthy();
     unmount();
@@ -338,7 +344,7 @@ describe('RagAnswerPanel — subject comparison (F1-2)', () => {
     for (const other of [undefined, null, skipped]) {
       const plain = renderPanel(session([turn('a', question, T12, { comparison: other })]));
       expect(plain.container.querySelectorAll('li[id^="rag-ref-t1-"]')).toHaveLength(12);
-      expect(plain.container.querySelector('[aria-label^="비교 묶음"]')).toBeNull();
+      expect(plain.container.textContent).not.toContain('비교 묶음');
       expect(screen.queryByText('비교 분석')).toBeNull();
       plain.unmount();
     }
