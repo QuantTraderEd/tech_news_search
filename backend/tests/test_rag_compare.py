@@ -166,13 +166,23 @@ def test_dae_between_two_names_is_a_connector() -> None:
         assert (d.reason, d.sides) == ("vs_connector", sides)
 
 
-# `A와 B와 C`: 조사 사슬은 join_particle, 쉼표 등으로 이어진 셋째 사전 낱말은 dictionary가 3자로 잡는다.
+# `A와 B와 C`와 `A와 B, C`: 조사 또는 쉼표·가운뎃점으로 바로 이어진 셋째 대상까지 잡는다.
 JOINED_THREE = [
     ("삼성전자와 SK하이닉스와 마이크론 HBM 비교", "join_particle", ("삼성전자", "SK하이닉스", "마이크론"), ("삼성전자 HBM", "SK하이닉스 HBM", "마이크론 HBM")),
-    ("삼성전자와 SK하이닉스, 마이크론 HBM 비교", "dictionary", ("삼성전자", "SK하이닉스", "마이크론"), ("삼성전자 HBM", "SK하이닉스 HBM", "마이크론 HBM")),
+    ("삼성전자와 SK하이닉스, 마이크론 HBM 비교", "join_particle", ("삼성전자", "SK하이닉스", "마이크론"), ("삼성전자 HBM", "SK하이닉스 HBM", "마이크론 HBM")),
     ("DRAM과 NAND와 HBM 가격 비교", "join_particle", ("DRAM", "NAND", "HBM"), ("DRAM 가격", "NAND 가격", "HBM 가격")),
     ("DDR4와 DDR5와 DDR6 가격 차이", "join_particle", ("DDR4", "DDR5", "DDR6"), ("DDR4 가격", "DDR5 가격", "DDR6 가격")),
     ("HBM3E랑 HBM4하고 HBM4E의 차이점 알려줘", "join_particle", ("HBM3E", "HBM4", "HBM4E"), ("HBM3E", "HBM4", "HBM4E")),
+    ("DDR4와 DDR5 · DDR6의 가격 차이", "join_particle", ("DDR4", "DDR5", "DDR6"), ("DDR4 가격", "DDR5 가격", "DDR6 가격")),
+    ("삼성전자와 CXMT,마이크론 DRAM 비교", "join_particle", ("삼성전자", "CXMT", "마이크론"), ("삼성전자 DRAM", "CXMT DRAM", "마이크론 DRAM")),
+]
+
+# 목록 구분 기호 없이 뒤따르는 같은 분류의 사전 낱말은 비교 주제다. 기대값은 af720f7의 출력이다.
+JOINED_PAIR_WITH_TOPIC_TERM = [
+    ("SK하이닉스와 마이크론의 엔비디아 HBM 공급 비중 차이", ("SK하이닉스", "마이크론"), ("SK하이닉스 엔비디아 HBM 공급 비중", "마이크론 엔비디아 HBM 공급 비중")),
+    ("엔비디아와 AMD의 TSMC 물량 비교", ("엔비디아", "AMD"), ("엔비디아 TSMC 물량", "AMD TSMC 물량")),
+    ("블랙웰과 루빈의 CoWoS 할당량 비교", ("블랙웰", "루빈"), ("블랙웰 CoWoS 할당량", "루빈 CoWoS 할당량")),
+    ("블랙웰과 루빈 추론 성능 비교", ("블랙웰", "루빈"), ("블랙웰 추론 성능", "루빈 추론 성능")),
 ]
 
 
@@ -187,22 +197,35 @@ def test_three_sides_joined_by_particles(question, rule, sides, side_texts) -> N
     [
         "DDR3와 DDR4와 DDR5와 DDR6 가격 차이",
         "삼성전자와 SK하이닉스와 마이크론과 인텔 실적 비교",
-        "삼성전자와 SK하이닉스, 마이크론, 인텔 실적 비교",  # 사전 규칙으로 넘어가 4개가 된다
+        "삼성전자와 SK하이닉스, 마이크론, 인텔 실적 비교",
         "삼성전자와 SK하이닉스와 마이크론, 인텔 실적 비교",
+        "삼성전자와 SK하이닉스, 마이크론과 인텔 실적 비교",
     ],
 )
 def test_four_joined_sides_are_too_many(question) -> None:
     assert detect_comparison(question) == Detection(False, "too_many_sides")
 
 
+def test_listed_third_side_of_the_same_group_is_the_same_side() -> None:
+    assert detect_comparison("엔비디아와 AMD, NVDA 실적 비교") == Detection(False, "same_side")
+
+
+@pytest.mark.parametrize(("question", "sides", "side_texts"), JOINED_PAIR_WITH_TOPIC_TERM)
+def test_topic_term_after_a_joined_pair_is_not_a_side(question, sides, side_texts) -> None:
+    d = detect_comparison(question)
+    assert (d.reason, d.sides, d.side_texts) == ("join_particle", sides, side_texts)
+
+
 def test_joined_pair_stays_a_pair() -> None:
-    # 둘째 대상 뒤의 조사 다음이 요청어·불용어이거나 개체 꼴이 아니면 셋째 대상이 아니다.
+    # 둘째 대상 뒤의 조사·쉼표 다음이 요청어·불용어이거나 개체 꼴이 아니면 셋째 대상이 아니다.
     for question, texts in (
         ("삼성전자와 SK하이닉스와 비교", ("삼성전자", "SK하이닉스")),
         ("삼성전자와 SK하이닉스와 최근 실적 비교", ("삼성전자 최근 실적", "SK하이닉스 최근 실적")),
         ("삼성전자와 SK하이닉스와 the HBM 비교", ("삼성전자 the HBM", "SK하이닉스 the HBM")),  # 영문 불용어
         ("삼성전자와 SK하이닉스랑 점유율 비교", ("삼성전자 점유율", "SK하이닉스 점유율")),
-        ("엔비디아와 AMD, NVDA 실적 비교", ("엔비디아 NVDA 실적", "AMD NVDA 실적")),  # 같은 그룹의 다른 표기는 셋째가 아니다
+        ("삼성전자와 SK하이닉스, 점유율 비교", ("삼성전자 점유율", "SK하이닉스 점유율")),
+        ("삼성전자와 SK하이닉스, the HBM 비교", ("삼성전자 the HBM", "SK하이닉스 the HBM")),
+        ("삼성전자와 SK하이닉스: 마이크론 대응 비교", ("삼성전자 마이크론 대응", "SK하이닉스 마이크론 대응")),  # 목록 기호가 아니다
     ):
         d = detect_comparison(question)
         assert (d.reason, d.side_texts) == ("join_particle", texts)
