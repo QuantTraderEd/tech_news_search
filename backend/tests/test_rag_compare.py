@@ -1,10 +1,20 @@
-"""F1-2 RAG subject comparison ("A vs B"): rule-based detection of comparison questions. No DB access, no Gemini call."""
+"""F1-2 RAG subject comparison ("A vs B"): detection, plan, merge, prompt and echo. No DB access, no Gemini call."""
 
 from __future__ import annotations
 
 import pytest
 
-from app.rag.compare import Detection, detect_comparison
+from app.rag.compare import (
+    COMPARE_RULES,
+    Detection,
+    ComparePlan,
+    merge_groups,
+    comparison_echo,
+    plan_comparison,
+    detect_comparison,
+    build_compare_user_prompt,
+)
+from app.rag.excerpt import EXCERPT_NOTE
 from app.search.synonyms import build_synonym_dictionary
 
 # (질문, 규칙, 대상, 대상별 검색 글). `대` 보정을 넣은 시제품의 출력 그대로다(2026-12-25, develop 5e9fe0f).
@@ -131,3 +141,95 @@ def test_dictionary_rule_uses_the_given_dictionary() -> None:
     d = detect_comparison(question, dictionary=custom)
     assert (d.reason, d.sides, d.side_texts) == ("dictionary", ("알파칩", "베타칩"), ("알파칩 매출", "베타칩 매출"))
     assert detect_comparison("알파칩 alphachip 매출 비교", dictionary=custom) == Detection(False, "not_detected")
+
+
+Q3 = "엔비디아 블랙웰 vs 구글 TPU 성능 비교"
+LISTS3 = [[1, 2, 3, 4, 5], [6, 7, 8, 9, 10], [1, 7, 11, 12, 13]]
+
+
+def test_merge_round_robin() -> None:
+    merged = merge_groups(LISTS3, 12)
+    assert merged.numbered == (
+        (1, 0, 1), (2, 0, 2), (3, 0, 3), (4, 0, 4),
+        (5, 1, 6), (6, 1, 8), (7, 1, 9), (8, 1, 10),
+        (9, 2, 7), (10, 2, 11), (11, 2, 12), (12, 2, 13),
+    )
+    assert [merged.ref_indices(g) for g in range(3)] == [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
+
+
+def test_merge_short_and_empty_lists() -> None:
+    merged = merge_groups([[1, 2, 3], [], [1, *range(4, 16)]], 12)  # 모자란 몫은 다른 묶음이 채운다
+    assert [len(merged.ref_indices(g)) for g in range(3)] == [3, 0, 9]
+    assert [number for number, _, _ in merged.numbered] == list(range(1, 13))
+    assert [doc_id for _, _, doc_id in merged.numbered] == list(range(1, 13))
+    assert merge_groups([[1, 2, 3], [], [1, 4, 5]], 12).numbered == ((1, 0, 1), (2, 0, 2), (3, 0, 3), (4, 2, 4), (5, 2, 5))
+    assert merge_groups([[1, 2], [1, 2]], 12).numbered == ((1, 0, 1), (2, 1, 2))  # 두 목록이 같아도 문서는 한 번
+    assert merge_groups([[], [], []], 12).numbered == ()
+
+
+def test_plan_comparison() -> None:
+    plan = plan_comparison(Q3, top_k=12, first_turn=True)
+    assert (plan.applied, plan.kind, plan.reason) == (True, "subject", "vs_connector")
+    assert [(g.key, g.name, g.query) for g in plan.groups] == [
+        ("A", "엔비디아 블랙웰", "엔비디아 블랙웰 성능"),
+        ("B", "구글 TPU", "구글 TPU 성능"),
+        ("joint", "공통", Q3),
+    ]
+    assert plan_comparison(Q3, top_k=12, first_turn=False) == ComparePlan(False, None, "followup_turn")
+    assert plan_comparison("HBM 수급 전망", top_k=12, first_turn=True) == ComparePlan(False, None, "no_cue")
+    assert plan_comparison(Q3, top_k=5, first_turn=True) == ComparePlan(False, None, "top_k_too_small")  # 묶음 3개
+    assert plan_comparison(Q3, top_k=6, first_turn=True).applied
+    three = "TSMC vs 삼성 vs 인텔 2나노급 공정 비교"
+    assert plan_comparison(three, top_k=7, first_turn=True).reason == "top_k_too_small"  # 묶음 4개
+    assert [g.key for g in plan_comparison(three, top_k=8, first_turn=True).groups] == ["A", "B", "C", "joint"]
+
+
+def test_compare_prompt_layout() -> None:
+    plan = plan_comparison(Q3, top_k=12, first_turn=True)
+    seen: list[tuple[int, str]] = []
+
+    def render(number, doc, matcher, head_extra):
+        seen.append((number, doc))
+        return f"[{number}] {doc}", number == 2  # 2번만 발췌
+
+    prompt = build_compare_user_prompt(
+        Q3, plan, [[(1, "d1"), (2, "d2")], [(3, "d3")], []], [["엔비디아"], ["구글"], ["TPU"]], 550, render
+    )
+    assert prompt == (
+        f"질문: {Q3}\n\n=== 비교 대상 ===\n"
+        "A: 엔비디아 블랙웰 관련 문서 [1]~[2]\n"
+        "B: 구글 TPU 관련 문서 [3]\n"
+        "공통: 질문 전체로 찾은 문서 없음\n\n"
+        "=== 참고 문서 목록 ===\n\n"
+        f"{EXCERPT_NOTE}\n\n"
+        "--- A: 엔비디아 블랙웰 관련 문서 ---\n\n[1] d1\n\n[2] d2\n\n"
+        "--- B: 구글 TPU 관련 문서 ---\n\n[3] d3\n\n"
+        "\n위 참고 문서만을 근거로 [번호]를 인용하여 비교 대상을 비교 분석해 주세요."
+    )
+    assert seen == [(1, "d1"), (2, "d2"), (3, "d3")]
+    full = build_compare_user_prompt(
+        Q3, plan, [[], [(1, "d1")], [(2, "d2"), (3, "d3")]], [[], [], []], 0, lambda n, doc, m, h: (f"[{n}] {doc}", False)
+    )
+    assert EXCERPT_NOTE not in full
+    assert "A: 엔비디아 블랙웰 관련 문서 없음\n" in full and "--- A:" not in full
+    assert "공통: 질문 전체로 찾은 문서 [2]~[3] (여러 대상을 함께 다룬 문서일 수 있음)\n" in full
+    assert "--- 공통: 질문 전체로 찾은 문서 ---\n\n[2] d2" in full
+
+
+def test_comparison_echo_and_rules() -> None:
+    plan = plan_comparison(Q3, top_k=12, first_turn=True)
+    assert comparison_echo(plan, merge_groups(LISTS3, 12), [5, 5, 5]) == {
+        "applied": True,
+        "kind": "subject",
+        "reason": "vs_connector",
+        "groups": [
+            {"key": "A", "name": "엔비디아 블랙웰", "query": "엔비디아 블랙웰 성능", "ref_indices": [1, 2, 3, 4], "found": 5},
+            {"key": "B", "name": "구글 TPU", "query": "구글 TPU 성능", "ref_indices": [5, 6, 7, 8], "found": 5},
+            {"key": "joint", "name": "공통", "query": Q3, "ref_indices": [9, 10, 11, 12], "found": 5},
+        ],
+    }
+    assert comparison_echo(ComparePlan(False, None, "no_cue"), None, ()) == {
+        "applied": False, "kind": None, "reason": "no_cue", "groups": [],
+    }
+    assert COMPARE_RULES.startswith("\n\n비교 분석 규칙:\n6. ") and len(COMPARE_RULES) == 314
+    assert "\n7. " in COMPARE_RULES and "\n8. " in COMPARE_RULES and "근거 없음" in COMPARE_RULES

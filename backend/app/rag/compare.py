@@ -4,19 +4,28 @@ A question such as "엔비디아 블랙웰 vs 구글 TPU 성능 비교" is detec
 token (vs / versus / 대), "A와 B … 비교", and two or three dictionary terms of one category next to a comparison word.
 Detection yields the compared sides and, per side, a search text made of the side plus the topic words shared by all
 sides. A question that does not qualify gets the reason instead, and is answered like any other question.
+
+An applied comparison is searched once per group: one group per side, then a joint group that uses the whole question.
+This module also holds that plan, the round-robin merge of the groups' result lists, the comparison prompt and the
+``comparison`` echo of the response.
 """
 
 from __future__ import annotations
 
 import re
+from typing import Any
 from dataclasses import dataclass
+from collections.abc import Sequence
 
+from app.rag.excerpt import EXCERPT_NOTE, KeywordMatcher
+from app.rag.followup import RenderBlock
 from app.rag.retriever import (
     _MONTH_RE,
     _QUARTER_EN_RE,
     _QUARTER_KO_RE,
     _KOREAN_STOPWORDS,
     _ENGLISH_STOPWORDS,
+    RetrievedDoc,
     strip_time_phrases,
     extract_rag_keywords,
 )
@@ -25,6 +34,11 @@ from app.search.synonyms import DEFAULT_DICTIONARY, SynonymDictionary
 COMPARE_MAX_SIDES = 3
 COMPARE_MAX_SIDE_TOKENS = 3
 COMPARE_MAX_SIDE_CHARS = 40
+
+KIND_SUBJECT = "subject"
+JOINT_KEY = "joint"
+JOINT_NAME = "공통"
+GROUP_KEYS = ("A", "B", "C")
 
 _SPLIT_RE = re.compile(r"[\s,·:;()\[\]{}<>「」『』\"'“”‘’?!]+")
 _CONNECTORS = frozenset({"vs", "vs.", "versus", "대"})
@@ -231,3 +245,144 @@ def detect_comparison(question: str, *, dictionary: SynonymDictionary | None = N
         return Detection(False, "too_many_sides")
     rest = [tok for position, tok in enumerate(stripped) if position not in positions]
     return _finish("dictionary", [stripped[position] for position in positions], rest, dictionary)
+
+
+# Appended to the system instruction of an applied comparison; the numbering continues the base rules (1-5).
+COMPARE_RULES = """
+
+비교 분석 규칙:
+6. 이 요청은 비교 분석입니다. '비교 대상'의 대상들을 같은 항목으로 나란히 비교하세요. 핵심 차이를 표(| 항목 | 대상별 열 |)로 먼저 정리한 뒤 공통점, 차이점, 시사점을 쓰세요.
+7. 참고 문서는 비교 대상별 묶음과 '공통' 묶음으로 나뉘어 있지만 한 문서가 여러 대상을 다룰 수 있습니다. 묶음과 관계없이 문서 내용이 뒷받침하는 대상의 근거로 인용하세요.
+8. 한쪽 대상의 근거가 부족하면 그 사실을 분명히 적고 표의 해당 칸은 '근거 없음'으로 두세요. 발행 시점이 다른 수치를 비교할 때는 각 수치의 날짜를 함께 적으세요."""
+
+
+@dataclass(frozen=True)
+class CompareInput:
+    """The request's ``compare`` object; it has no fields yet, its presence turns the detection on."""
+
+
+@dataclass(frozen=True)
+class CompareGroup:
+    key: str  # one of GROUP_KEYS, or JOINT_KEY
+    name: str
+    query: str  # search text of the group
+
+
+@dataclass(frozen=True)
+class ComparePlan:
+    applied: bool
+    kind: str | None
+    reason: str  # the detection rule that fired, or why the comparison is not applied
+    groups: tuple[CompareGroup, ...] = ()  # sides in question order, then the joint group
+
+
+@dataclass(frozen=True)
+class MergedGroups:
+    numbered: tuple[tuple[int, int, int], ...]  # (ref_index, group index, contents.id), ascending ref_index
+
+    def ref_indices(self, group: int) -> list[int]:
+        return [number for number, owner, _ in self.numbered if owner == group]
+
+
+def plan_comparison(
+    question: str, *, top_k: int, first_turn: bool, dictionary: SynonymDictionary | None = None
+) -> ComparePlan:
+    """Search groups of a comparison question, or the reason why it is answered like any other question."""
+    if not first_turn:
+        return ComparePlan(False, None, "followup_turn")
+    detection = detect_comparison(question, dictionary=dictionary)
+    if not detection.applied:
+        return ComparePlan(False, None, detection.reason)
+    groups = [
+        CompareGroup(key, name, query)
+        for key, name, query in zip(GROUP_KEYS, detection.sides, detection.side_texts, strict=False)
+    ]
+    groups.append(CompareGroup(JOINT_KEY, JOINT_NAME, question))
+    if top_k < 2 * len(groups):
+        return ComparePlan(False, None, "top_k_too_small")
+    return ComparePlan(True, KIND_SUBJECT, detection.reason, tuple(groups))
+
+
+def merge_groups(group_ids: Sequence[Sequence[int]], top_k: int) -> MergedGroups:
+    """Pick up to ``top_k`` unique ids by taking the next unused id of each group in turn (A, B, joint, A, ...).
+
+    A document belongs to the group that picked it first. A group that runs out leaves its share to the others.
+    Numbers run 1..K without gaps, group by group.
+    """
+    cursors = [0] * len(group_ids)
+    chosen: set[int] = set()
+    picked: list[list[int]] = [[] for _ in group_ids]
+    progressed = True
+    while len(chosen) < top_k and progressed:
+        progressed = False
+        for group, ids in enumerate(group_ids):
+            if len(chosen) >= top_k:
+                break
+            while cursors[group] < len(ids) and ids[cursors[group]] in chosen:
+                cursors[group] += 1
+            if cursors[group] < len(ids):
+                doc_id = ids[cursors[group]]
+                chosen.add(doc_id)
+                picked[group].append(doc_id)
+                cursors[group] += 1
+                progressed = True
+    owners = [(group, doc_id) for group, ids in enumerate(picked) for doc_id in ids]
+    return MergedGroups(tuple((number, group, doc_id) for number, (group, doc_id) in enumerate(owners, start=1)))
+
+
+def _span(numbers: Sequence[int]) -> str:
+    return f"[{numbers[0]}]" if len(numbers) == 1 else f"[{numbers[0]}]~[{numbers[-1]}]"
+
+
+def build_compare_user_prompt(
+    question: str,
+    plan: ComparePlan,
+    grouped_docs: Sequence[Sequence[tuple[int, RetrievedDoc]]],
+    keywords_by_group: Sequence[Sequence[str]],
+    head_extra: int,
+    render_block: RenderBlock,
+) -> str:
+    """User prompt of an applied comparison: what is compared, then the numbered documents group by group.
+
+    ``grouped_docs`` and ``keywords_by_group`` follow ``plan.groups``; excerpts focus on the keywords of their group.
+    """
+    head = [f"질문: {question}", "", "=== 비교 대상 ==="]
+    doc_blocks: list[str] = []
+    any_excerpted = False
+    for group, docs, keywords in zip(plan.groups, grouped_docs, keywords_by_group, strict=True):
+        joint = group.key == JOINT_KEY
+        label = f"{group.name}: 질문 전체로 찾은 문서" if joint else f"{group.key}: {group.name} 관련 문서"
+        if not docs:
+            head.append(f"{label} 없음")
+            continue
+        note = " (여러 대상을 함께 다룬 문서일 수 있음)" if joint else ""
+        head.append(f"{label} {_span([number for number, _ in docs])}{note}")
+        doc_blocks.append(f"--- {label} ---")
+        matcher = KeywordMatcher.from_keywords(keywords)
+        for number, doc in docs:
+            block, excerpted = render_block(number, doc, matcher, head_extra)
+            any_excerpted = any_excerpted or excerpted
+            doc_blocks.append(block)
+    blocks = ["\n".join(head), "=== 참고 문서 목록 ==="]
+    if any_excerpted:
+        blocks.append(EXCERPT_NOTE)
+    blocks.extend(doc_blocks)
+    blocks.append("\n위 참고 문서만을 근거로 [번호]를 인용하여 비교 대상을 비교 분석해 주세요.")
+    return "\n\n".join(blocks)
+
+
+def comparison_echo(plan: ComparePlan, merged: MergedGroups | None, found: Sequence[int]) -> dict[str, Any]:
+    """The response's ``comparison`` object; ``found`` is the number of documents each group's search returned."""
+    groups: list[dict[str, Any]] = []
+    if plan.applied and merged is not None:
+        groups = [
+            {
+                "key": group.key,
+                "name": group.name,
+                "query": group.query,
+                "ref_indices": merged.ref_indices(index),
+                "found": count,
+            }
+            for index, (group, count) in enumerate(zip(plan.groups, found, strict=True))
+        ]
+    return {"applied": plan.applied, "kind": plan.kind, "reason": plan.reason, "groups": groups}
