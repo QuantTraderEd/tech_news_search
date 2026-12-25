@@ -178,6 +178,7 @@ JOINED_THREE = [
     ("DRAM과 NAND와 HBM 가격 비교", "join_particle", ("DRAM", "NAND", "HBM"), ("DRAM 가격", "NAND 가격", "HBM 가격")),
     ("DDR4와 DDR5와 DDR6 가격 차이", "join_particle", ("DDR4", "DDR5", "DDR6"), ("DDR4 가격", "DDR5 가격", "DDR6 가격")),
     ("HBM3E랑 HBM4하고 HBM4E의 차이점 알려줘", "join_particle", ("HBM3E", "HBM4", "HBM4E"), ("HBM3E", "HBM4", "HBM4E")),
+    ("챗GPT와 클로드와 딥시크 비교", "join_particle", ("챗GPT", "클로드", "딥시크"), ("챗GPT", "클로드", "딥시크")),  # 사전 분류가 섞인 셋
 ]
 
 # 둘째 대상에 이음 조사가 없으면 뒤따르는 낱말은 비교 주제다. 기대값은 af720f7의 출력이다.
@@ -229,28 +230,30 @@ def test_joined_pair_stays_a_pair() -> None:
         assert (d.reason, d.side_texts) == ("join_particle", texts)
 
 
-@pytest.mark.parametrize(
-    ("question", "terms"),
-    [
-        ("삼성전자와 HBM 경쟁력 비교", ("삼성전자", "HBM")),
-        ("엔비디아와 블랙웰 매출 차이", ("엔비디아", "블랙웰")),
-        ("오픈AI와 챗GPT 매출 비교", ("오픈AI", "챗GPT")),
-    ],
-)
-def test_joined_terms_of_different_categories_are_not_compared(question, terms) -> None:
-    first, second = (DEFAULT_DICTIONARY.entity_for(term) for term in terms)
+# 이음 조사 규칙은 사전 분류를 따지지 않는다. 기대값은 af720f7의 출력이다.
+JOINED_ACROSS_CATEGORIES = [
+    ("챗GPT와 딥시크 성능 비교", ("챗GPT", "딥시크"), ("챗GPT 성능", "딥시크 성능")),
+    ("클로드와 딥시크 코딩 성능 비교", ("클로드", "딥시크"), ("클로드 코딩 성능", "딥시크 코딩 성능")),
+    ("퍼플렉시티와 챗GPT 검색 차이", ("퍼플렉시티", "챗GPT"), ("퍼플렉시티 검색", "챗GPT 검색")),
+    ("오픈AI와 제미나이 점유율 비교", ("오픈AI", "제미나이"), ("오픈AI 점유율", "제미나이 점유율")),
+    ("클로드와 오픈AI 기업 고객 비교", ("클로드", "오픈AI"), ("클로드 기업 고객", "오픈AI 기업 고객")),
+    ("네오클라우드와 코어위브 조달 금리 차이", ("네오클라우드", "코어위브"), ("네오클라우드 조달 금리", "코어위브 조달 금리")),
+    ("하이퍼스케일러와 코어위브 설비투자 비교", ("하이퍼스케일러", "코어위브"), ("하이퍼스케일러 설비투자", "코어위브 설비투자")),
+    ("엔비디아와 트레이니엄 가성비 비교", ("엔비디아", "트레이니엄"), ("엔비디아 가성비", "트레이니엄 가성비")),
+    # 알려진 한계: 회사와 기술이라 견줄 수 없는 짝인데도 적용된다.
+    ("삼성전자와 HBM 경쟁력 비교", ("삼성전자", "HBM"), ("삼성전자 경쟁력", "HBM 경쟁력")),
+]
+
+
+@pytest.mark.parametrize(("question", "sides", "side_texts"), JOINED_ACROSS_CATEGORIES)
+def test_joined_terms_of_different_categories_are_compared(question, sides, side_texts) -> None:
+    first, second = (DEFAULT_DICTIONARY.entity_for(side) for side in sides)
     assert first is not None and second is not None and first[1] != second[1]
-    assert detect_comparison(question) == Detection(False, "not_detected")
+    d = detect_comparison(question)
+    assert (d.applied, d.reason, d.sides, d.side_texts) == (True, "join_particle", sides, side_texts)
 
 
-def test_different_categories_leave_the_dictionary_rule_to_decide() -> None:
-    for question, texts in (
-        ("HBM과 삼성전자 SK하이닉스 경쟁력 비교", ("삼성전자 HBM 경쟁력", "SK하이닉스 HBM 경쟁력")),
-        ("삼성전자와 SK하이닉스와 HBM 경쟁력 비교", ("삼성전자 HBM 경쟁력", "SK하이닉스 HBM 경쟁력")),  # 셋째만 종류가 다르다
-    ):
-        d = detect_comparison(question)
-        assert (d.reason, d.sides, d.side_texts) == ("dictionary", ("삼성전자", "SK하이닉스"), texts)
-    # 한쪽이라도 사전에 없으면 종류를 모르므로 그대로 비교한다(HBM4는 사전에 없다).
+def test_joined_terms_missing_from_the_dictionary_are_compared() -> None:
     assert detect_comparison("삼성전자와 CXMT 경쟁력 비교").reason == "join_particle"
     assert detect_comparison("삼성전자와 HBM4 경쟁력 비교").reason == "join_particle"
 

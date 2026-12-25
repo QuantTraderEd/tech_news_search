@@ -159,12 +159,6 @@ def _joined_sides(tokens: list[str], dictionary: SynonymDictionary) -> tuple[int
     return 0, []
 
 
-def _mixes_categories(sides: list[str], dictionary: SynonymDictionary) -> bool:
-    """True when the dictionary terms among the sides belong to different categories ("삼성전자와 HBM")."""
-    entities = [dictionary.entity_for(side) for side in sides]
-    return len({entity[1] for entity in entities if entity is not None}) > 1
-
-
 def _finish(rule: str, sides: list[str], shared_tokens: list[str], dictionary: SynonymDictionary) -> Detection:
     """Checks common to all rules, then the shared text and the search text of each side."""
     sides = [side.strip() for side in sides]
@@ -257,7 +251,7 @@ def detect_comparison(question: str, *, dictionary: SynonymDictionary | None = N
     start, joined = _joined_sides(tokens, dictionary)
     if len(joined) > COMPARE_MAX_SIDES:
         return Detection(False, "too_many_sides")
-    if joined and not _mixes_categories(joined, dictionary):
+    if joined:
         outside = [tok for i, tok in enumerate(tokens) if not start <= i < start + len(joined)]
         return _finish("join_particle", joined, [strip_particle(tok, dictionary) for tok in outside], dictionary)
 
