@@ -31,7 +31,7 @@ import type {
   SyncRequest,
   SyncResponse,
 } from '../types/search';
-import { parseConversationEcho, parseRagStreamEvent, parseSuggestionList, readSseStream } from './sse';
+import { parseComparisonEcho, parseConversationEcho, parseRagStreamEvent, parseSuggestionList, readSseStream } from './sse';
 
 export const API_PREFIX = '/api/v1';
 
@@ -355,6 +355,8 @@ export async function streamRagAnswer(
     };
     const conversation = parseConversationEcho(json.conversation);
     if (conversation) result.references.conversation = conversation;
+    const comparison = parseComparisonEcho(json.comparison);
+    if (comparison) result.references.comparison = comparison;
     handlers.onReferences?.(result.references);
     result.answer = json.answer;
     handlers.onDelta?.({ text: json.answer }, result.answer);
