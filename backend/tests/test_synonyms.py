@@ -20,6 +20,7 @@ from app.rag.retriever import HybridRetriever, extract_rag_keywords
 from app.search.synonyms import (
     SYNONYMS_PATH,
     SYNONYM_GROUPS,
+    VALID_CATEGORIES,
     DEFAULT_DICTIONARY,
     ParsedQuery,
     SynonymDictionary,
@@ -383,3 +384,31 @@ def test_rag_keywords_keep_cashtag_and_fts_candidates_use_it(tmp_path: Path) -> 
             ).fetchall()
         }
     assert sources == {"semianalysis_", "zdnet", "thelec"}
+
+
+# ---------------------------------------------------------------------------
+# Group/category lookup (F1-2)
+# ---------------------------------------------------------------------------
+
+
+def test_entity_for_resolves_terms_aliases_and_tickers() -> None:
+    d = DEFAULT_DICTIONARY
+    samsung = d.entity_for("삼성전자")
+    assert samsung is not None and samsung[1] == "company"
+    assert d.entity_for("Samsung Electronics") == samsung == d.entity_for("  samsung electronics ")
+    assert d.entity_for("삼성") not in (None, samsung)  # 다른 그룹
+    assert d.entity_for("$NVDA") == d.entity_for("NVDA") == d.entity_for("엔비디아")
+    assert d.entity_for("엔쓰로픽") == d.entity_for("ANT") == d.entity_for("앤스로픽")  # 입력 별칭
+    assert d.entity_for("DRAM")[1] == "technology"
+    assert d.entity_for("$MU") is not None and d.entity_for("MU") is None  # 사전에는 `$MU`만 있다
+    assert d.entity_for("없는낱말") is None and d.entity_for("") is None
+
+
+def test_entities_cover_every_term_and_alias() -> None:
+    d = DEFAULT_DICTIONARY
+    assert set(d.entities) == set(d.lookup) | set(d.aliases)
+    for key, (index, category) in d.entities.items():
+        assert category in VALID_CATEGORIES
+        assert d.groups[index] == (d.lookup.get(key) or d.aliases[key][1])
+    # 기존 조회는 그대로다
+    assert d.group_for("$NVDA") == d.group_for("엔비디아") and d.alias_for("ANT") is not None

@@ -108,6 +108,8 @@ class SynonymDictionary:
     exclusions: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     # Lower-cased input alias -> (cashtag term to search instead, or None to search the typed word; its group).
     aliases: Mapping[str, tuple[str | None, tuple[str, ...]]] = field(default_factory=dict)
+    # Lower-cased term or input alias -> (index of its group in ``groups``, the group's category).
+    entities: Mapping[str, tuple[int, str]] = field(default_factory=dict)
 
     def group_for(self, token: str) -> tuple[str, ...] | None:
         """Return the synonym group for a query token, resolving ``$X`` to the group of bare ``X``."""
@@ -124,6 +126,14 @@ class SynonymDictionary:
             return None
         rewrite, group = entry
         return (rewrite if rewrite is not None else token.strip()), group
+
+    def entity_for(self, token: str) -> tuple[int, str] | None:
+        """(group index, category) of a term or input alias, resolving ``$X`` like :meth:`group_for`."""
+        key = token.strip().lower()
+        entity = self.entities.get(key)
+        if entity is None and _QUERY_TICKER_RE.fullmatch(key):
+            entity = self.entities.get(key[1:])
+        return entity
 
     def is_whole_word(self, term: str) -> bool:
         """True when ``term`` is a dictionary term that must match as a whole word (case-insensitive)."""
@@ -328,12 +338,15 @@ def build_synonym_dictionary(data: Any, *, source: str = "<synonyms>") -> Synony
         aliases[alias] = (rewrite, groups[index])
 
     lookup = {key: groups[index] for key, (index, _term) in owner.items()}
+    entities = {key: (index, raw_groups[index]["category"]) for key, (index, _term) in owner.items()}
+    entities.update((alias, (index, raw_groups[index]["category"])) for index, alias, _rewrite in raw_aliases)
     return SynonymDictionary(
         groups=tuple(groups),
         lookup=lookup,
         whole_word=frozenset(whole_word),
         exclusions=exclusions,
         aliases=aliases,
+        entities=entities,
     )
 
 
