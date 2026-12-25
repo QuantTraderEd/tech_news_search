@@ -61,13 +61,14 @@ export function extractCitedIndices(text: string, maxIndex: number, allowed?: Re
 
 /**
  * Alternatives: bold (`**` / `__`), code, citation, line-break tag, emphasis. Emphasis is deliberately narrow so
- * that multiplication signs (`256*256*2`, `2 * 3`) and footnote asterisks (`10억 달러*`) stay literal.
+ * that multiplication signs (`256*256*2`, `2 * 3`), footnote asterisks (`10억 달러*`) and escaped ones (`\*`)
+ * stay literal.
  * No lookbehind: browsers without it (Safari < 16.4) would reject the whole bundle as a syntax error, so
  * `parseInline` checks the character before an opening `*` itself.
  */
 const INLINE_RE =
-  /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]|(<[bB][rR](?: ?\/)?>)|\*(?!\s)([^*\n]*[^*\s])\*(?![A-Za-z0-9*])/g;
-const EM_BLOCKING_PREV_RE = /[A-Za-z0-9*]/;
+  /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]|(<[bB][rR](?: ?\/)?>)|\*(?!\s)([^*\n]*[^*\s\\])\*(?![A-Za-z0-9*])/g;
+const EM_BLOCKING_PREV_RE = /[A-Za-z0-9*\\]/;
 
 export function parseInline(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];

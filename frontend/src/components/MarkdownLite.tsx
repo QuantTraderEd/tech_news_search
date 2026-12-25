@@ -111,7 +111,8 @@ function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLite
         <p key={key} className="my-2 leading-7 text-slate-700">
           {block.lines.map((line, i) => (
             <Fragment key={i}>
-              {i > 0 && <br />}
+              {/* A line that already ends with <br> must not break twice. */}
+              {i > 0 && block.lines[i - 1]?.at(-1)?.type !== 'br' && <br />}
               {renderInline(line, ctx, `${key}-${i}`)}
             </Fragment>
           ))}

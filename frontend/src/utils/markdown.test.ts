@@ -143,7 +143,7 @@ describe('parseInline', () => {
       ]);
     });
 
-    it.each(['256*256*2', '2 * 3 * 4', 'a*b*c', '매출 10억 달러* (추정)', '*닫히지 않음', '*a *', '*a*b'])(
+    it.each(['256*256*2', '2 * 3 * 4', 'a*b*c', '매출 10억 달러* (추정)', '*닫히지 않음', '*a *', '*a*b', '*a*1', '5*a*', '* a*'])(
       'leaves %s as plain text',
       (source) => {
         expect(parseInline(source)).toEqual(txt(source));
@@ -171,6 +171,17 @@ describe('parseInline', () => {
 
     it.each(['**a*', '*a**'])('leaves the unbalanced %s as plain text', (source) => {
       expect(parseInline(source)).toEqual(txt(source));
+    });
+
+    it.each(['가\\*나\\*', '\\*글*', '*글\\*'])('leaves the backslash-escaped %s as plain text', (source) => {
+      expect(parseInline(source)).toEqual(txt(source));
+    });
+
+    it('still finds emphasis after an escaped asterisk', () => {
+      expect(parseInline('\\*a* *b*')).toEqual([
+        { type: 'text', text: '\\*a* ' },
+        { type: 'em', children: txt('b') },
+      ]);
     });
 
     it('does not change **bold**', () => {

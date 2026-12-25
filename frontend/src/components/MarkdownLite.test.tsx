@@ -112,6 +112,16 @@ describe('MarkdownLite — line breaks and emphasis', () => {
     expect(cell?.textContent).toBe('- 50~60% 3- 더 낮음');
   });
 
+  it.each([
+    ['가\n나', 1],
+    ['가<br>\n나', 1],
+    ['가<br><br>\n나', 2],
+  ])('does not double the line break when a paragraph line ends with <br>: %j', (text, count) => {
+    const { container } = render(<MarkdownLite text={text} refCount={0} />);
+    expect(container.querySelectorAll('p')).toHaveLength(1);
+    expect(container.querySelectorAll('p br')).toHaveLength(count);
+  });
+
   it('renders *text* as <em> without the asterisks', () => {
     const { container } = render(<MarkdownLite text="수치는 *근거 없음*" refCount={0} />);
     expect(container.querySelector('em')?.textContent).toBe('근거 없음');
