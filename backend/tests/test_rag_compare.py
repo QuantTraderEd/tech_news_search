@@ -28,7 +28,7 @@ from app.rag.service import _NO_DOCS_MESSAGE, _SYSTEM_INSTRUCTION, RagService
 from app.rag.embedder import GeminiEmbedder
 from app.rag.followup import ConversationInput
 from app.rag.retriever import EMBED_QUESTION, RetrievedDoc, HybridRetriever
-from app.search.synonyms import build_synonym_dictionary
+from app.search.synonyms import DEFAULT_DICTIONARY, build_synonym_dictionary
 from tests.test_rag_followup import TURN1, LEDGER, DEVELOP_LOG_RE, _conv, _events, _service, _strip_elapsed
 from app.cli.usage_digest_cli import parse_question_text
 
@@ -203,6 +203,32 @@ def test_joined_pair_stays_a_pair() -> None:
     ):
         d = detect_comparison(question)
         assert (d.reason, d.side_texts) == ("join_particle", texts)
+
+
+@pytest.mark.parametrize(
+    ("question", "terms"),
+    [
+        ("삼성전자와 HBM 경쟁력 비교", ("삼성전자", "HBM")),
+        ("엔비디아와 블랙웰 매출 차이", ("엔비디아", "블랙웰")),
+        ("오픈AI와 챗GPT 매출 비교", ("오픈AI", "챗GPT")),
+    ],
+)
+def test_joined_terms_of_different_categories_are_not_compared(question, terms) -> None:
+    first, second = (DEFAULT_DICTIONARY.entity_for(term) for term in terms)
+    assert first is not None and second is not None and first[1] != second[1]
+    assert detect_comparison(question) == Detection(False, "not_detected")
+
+
+def test_different_categories_leave_the_dictionary_rule_to_decide() -> None:
+    for question, texts in (
+        ("HBM과 삼성전자 SK하이닉스 경쟁력 비교", ("삼성전자 HBM 경쟁력", "SK하이닉스 HBM 경쟁력")),
+        ("삼성전자와 SK하이닉스와 HBM 경쟁력 비교", ("삼성전자 HBM 경쟁력", "SK하이닉스 HBM 경쟁력")),  # 셋째만 종류가 다르다
+    ):
+        d = detect_comparison(question)
+        assert (d.reason, d.sides, d.side_texts) == ("dictionary", ("삼성전자", "SK하이닉스"), texts)
+    # 한쪽이라도 사전에 없으면 종류를 모르므로 그대로 비교한다(HBM4는 사전에 없다).
+    assert detect_comparison("삼성전자와 CXMT 경쟁력 비교").reason == "join_particle"
+    assert detect_comparison("삼성전자와 HBM4 경쟁력 비교").reason == "join_particle"
 
 
 def test_known_limit_two_word_dictionary_term() -> None:

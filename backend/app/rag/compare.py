@@ -154,14 +154,15 @@ def _joined_sides(tokens: list[str], dictionary: SynonymDictionary) -> tuple[int
     return 0, []
 
 
-def _lists_more_sides(sides: list[str], rest: list[str], dictionary: SynonymDictionary) -> bool:
-    """True when all sides are dictionary terms of one category and ``rest`` has another one ("A와 B, C ... 비교")."""
+def _leaves_to_dictionary_rule(sides: list[str], rest: list[str], dictionary: SynonymDictionary) -> bool:
+    """Whether joined sides are for rule 3: terms of different categories ("삼성전자와 HBM"), or a longer list of one
+    category whose other terms are in ``rest`` ("삼성전자와 SK하이닉스, 마이크론")."""
     entities = [dictionary.entity_for(side) for side in sides]
-    category = entities[0][1] if entities[0] is not None else None
-    if any(entity is None or entity[1] != category for entity in entities):
-        return False
+    categories = {entity[1] for entity in entities if entity is not None}
+    if len(categories) != 1 or None in entities:
+        return len(categories) > 1
     others = (dictionary.entity_for(token) for token in rest)
-    return any(other is not None and other[1] == category and other not in entities for other in others)
+    return any(other is not None and other[1] in categories and other not in entities for other in others)
 
 
 def _finish(rule: str, sides: list[str], shared_tokens: list[str], dictionary: SynonymDictionary) -> Detection:
@@ -259,7 +260,7 @@ def detect_comparison(question: str, *, dictionary: SynonymDictionary | None = N
     if joined:
         outside = [tok for i, tok in enumerate(tokens) if not start <= i < start + len(joined)]
         rest = [strip_particle(tok, dictionary) for tok in outside]
-        if not _lists_more_sides(joined, rest, dictionary):
+        if not _leaves_to_dictionary_rule(joined, rest, dictionary):
             return _finish("join_particle", joined, rest, dictionary)
 
     # Rule 3: two or three dictionary entities of one category + a cue ("삼성전자 SK하이닉스 HBM4 경쟁력 비교").
