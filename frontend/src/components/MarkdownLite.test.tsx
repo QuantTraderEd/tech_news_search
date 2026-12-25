@@ -116,6 +116,7 @@ describe('MarkdownLite — line breaks and emphasis', () => {
     ['가\n나', 1],
     ['가<br>\n나', 1],
     ['가<br><br>\n나', 2],
+    ['가<br>나\n다', 2],
   ])('does not double the line break when a paragraph line ends with <br>: %j', (text, count) => {
     const { container } = render(<MarkdownLite text={text} refCount={0} />);
     expect(container.querySelectorAll('p')).toHaveLength(1);
