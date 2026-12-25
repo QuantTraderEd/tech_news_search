@@ -136,6 +136,47 @@ def test_unit_word_dae_is_not_a_connector(question) -> None:
     assert detect_comparison(question) == Detection(False, "no_cue")
 
 
+# `A와 B와 C`: 조사 사슬은 join_particle, 쉼표 등으로 이어진 셋째 사전 낱말은 dictionary가 3자로 잡는다.
+JOINED_THREE = [
+    ("삼성전자와 SK하이닉스와 마이크론 HBM 비교", "join_particle", ("삼성전자", "SK하이닉스", "마이크론"), ("삼성전자 HBM", "SK하이닉스 HBM", "마이크론 HBM")),
+    ("삼성전자와 SK하이닉스, 마이크론 HBM 비교", "dictionary", ("삼성전자", "SK하이닉스", "마이크론"), ("삼성전자 HBM", "SK하이닉스 HBM", "마이크론 HBM")),
+    ("DRAM과 NAND와 HBM 가격 비교", "join_particle", ("DRAM", "NAND", "HBM"), ("DRAM 가격", "NAND 가격", "HBM 가격")),
+    ("DDR4와 DDR5와 DDR6 가격 차이", "join_particle", ("DDR4", "DDR5", "DDR6"), ("DDR4 가격", "DDR5 가격", "DDR6 가격")),
+    ("HBM3E랑 HBM4하고 HBM4E의 차이점 알려줘", "join_particle", ("HBM3E", "HBM4", "HBM4E"), ("HBM3E", "HBM4", "HBM4E")),
+]
+
+
+@pytest.mark.parametrize(("question", "rule", "sides", "side_texts"), JOINED_THREE)
+def test_three_sides_joined_by_particles(question, rule, sides, side_texts) -> None:
+    d = detect_comparison(question)
+    assert (d.applied, d.reason, d.sides, d.side_texts) == (True, rule, sides, side_texts)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "DDR3와 DDR4와 DDR5와 DDR6 가격 차이",
+        "삼성전자와 SK하이닉스와 마이크론과 인텔 실적 비교",
+        "삼성전자와 SK하이닉스, 마이크론, 인텔 실적 비교",  # 사전 규칙으로 넘어가 4개가 된다
+        "삼성전자와 SK하이닉스와 마이크론, 인텔 실적 비교",
+    ],
+)
+def test_four_joined_sides_are_too_many(question) -> None:
+    assert detect_comparison(question) == Detection(False, "too_many_sides")
+
+
+def test_joined_pair_stays_a_pair() -> None:
+    # 둘째 대상 뒤의 조사 다음이 요청어·불용어이거나 개체 꼴이 아니면 셋째 대상이 아니다.
+    for question, texts in (
+        ("삼성전자와 SK하이닉스와 비교", ("삼성전자", "SK하이닉스")),
+        ("삼성전자와 SK하이닉스와 최근 실적 비교", ("삼성전자 최근 실적", "SK하이닉스 최근 실적")),
+        ("삼성전자와 SK하이닉스랑 점유율 비교", ("삼성전자 점유율", "SK하이닉스 점유율")),
+        ("엔비디아와 AMD, NVDA 실적 비교", ("엔비디아 NVDA 실적", "AMD NVDA 실적")),  # 같은 그룹의 다른 표기는 셋째가 아니다
+    ):
+        d = detect_comparison(question)
+        assert (d.reason, d.side_texts) == ("join_particle", texts)
+
+
 def test_known_limit_two_word_dictionary_term() -> None:
     d = detect_comparison("삼성전자 vs Samsung Electronics HBM")  # 같은 회사인데 적용된다
     assert d.applied and d.sides == ("삼성전자", "Samsung")

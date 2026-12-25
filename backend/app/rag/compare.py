@@ -1,9 +1,9 @@
 """RAG subject comparison (F1-2): pure helpers, no DB access and no model calls.
 
 A question such as "엔비디아 블랙웰 vs 구글 TPU 성능 비교" is detected by rules, in this order: an explicit connector
-token (vs / versus / 대), "A와 B … 비교", and two or three dictionary terms of one category next to a comparison word.
-Detection yields the compared sides and, per side, a search text made of the side plus the topic words shared by all
-sides. A question that does not qualify gets the reason instead, and is answered like any other question.
+token (vs / versus / 대), "A와 B(와 C) … 비교", and two or three dictionary terms of one category next to a comparison
+word. Detection yields the compared sides and, per side, a search text made of the side plus the topic words shared by
+all sides. A question that does not qualify gets the reason instead, and is answered like any other question.
 
 An applied comparison is searched once per group: one group per side, then a joint group that uses the whole question.
 This module also holds that plan, the round-robin merge of the groups' result lists, the comparison prompt and the
@@ -124,6 +124,44 @@ def _is_connector_at(tokens: list[str], i: int, dictionary: SynonymDictionary) -
     return not before[0].isdigit() and _entity_like(before, dictionary) and _entity_like(after, dictionary)
 
 
+def _join_base(token: str, dictionary: SynonymDictionary) -> str | None:
+    """Entity-like token without its join particle ("SK하이닉스와" -> "SK하이닉스"); None for any other token."""
+    for suffix in _JOIN_PARTICLES:
+        if token.endswith(suffix) and len(token) > len(suffix):
+            base = token[: -len(suffix)]
+            return base if _entity_like(base, dictionary) else None
+    return None
+
+
+def _joined_sides(tokens: list[str], dictionary: SynonymDictionary) -> tuple[int, list[str]]:
+    """First run of adjacent sides joined by particles ("A와 B", "A와 B와 C"): its first position and the sides."""
+    for start, token in enumerate(tokens):
+        first = _join_base(token, dictionary)
+        if first is None:
+            continue
+        sides = [first]
+        for following in tokens[start + 1 :]:
+            side = strip_particle(following, dictionary)
+            if not _entity_like(side, dictionary) or _is_filler(side) or _is_stopword(side):
+                break
+            sides.append(side)
+            if _join_base(following, dictionary) != side:
+                break
+        if len(sides) > 1:
+            return start, sides
+    return 0, []
+
+
+def _lists_more_sides(sides: list[str], rest: list[str], dictionary: SynonymDictionary) -> bool:
+    """True when all sides are dictionary terms of one category and ``rest`` has another one ("A와 B, C ... 비교")."""
+    entities = [dictionary.entity_for(side) for side in sides]
+    category = entities[0][1] if entities[0] is not None else None
+    if any(entity is None or entity[1] != category for entity in entities):
+        return False
+    others = (dictionary.entity_for(token) for token in rest)
+    return any(other is not None and other[1] == category and other not in entities for other in others)
+
+
 def _finish(rule: str, sides: list[str], shared_tokens: list[str], dictionary: SynonymDictionary) -> Detection:
     """Checks common to all rules, then the shared text and the search text of each side."""
     sides = [side.strip() for side in sides]
@@ -212,21 +250,15 @@ def detect_comparison(question: str, *, dictionary: SynonymDictionary | None = N
         # Stopwords first ("최근"), then the non-side tokens around the sides in reading order.
         return _finish("vs_connector", sides, [*shared, *prefix, *suffix_tokens], dictionary)
 
-    # Rule 2: "A와 B(의) ... 비교|차이" with entity-like A and B.
-    for i, tok in enumerate(tokens[:-1]):
-        for suffix in _JOIN_PARTICLES:
-            if tok.endswith(suffix) and len(tok) > len(suffix):
-                a = tok[: -len(suffix)]
-                b = strip_particle(tokens[i + 1], dictionary)
-                if (
-                    _entity_like(a, dictionary)
-                    and _entity_like(b, dictionary)
-                    and not _is_filler(b)
-                    and not _is_stopword(b)
-                ):
-                    rest = [strip_particle(t, dictionary) for j, t in enumerate(tokens) if j not in (i, i + 1)]
-                    return _finish("join_particle", [a, b], rest, dictionary)
-                break
+    # Rule 2: "A와 B(의) ... 비교|차이" or "A와 B와 C ..." with entity-like sides.
+    start, joined = _joined_sides(tokens, dictionary)
+    if len(joined) > COMPARE_MAX_SIDES:
+        return Detection(False, "too_many_sides")
+    if joined:
+        outside = [tok for i, tok in enumerate(tokens) if not start <= i < start + len(joined)]
+        rest = [strip_particle(tok, dictionary) for tok in outside]
+        if not _lists_more_sides(joined, rest, dictionary):
+            return _finish("join_particle", joined, rest, dictionary)
 
     # Rule 3: two or three dictionary entities of one category + a cue ("삼성전자 SK하이닉스 HBM4 경쟁력 비교").
     stripped = [strip_particle(tok, dictionary) for tok in tokens]
