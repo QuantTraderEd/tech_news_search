@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
+import type { RagStreamHandlers, RagStreamResult } from './api/client';
+import type { RagAskRequest, RagComparisonEcho, RagStreamDoneData } from './types/search';
 
 const api = vi.hoisted(() => ({
   fetchHealth: vi.fn(),
@@ -24,6 +26,30 @@ const lastSearchedQuery = () => api.searchContents.mock.calls.at(-1)?.[0].q;
 function submitQuery(value: string) {
   fireEvent.change(searchInput(), { target: { value } });
   fireEvent.submit(screen.getByRole('search'));
+}
+
+/** Fake RAG stream: answers at once, echoing `comparison` (if any) in its references event. */
+function answerRagWith(answer: string, comparison?: RagComparisonEcho) {
+  api.streamRagAnswer.mockImplementationOnce(async (request: RagAskRequest, handlers: RagStreamHandlers): Promise<RagStreamResult> => {
+    const done: RagStreamDoneData = {
+      cited_indices: [],
+      cited_count: 0,
+      model: 'gemini-3.8-flash',
+      elapsed_ms: 1200,
+      finish_reason: 'STOP',
+      truncated: false,
+    };
+    handlers.onReferences?.({
+      question: request.question,
+      expanded_keywords: [],
+      retrieved_count: 0,
+      references: [],
+      ...(comparison ? { comparison } : {}),
+    });
+    handlers.onDelta?.({ text: answer }, answer);
+    handlers.onDone?.(done);
+    return { answer, references: null, done, error: null };
+  });
 }
 
 describe('App mode tabs', () => {
@@ -204,5 +230,59 @@ describe('App mode tabs', () => {
       source_type: 'news',
       sort: null,
     });
+  });
+});
+
+describe('App subject comparison (F1-2)', () => {
+  beforeEach(() => {
+    for (const mock of Object.values(api)) mock.mockReset().mockImplementation(pending);
+    window.history.replaceState(null, '', '/?mode=rag');
+  });
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('restarts as a plain analysis', async () => {
+    const question = '엔비디아 블랙웰 vs 구글 TPU 성능 비교';
+    answerRagWith('비교 답변', {
+      applied: true,
+      kind: 'subject',
+      reason: 'vs_connector',
+      groups: [
+        { key: 'A', name: '엔비디아 블랙웰', query: '엔비디아 블랙웰 성능', ref_indices: [], found: 0 },
+        { key: 'B', name: '구글 TPU', query: '구글 TPU 성능', ref_indices: [], found: 0 },
+        { key: 'joint', name: '공통', query: question, ref_indices: [], found: 0 },
+      ],
+    });
+    answerRagWith('일반 답변');
+    render(<App />);
+    await act(async () => submitQuery(question));
+    expect(api.streamRagAnswer.mock.calls[0]![0]).toMatchObject({ question, compare: {} });
+    expect(screen.getByText('비교 답변')).toBeTruthy();
+    const comparedUrl = window.location.search;
+    const entries = window.history.length;
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '일반 분석으로 다시' }));
+    });
+
+    expect(new URLSearchParams(window.location.search).get('compare')).toBe('off');
+    expect(window.history.length).toBe(entries + 1);
+    expect(api.streamRagAnswer).toHaveBeenCalledTimes(2);
+    const second = api.streamRagAnswer.mock.calls[1]![0];
+    expect(second.question).toBe(question);
+    expect(second).not.toHaveProperty('compare');
+    expect(screen.getByText('일반 답변')).toBeTruthy();
+    expect(screen.queryByText('비교 분석')).toBeNull();
+    expect(screen.getByText('비교 분석 끔')).toBeTruthy();
+
+    // Back lands on the comparison again, from the cache.
+    act(() => {
+      window.history.replaceState(null, '', `/${comparedUrl}`);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.getByText('비교 답변')).toBeTruthy();
+    expect(screen.getByText('비교 분석')).toBeTruthy();
+    expect(api.streamRagAnswer).toHaveBeenCalledTimes(2);
   });
 });
