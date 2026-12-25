@@ -392,6 +392,11 @@ describe('compare (F1-2)', () => {
     expect(countActiveFilters(off)).toBe(0);
   });
 
+  it('never writes compare=off outside AI mode', () => {
+    expect(serializeSearchState(makeState({ mode: 'search', q: 'a', compare: 'off' }))).toBe('q=a');
+    expect(serializeSearchState(makeState({ mode: 'briefing', compare: 'off' }))).toBe('mode=briefing');
+  });
+
   it('sends compare: {} unless turned off', () => {
     const auto = makeState({ mode: 'rag', q: 'a vs b' });
     expect(toRagRequest(auto).compare).toEqual({});
