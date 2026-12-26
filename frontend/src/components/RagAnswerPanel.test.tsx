@@ -358,6 +358,36 @@ describe('RagAnswerPanel — subject comparison (F1-2)', () => {
     expect(screen.getAllByText('비교 분석')).toHaveLength(1);
   });
 
+  it('shows all sixteen documents of a 4 · 4 · 8 comparison', () => {
+    const refs = range(1, 16).map((n) => ref(n, 100 + n));
+    const wide: RagComparisonEcho = {
+      ...comparison,
+      groups: comparison.groups.map((group) => ({
+        ...group,
+        ref_indices: group.key === 'joint' ? range(9, 16) : group.ref_indices,
+        found: 16,
+      })),
+    };
+    const { container } = renderPanel(
+      session([turn('a', question, refs, { comparison: wide, citedIndices: [16], answer: '공통 근거 [16]' })]),
+    );
+    expect(container.querySelectorAll('li[id^="rag-ref-t1-"]')).toHaveLength(16);
+    expect(screen.getByText('A 엔비디아 블랙웰 4건')).toBeTruthy();
+    expect(screen.getByText('B 구글 TPU 4건')).toBeTruthy();
+    expect(screen.getByText('공통 8건')).toBeTruthy();
+    expect(badge(container, 'rag-ref-t1-16')!.textContent).toBe('비교 묶음 공통');
+
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '근거 문서 16번으로 이동' }));
+      expect(scrollSpy.mock.contexts).toEqual([container.querySelector('#rag-ref-t1-16')]);
+    } finally {
+      // jsdom has no scrollIntoView; remove the stub again.
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
   it('hides the plain-analysis button when stale', () => {
     const s = session([turn('a', question, T12, { comparison })]);
     const onDisableCompare = vi.fn();
