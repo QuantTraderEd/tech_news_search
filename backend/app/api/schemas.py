@@ -364,6 +364,7 @@ class RagAskRequest(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     has_summary: bool = False
+    # An applied comparison returns more documents than this: RAG_COMPARE_JOINT_EXTRA_DOCS (default 4) come on top.
     top_k: int = Field(default=12, ge=1, le=25)
     stream: bool = False
     # F1-1: absent = single question exactly as before.

@@ -5,19 +5,22 @@ No Gemini call: temporary DBs, fake embedders and generators, and a scripted ret
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from app.config import get_settings
+from app.config import DEFAULT_RAG_COMPARE_JOINT_EXTRA_DOCS, Settings, get_settings
 from tests.test_rag import _seed_rag_db, _topic_embed_fn
+from app.api.schemas import RagConversation
 from app.rag.compare import (
     COMPARE_RULES,
     Detection,
     ComparePlan,
     CompareInput,
+    MergedGroups,
     merge_groups,
     comparison_echo,
     plan_comparison,
@@ -27,7 +30,7 @@ from app.rag.compare import (
 from app.rag.excerpt import EXCERPT_NOTE
 from app.rag.service import _NO_DOCS_MESSAGE, _SYSTEM_INSTRUCTION, RagService
 from app.rag.embedder import GeminiEmbedder
-from app.rag.followup import ConversationInput
+from app.rag.followup import ConversationInput, topic_text, validate_conversation
 from app.rag.retriever import EMBED_QUESTION, RetrievedDoc, HybridRetriever
 from app.search.synonyms import DEFAULT_DICTIONARY, build_synonym_dictionary
 from app.search.repository import SearchFilters
@@ -369,6 +372,111 @@ def test_merge_short_and_empty_lists() -> None:
     assert merge_groups([[], [], []], 12).numbered == ()
 
 
+def _shipped_merge_groups(group_ids, top_k):
+    """90b60e7의 `merge_groups` 사본(공통 묶음 추가분이 없던 때). 끈 상태의 기준이므로 고치지 않는다."""
+    cursors = [0] * len(group_ids)
+    chosen: set[int] = set()
+    picked: list[list[int]] = [[] for _ in group_ids]
+    progressed = True
+    while len(chosen) < top_k and progressed:
+        progressed = False
+        for group, ids in enumerate(group_ids):
+            if len(chosen) >= top_k:
+                break
+            while cursors[group] < len(ids) and ids[cursors[group]] in chosen:
+                cursors[group] += 1
+            if cursors[group] < len(ids):
+                doc_id = ids[cursors[group]]
+                chosen.add(doc_id)
+                picked[group].append(doc_id)
+                cursors[group] += 1
+                progressed = True
+    owners = [(group, doc_id) for group, ids in enumerate(picked) for doc_id in ids]
+    return MergedGroups(tuple((number, group, doc_id) for number, (group, doc_id) in enumerate(owners, start=1)))
+
+
+def _disjoint(groups: int, size: int) -> list[list[int]]:
+    """겹치지 않는 묶음: 묶음 0은 101, 102, …, 묶음 1은 201, 202, …"""
+    return [[100 * group + n for n in range(1, size + 1)] for group in range(1, groups + 1)]
+
+
+def _picked(merged: MergedGroups, groups: int) -> list[list[int]]:
+    return [[doc_id for _, owner, doc_id in merged.numbered if owner == group] for group in range(groups)]
+
+
+def _random_groups():
+    """(묶음별 문서 id, top_k) 500개. id를 40개에서 뽑아 묶음끼리 겹친다."""
+    rng = random.Random(20261226)
+    for _ in range(500):
+        yield [rng.sample(range(1, 41), rng.randint(0, 20)) for _ in range(rng.randint(2, 4))], rng.randint(4, 25)
+
+
+def test_merge_joint_extra_default_shape() -> None:
+    groups = _disjoint(3, 16)
+    merged = merge_groups(groups, 12, joint_extra=4)
+    assert [merged.ref_indices(g) for g in range(3)] == [[1, 2, 3, 4], [5, 6, 7, 8], list(range(9, 17))]
+    assert _picked(merged, 3) == [groups[0][:4], groups[1][:4], groups[2][:8]]
+
+
+@pytest.mark.parametrize(
+    ("groups", "top_k", "sizes"),
+    [(4, 12, [3, 3, 3, 7]), (3, 6, [2, 2, 6]), (3, 25, [9, 8, 12]), (4, 8, [2, 2, 2, 6])],
+)
+def test_merge_joint_extra_sizes(groups, top_k, sizes) -> None:
+    merged = merge_groups(_disjoint(groups, top_k + 4), top_k, joint_extra=4)
+    assert [len(ids) for ids in _picked(merged, groups)] == sizes
+
+
+def test_merge_joint_extra_skips_documents_of_a_side() -> None:
+    side_a, side_b, joint = _disjoint(3, 16)
+    joint[4:6] = side_a[:2]  # 공통의 5 ~ 6번째 글은 A가 이미 뽑았다
+    merged = merge_groups([side_a, side_b, joint], 12, joint_extra=4)
+    assert _picked(merged, 3) == [side_a[:4], side_b[:4], joint[:4] + joint[6:10]]
+
+
+def test_merge_joint_extra_short_joint_leaves_the_rest_to_the_sides() -> None:
+    side_a, side_b, joint = _disjoint(3, 16)
+    merged = merge_groups([side_a, side_b, joint[:5]], 12, joint_extra=4)
+    assert _picked(merged, 3) == [side_a[:6], side_b[:5], joint[:5]]  # 남은 3자리는 A, B, A
+    assert [number for number, _, _ in merged.numbered] == list(range(1, 17))
+
+
+def test_merge_joint_extra_short_side_and_short_total() -> None:
+    side_a, side_b, joint = _disjoint(3, 16)
+    base = _picked(merge_groups([side_a[:2], side_b, joint], 12), 3)
+    assert [len(ids) for ids in base] == [2, 5, 5]
+    merged = merge_groups([side_a[:2], side_b, joint], 12, joint_extra=4)
+    assert _picked(merged, 3) == [base[0], base[1], joint[:9]]
+    # 고유한 글이 모두 10건이면 10건만 나간다
+    merged = merge_groups([side_a[:4], side_b[:3], [side_a[0], side_b[0], *joint[:3]]], 12, joint_extra=4)
+    assert _picked(merged, 3) == [side_a[:4], side_b[:3], joint[:3]]
+    assert [number for number, _, _ in merged.numbered] == list(range(1, 11))
+    assert merge_groups([[], [], []], 12, joint_extra=4).numbered == ()
+
+
+def test_merge_without_joint_extra_equals_the_shipped_merge() -> None:
+    for groups, top_k in _random_groups():
+        shipped = _shipped_merge_groups(groups, top_k)
+        assert merge_groups(groups, top_k) == shipped, (groups, top_k)
+        assert merge_groups(groups, top_k, joint_extra=0) == shipped, (groups, top_k)
+
+
+def test_merge_joint_extra_only_adds_to_the_shipped_merge() -> None:
+    for groups, top_k in _random_groups():
+        base = _picked(_shipped_merge_groups(groups, top_k), len(groups))
+        base_ids = {doc_id for ids in base for doc_id in ids}
+        for extra in range(1, 9):
+            merged = merge_groups(groups, top_k, joint_extra=extra)
+            picked = _picked(merged, len(groups))
+            # 묶음마다 처음 뽑은 글이 그대로 앞에 있고, 더한 글은 그 뒤에 붙는다
+            assert [ids[: len(first)] for ids, first in zip(picked, base, strict=True)] == base, (groups, top_k, extra)
+            unused_joint = [doc_id for doc_id in groups[-1] if doc_id not in base_ids]
+            assert picked[-1][len(base[-1]) :] == unused_joint[:extra], (groups, top_k, extra)
+            total = min(top_k + extra, len({doc_id for ids in groups for doc_id in ids}))
+            assert [number for number, _, _ in merged.numbered] == list(range(1, total + 1))
+            assert len({doc_id for _, _, doc_id in merged.numbered}) == total
+
+
 def test_plan_comparison() -> None:
     plan = plan_comparison(Q3, top_k=12, first_turn=True)
     assert (plan.applied, plan.kind, plan.reason) == (True, "subject", "vs_connector")
@@ -491,6 +599,7 @@ def test_embed_questions_failure_and_unconfigured(tmp_path: Path, caplog) -> Non
 
 Q = "알파칩 vs 베타칩 생산량 비교"
 QA, QB = "알파칩 생산량", "베타칩 생산량"
+# 고유한 글이 13건이라 기본 설정(16건)에서는 모두 나간다: A 5건, B 4건(7번은 공통이 먼저 뽑는다), 공통 4건
 LISTS = {QA: [1, 2, 3, 4, 5], QB: [6, 7, 8, 9, 10], Q: [1, 7, 11, 12, 13]}
 PLAIN_Q = "HBM 수급 전망"  # 비교 단서가 없다
 NOT_APPLIED = {"applied": False, "kind": None, "reason": "no_cue", "groups": []}
@@ -566,13 +675,13 @@ def test_subject_compare_numbers_groups_and_prompt(tmp_path: Path) -> None:
     rag, seen = _rag(tmp_path, retriever)
     answer = rag.ask(Q, top_k=12, compare=CompareInput())
     assert retriever.embedded == [[QA, QB, Q]]  # 임베딩 호출 1회에 글 3개
-    assert retriever.calls == [(QA, 12, True), (QB, 12, True), (Q, 12, True)]
-    assert [ref.id for ref in answer.references] == [1, 2, 3, 4, 6, 8, 9, 10, 7, 11, 12, 13]
-    assert [ref.ref_index for ref in answer.references] == list(range(1, 13))
+    assert retriever.calls == [(QA, 16, True), (QB, 16, True), (Q, 16, True)]
+    assert [ref.id for ref in answer.references] == [1, 2, 3, 4, 5, 6, 8, 9, 10, 7, 11, 12, 13]
+    assert [ref.ref_index for ref in answer.references] == list(range(1, 14))
     assert [(g["key"], g["name"], g["query"], g["ref_indices"], g["found"]) for g in answer.comparison["groups"]] == [
-        ("A", "알파칩", QA, [1, 2, 3, 4], 5),
-        ("B", "베타칩", QB, [5, 6, 7, 8], 5),
-        ("joint", "공통", Q, [9, 10, 11, 12], 5),
+        ("A", "알파칩", QA, [1, 2, 3, 4, 5], 5),
+        ("B", "베타칩", QB, [6, 7, 8, 9], 5),
+        ("joint", "공통", Q, [10, 11, 12, 13], 5),
     ]
     assert (answer.comparison["applied"], answer.comparison["kind"], answer.comparison["reason"]) == (True, "subject", "vs_connector")
     assert answer.expanded_keywords == [f"kw-{Q}", f"kw-{QA}", f"kw-{QB}"]
@@ -580,10 +689,10 @@ def test_subject_compare_numbers_groups_and_prompt(tmp_path: Path) -> None:
     system, user = seen[-1]
     assert system == _SYSTEM_INSTRUCTION + COMPARE_RULES
     assert user.startswith(
-        f"질문: {Q}\n\n=== 비교 대상 ===\nA: 알파칩 관련 문서 [1]~[4]\nB: 베타칩 관련 문서 [5]~[8]\n"
-        "공통: 질문 전체로 찾은 문서 [9]~[12] (여러 대상을 함께 다룬 문서일 수 있음)\n\n=== 참고 문서 목록 ===\n\n"
+        f"질문: {Q}\n\n=== 비교 대상 ===\nA: 알파칩 관련 문서 [1]~[5]\nB: 베타칩 관련 문서 [6]~[9]\n"
+        "공통: 질문 전체로 찾은 문서 [10]~[13] (여러 대상을 함께 다룬 문서일 수 있음)\n\n=== 참고 문서 목록 ===\n\n"
     )
-    marks = ["--- A: 알파칩 관련 문서 ---", "[1] 출처:", "--- B: 베타칩 관련 문서 ---", "[5] 출처:", "--- 공통: 질문 전체로 찾은 문서 ---", "[9] 출처:"]
+    marks = ["--- A: 알파칩 관련 문서 ---", "[1] 출처:", "--- B: 베타칩 관련 문서 ---", "[6] 출처:", "--- 공통: 질문 전체로 찾은 문서 ---", "[10] 출처:"]
     assert [user.index(m) for m in marks] == sorted(user.index(m) for m in marks)
     events = list(rag.ask_stream(Q, top_k=12, compare=CompareInput()))
     name, data = events[0]
@@ -596,7 +705,7 @@ def test_conversation_first_turn_with_compare(tmp_path: Path) -> None:
     rag, seen = _rag(tmp_path, Scripted(LISTS))
     data = list(rag.ask_stream(Q, top_k=12, conversation=ConversationInput(), compare=CompareInput()))[0][1]
     assert list(data)[-2:] == ["conversation", "comparison"]
-    assert data["conversation"]["ref_indices"] == list(range(1, 13)) and data["conversation"]["mode_reason"] == "first_turn"
+    assert data["conversation"]["ref_indices"] == list(range(1, 14)) and data["conversation"]["mode_reason"] == "first_turn"
     assert data["comparison"]["applied"] is True and seen[-1][0] == _SYSTEM_INSTRUCTION + COMPARE_RULES
     answer = rag.ask(Q, top_k=12, conversation=ConversationInput(), compare=CompareInput())
     assert answer.comparison == data["comparison"] and answer.to_dict()["conversation"]["turn"] == 1
@@ -627,7 +736,7 @@ def test_groups_get_the_filters_their_vector_and_their_own_documents(tmp_path: P
     # 두 묶음이 함께 찾은 1번 문서는 A의 것, 7번 문서는 먼저 뽑은 공통의 것이다
     assert {r.id: owner[r.ref_index] for r in answer.references if r.id in (1, 7)} == {1: QA, 7: Q}
     # 발췌는 그 묶음의 키워드(`알파칩` / `베타칩`)로 만든다
-    assert seen[-1][1].count(f"{QA} 표지") == 4 and seen[-1][1].count(f"{QB} 표지") == 4
+    assert seen[-1][1].count(f"{QA} 표지") == 5 and seen[-1][1].count(f"{QB} 표지") == 4
 
 
 def test_expanded_keywords_are_unique_ignoring_case(tmp_path: Path) -> None:
@@ -675,6 +784,106 @@ def test_switch_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert get_settings().rag_compare_enabled is True
     monkeypatch.setenv("RAG_COMPARE_ENABLED", "false")
     assert get_settings().rag_compare_enabled is False
+
+
+def test_joint_extra_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "RAG_COMPARE_JOINT_EXTRA_DOCS"
+    monkeypatch.delenv(name, raising=False)
+    assert get_settings().rag_compare_joint_extra_docs == 4
+    assert Settings.__dataclass_fields__["rag_compare_joint_extra_docs"].default == DEFAULT_RAG_COMPARE_JOINT_EXTRA_DOCS == 4
+    for value in ("0", "8"):
+        monkeypatch.setenv(name, value)
+        assert get_settings().rag_compare_joint_extra_docs == int(value)
+    for value in ("-1", "9"):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match=name):
+            get_settings()
+    monkeypatch.setenv(name, "abc")
+    with pytest.raises(ValueError):
+        get_settings()
+
+
+WIDE_A, WIDE_B, WIDE_JOINT = _disjoint(3, 20)
+WIDE = {QA: WIDE_A, QB: WIDE_B, Q: WIDE_JOINT}  # 묶음마다 겹치지 않는 글 20건
+
+
+def test_joint_group_gets_extra_documents(tmp_path: Path, caplog) -> None:
+    retriever = Scripted(WIDE)
+    rag, seen = _rag(tmp_path, retriever)
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        answer = rag.ask(Q, top_k=12, compare=CompareInput())
+    assert retriever.embedded == [[QA, QB, Q]]  # 임베딩 호출은 그대로 1회
+    assert retriever.calls == [(QA, 16, True), (QB, 16, True), (Q, 16, True)]
+    assert [ref.id for ref in answer.references] == WIDE_A[:4] + WIDE_B[:4] + WIDE_JOINT[:8]
+    assert [ref.ref_index for ref in answer.references] == list(range(1, 17)) and answer.retrieved_count == 16
+    assert [(g["key"], g["ref_indices"], g["found"]) for g in answer.comparison["groups"]] == [
+        ("A", [1, 2, 3, 4], 16), ("B", [5, 6, 7, 8], 16), ("joint", list(range(9, 17)), 16),
+    ]
+    user = seen[-1][1]
+    assert "\n공통: 질문 전체로 찾은 문서 [9]~[16] (여러 대상을 함께 다룬 문서일 수 있음)\n" in user
+    assert user.index("--- 공통: 질문 전체로 찾은 문서 ---") < user.index("[9] 출처:") < user.index("[16] 출처:")
+    assert "[17] 출처:" not in user
+    (line,) = _request_lines(caplog)
+    assert (
+        " compare=subject compare_reason=vs_connector compare_groups=A:4/16,B:4/16,joint:8/16 compare_embed=3 question="
+        in line
+    )
+    assert parse_question_text(line)[1]["docs"] == "16"
+
+
+def test_joint_extra_zero_is_the_former_allocation(tmp_path: Path, caplog, monkeypatch: pytest.MonkeyPatch) -> None:
+    retriever = Scripted(WIDE)
+    rag, seen = _rag(tmp_path, retriever, rag_compare_joint_extra_docs=0)
+    with caplog.at_level("INFO", logger="app.rag.service"):
+        answer = rag.ask(Q, top_k=12, compare=CompareInput())
+    assert retriever.calls == [(QA, 12, True), (QB, 12, True), (Q, 12, True)]
+    assert [ref.id for ref in answer.references] == WIDE_A[:4] + WIDE_B[:4] + WIDE_JOINT[:4]
+    assert [(g["ref_indices"], g["found"]) for g in answer.comparison["groups"]] == [
+        ([1, 2, 3, 4], 12), ([5, 6, 7, 8], 12), ([9, 10, 11, 12], 12),
+    ]
+    assert " compare_groups=A:4/12,B:4/12,joint:4/12 " in _request_lines(caplog)[0]
+    monkeypatch.setattr("app.rag.service.merge_groups", lambda ids, top_k, **_: _shipped_merge_groups(ids, top_k))
+    former = rag.ask(Q, top_k=12, compare=CompareInput())
+    assert seen[0] == seen[1] and former.comparison == answer.comparison
+
+
+def test_joint_extra_needs_an_applied_comparison(tmp_path: Path) -> None:
+    lists = {PLAIN_Q: WIDE_A, Q: WIDE_JOINT}
+    retriever = OldSignature(lists)
+    rag, _ = _rag(tmp_path, retriever)
+    assert len(rag.ask(PLAIN_Q, top_k=12, compare=CompareInput()).references) == 12  # 감지 실패
+    assert len(rag.ask(Q, top_k=12).references) == 12  # `compare` 없음
+    small = rag.ask(Q, top_k=5, compare=CompareInput())  # 묶음을 나누는 기준은 요청의 top_k다
+    assert small.comparison == {"applied": False, "kind": None, "reason": "top_k_too_small", "groups": []}
+    assert len(small.references) == 5
+    assert retriever.calls == [(PLAIN_Q, 12, False), (Q, 12, False), (Q, 5, False)]
+
+
+def test_followup_after_sixteen_documents(tmp_path: Path) -> None:
+    class WithFetch(Scripted):
+        def fetch_docs(self, ids, keywords):
+            return {doc_id: _doc(doc_id) for doc_id in ids}
+
+    followup = "전력 소모는?"
+    fresh = list(range(901, 913))
+    rag, _ = _rag(tmp_path, WithFetch({**WIDE, topic_text([Q, followup]): fresh}))
+    first = rag.ask(Q, top_k=12, conversation=ConversationInput(), compare=CompareInput())
+    shown = [ref.ref_index for ref in first.references]
+    cited = [16, *range(1, 12)]
+    request = RagConversation(
+        turns=[{"question": Q, "answer": first.answer, "ref_indices": shown, "cited": cited}],
+        references=[{"ref_index": ref.ref_index, "id": ref.id} for ref in first.references],
+        mode="search",
+    )
+    conversation = validate_conversation(request, max_turns=5)
+    answer = rag.ask(followup, top_k=12, conversation=conversation, compare=CompareInput())
+    echo = answer.to_dict()["conversation"]
+    assert shown == list(range(1, 17)) and echo["mode"] == "search"
+    # 상한 20건: 인용한 12건이 먼저 자리를 잡고 새 글은 8건만 들어온다
+    assert echo["new_ref_indices"] == list(range(17, 25))
+    assert echo["ref_indices"] == sorted([*cited, *range(17, 25)]) and len(answer.references) == 20
+    ids = {ref.ref_index: ref.id for ref in answer.references}
+    assert ids[16] == WIDE_JOINT[7] and [ids[n] for n in range(17, 25)] == fresh[:8]
 
 
 def test_one_side_empty(tmp_path: Path) -> None:
@@ -726,13 +935,13 @@ def test_log_line_fields(tmp_path: Path, caplog) -> None:
         rag.ask(PLAIN_Q, compare=CompareInput())
         rag.ask(PLAIN_Q)
     applied, skipped, plain = _request_lines(caplog)
-    assert " compare=subject compare_reason=vs_connector compare_groups=A:4/5,B:4/5,joint:4/5 compare_embed=3 question=" in applied
+    assert " compare=subject compare_reason=vs_connector compare_groups=A:5/5,B:4/5,joint:4/5 compare_embed=3 question=" in applied
     assert " compare=none compare_reason=no_cue compare_groups=- compare_embed=0 question=" in skipped
     assert DEVELOP_LOG_RE.match(plain) and "compare" not in plain  # DEVELOP_LOG_RE는 tests.test_rag_followup의 것
     for line, question in ((applied, Q), (skipped, PLAIN_Q)):  # 정리 배치(I5-9) 파서가 그대로 읽는다
         parsed_question, fields = parse_question_text(line)
         assert parsed_question == question and fields["status"] == "ok" and fields["filters"] == "" and "turn" not in fields
-    assert parse_question_text(applied)[1]["docs"] == "12"
+    assert parse_question_text(applied)[1]["docs"] == "13"
 
 
 @pytest.mark.parametrize("fail", [False, True])

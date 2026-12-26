@@ -330,10 +330,11 @@ def plan_comparison(
     return ComparePlan(True, KIND_SUBJECT, detection.reason, tuple(groups))
 
 
-def merge_groups(group_ids: Sequence[Sequence[int]], top_k: int) -> MergedGroups:
+def merge_groups(group_ids: Sequence[Sequence[int]], top_k: int, *, joint_extra: int = 0) -> MergedGroups:
     """Pick up to ``top_k`` unique ids by taking the next unused id of each group in turn (A, B, joint, A, ...).
 
     A document belongs to the group that picked it first. A group that runs out leaves its share to the others.
+    Up to ``joint_extra`` more ids come from the joint (last) group, and what it cannot fill from all groups in turn.
     Numbers run 1..K without gaps, group by group.
     """
     cursors = [0] * len(group_ids)
@@ -353,6 +354,13 @@ def merge_groups(group_ids: Sequence[Sequence[int]], top_k: int) -> MergedGroups
                 picked[group].append(doc_id)
                 cursors[group] += 1
                 progressed = True
+    if joint_extra > 0:
+        extra = [doc_id for doc_id in group_ids[-1] if doc_id not in chosen][:joint_extra]
+        picked[-1].extend(extra)
+        chosen.update(extra)
+        unused = [[doc_id for doc_id in ids if doc_id not in chosen] for ids in group_ids]
+        for _, group, doc_id in merge_groups(unused, joint_extra - len(extra)).numbered:
+            picked[group].append(doc_id)
     owners = [(group, doc_id) for group, ids in enumerate(picked) for doc_id in ids]
     return MergedGroups(tuple((number, group, doc_id) for number, (group, doc_id) in enumerate(owners, start=1)))
 

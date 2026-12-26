@@ -10,8 +10,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.main import create_app
 from app.rag.compare import COMPARE_RULES
 from app.rag.service import _SYSTEM_INSTRUCTION
+from app.rag.embedder import GeminiEmbedder
+from tests.test_rag_compare import WIDE, WIDE_A, WIDE_B, WIDE_JOINT, Q, Scripted, _rag
 from tests.test_rag_followup_api import PLAIN_JSON_KEYS, _app, _sse, _drop_elapsed
 
 URL = "/api/v1/rag/ask"
@@ -36,6 +39,20 @@ def test_http_compare_json_and_sse(tmp_path: Path) -> None:
     assert data["comparison"] == comparison  # 같은 DB, 같은 질문
     both = client.post(URL, json={**BASE, **CONV, "compare": {}}).json()
     assert set(both) == PLAIN_JSON_KEYS | {"conversation", "suggested_questions", "comparison"}
+
+
+def test_http_compare_returns_more_documents_than_top_k(tmp_path: Path) -> None:
+    rag, _ = _rag(tmp_path, Scripted(WIDE))
+    app = create_app(settings=rag.settings, embedder=GeminiEmbedder(settings=rag.settings), rag_service=rag)
+    client = TestClient(app)
+    payload = {"question": Q, "top_k": 12, "compare": {}}
+    body = client.post(URL, json=payload).json()
+    name, data = _sse(client.post(URL, json={**payload, "stream": True}).text)[0]
+    assert name == "references"
+    for result in (body, data):
+        assert [ref["ref_index"] for ref in result["references"]] == list(range(1, 17))
+        assert [ref["id"] for ref in result["references"]] == WIDE_A[:4] + WIDE_B[:4] + WIDE_JOINT[:8]
+        assert [len(group["ref_indices"]) for group in result["comparison"]["groups"]] == [4, 4, 8]
 
 
 def test_http_no_documents_keeps_the_echo(tmp_path: Path) -> None:

@@ -846,18 +846,22 @@ class RagService:
         plan: ComparePlan,
         log: RagRequestLog,
     ) -> _FirstTurn:
-        """One search per group of an applied comparison (one embedding call for all), merged into numbers 1..K."""
+        """One search per group of an applied comparison (one embedding call for all), merged into numbers 1..K.
+
+        K is ``top_k`` plus the joint group's extra documents (``RAG_COMPARE_JOINT_EXTRA_DOCS``).
+        """
+        extra = self.settings.rag_compare_joint_extra_docs
         clog = log.compare = CompareLog(kind=plan.kind or "none", reason=plan.reason)
         texts = list(dict.fromkeys(group.query for group in plan.groups))
         vectors = dict(zip(texts, self.retriever.embed_questions(texts), strict=True))
         clog.embedded = sum(vec is not None for vec in vectors.values())
         # `query_vec` is passed even when it is None: without it every group would embed its text again.
         results = [
-            self.retriever.retrieve(group.query, filters=filters, top_k=top_k, query_vec=vectors[group.query])
+            self.retriever.retrieve(group.query, filters=filters, top_k=top_k + extra, query_vec=vectors[group.query])
             for group in plan.groups
         ]
         found = [len(group_docs) for group_docs, _ in results]
-        merged = merge_groups([[doc.id for doc in group_docs] for group_docs, _ in results], top_k)
+        merged = merge_groups([[doc.id for doc in group_docs] for group_docs, _ in results], top_k, joint_extra=extra)
         # Each document is the object found by the group that owns it (its relevant text and chunk fit that side).
         docs_by_id = [{doc.id: doc for doc in group_docs} for group_docs, _ in results]
         grouped_docs: list[list[tuple[int, RetrievedDoc]]] = [[] for _ in plan.groups]
