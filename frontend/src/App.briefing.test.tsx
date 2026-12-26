@@ -215,7 +215,7 @@ describe('App trend briefing (F1-3)', () => {
 
     it('starts at the top when the logo leaves the briefing, and stays put on the other screens', () => {
       render(<App />);
-      const logo = screen.getByRole('button', { name: '처음 화면으로' });
+      const logo = screen.getByRole('link', { name: 'Tech Radar 홈' });
       fireEvent.click(logo);
       expect(scrollTo).not.toHaveBeenCalled();
 
