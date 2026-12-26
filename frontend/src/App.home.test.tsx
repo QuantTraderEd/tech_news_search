@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
@@ -18,7 +18,7 @@ vi.mock('./api/client', async (importOriginal) => {
 const pending = () => new Promise<never>(() => {});
 const FILTERED = '?q=HBM&source_type=telegram&telegram_channel=bumgore&date_from=2026-12-01&page=2';
 
-const logo = () => screen.getByRole('link', { name: 'Tech Radar 홈' });
+const logo = () => screen.getByRole<HTMLAnchorElement>('link', { name: 'Tech Radar 홈' });
 const searchInput = () => screen.getByRole<HTMLInputElement>('searchbox');
 const address = () => `${window.location.pathname}${window.location.search}`;
 
@@ -68,6 +68,7 @@ describe('App header home link (I4-5)', () => {
   it('a plain click leaves the AI analysis screen for the first search screen', () => {
     window.history.replaceState(null, '', '/?mode=rag&q=HBM+%EC%A0%84%EB%A7%9D&source_type=news');
     render(<App />);
+    expect(screen.getByRole('tab', { name: /AI 분석/ }).getAttribute('aria-selected')).toBe('true');
     expect(clickLeftToBrowser(logo())).toBe(false);
     expect(address()).toBe('/');
     expect(screen.getByRole('tab', { name: /키워드 검색/ }).getAttribute('aria-selected')).toBe('true');
@@ -100,5 +101,27 @@ describe('App header home link (I4-5)', () => {
     expect(window.history.length).toBe(entries);
     expect(searchInput().value).toBe('HBM');
     expect(api.searchContents.mock.calls.length).toBe(searches);
+  });
+
+  it('links to the bare home while a filtered search is on screen', () => {
+    window.history.replaceState(null, '', `/${FILTERED}`);
+    render(<App />);
+    expect(logo().href).toBe(`${window.location.origin}/`);
+  });
+
+  it('nothing in the app cancels the right-click menu on the icon or the title', () => {
+    render(<App />);
+    for (const target of [logo().querySelector('svg')!, screen.getByText('Tech Radar')]) {
+      expect(fireEvent.contextMenu(target)).toBe(true);
+    }
+  });
+
+  it('a plain click on the icon is handled by the app', () => {
+    render(<App />);
+    const icon = logo().querySelector('svg')!;
+    // Read the event itself: clickLeftToBrowser listens on window, so it would miss a click stopped on its way up.
+    const click = createEvent.click(icon);
+    fireEvent(icon, click);
+    expect(click.defaultPrevented).toBe(true);
   });
 });
