@@ -23,6 +23,7 @@ export const RAG_QUICK_CHIPS: readonly string[] = [
   'DRAM 가격 추이 및 분석',
   '최신 AI 모델 성능 평가 분석',
   '엔비디아 HBM 공급망 및 패키징 동향',
+  '엔비디아 블랙웰 vs 구글 TPU 비교',
 ];
 
 /** I3-2: note under the Telegram AI summary (card + detail) and the summary-filter hint on the Telegram tab. */

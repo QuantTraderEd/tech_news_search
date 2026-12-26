@@ -356,6 +356,68 @@ describe('streamRagAnswer', () => {
     expect(suggestions).toEqual([['칩 1', '칩 2']]);
   });
 
+  it('passes the comparison echo through the SSE decoder and the JSON fallback (F1-2)', async () => {
+    const applied = {
+      applied: true,
+      kind: 'subject',
+      reason: 'vs_connector',
+      groups: [
+        { key: 'A', name: '엔비디아 블랙웰', query: '엔비디아 블랙웰 성능', ref_indices: [1, 2, 3, 4], found: 12 },
+        { key: 'B', name: '구글 TPU', query: '구글 TPU 성능', ref_indices: [], found: 0 },
+        { key: 'C', name: 'AMD MI450', query: 'AMD MI450 성능', ref_indices: [5], found: 3 },
+        { key: 'joint', name: '공통', query: '엔비디아 블랙웰 vs 구글 TPU vs AMD MI450 성능', ref_indices: [6, 7], found: 12 },
+      ],
+    };
+    const base = { question: 'q', expanded_keywords: [], retrieved_count: 1, references };
+    const receive = async (response: Response): Promise<RagStreamReferencesData> => {
+      fetchMock.mockResolvedValueOnce(response);
+      const onReferences = vi.fn<(data: RagStreamReferencesData) => void>();
+      await streamRagAnswer({ question: 'q', compare: {} }, { onReferences });
+      expect(onReferences).toHaveBeenCalledTimes(1);
+      return onReferences.mock.calls[0]![0];
+    };
+    const viaSse = (extra: object) =>
+      receive(
+        sseResponse(
+          `event: references\ndata: ${JSON.stringify({ ...base, ...extra })}\n\n` +
+            `event: done\ndata: {"cited_indices":[],"cited_count":0,"model":"m","elapsed_ms":1}\n\n`,
+        ),
+      );
+    const viaJson = (extra: object) =>
+      receive(jsonResponse({ ...base, answer: '답변', cited_count: 0, model: 'm', elapsed_ms: 1, ...extra }));
+
+    const [groupA] = applied.groups;
+    const malformed: unknown[] = [
+      null,
+      'subject',
+      [applied],
+      { ...applied, applied: 'true' },
+      { ...applied, groups: undefined },
+      { ...applied, groups: { A: groupA } },
+      { ...applied, groups: [groupA, null] },
+      { ...applied, groups: [{ ...groupA, key: 'D' }] },
+      { ...applied, groups: [{ ...groupA, name: undefined }] },
+      { ...applied, groups: [{ ...groupA, query: 1 }] },
+      { ...applied, groups: [{ ...groupA, ref_indices: ['1', '2'] }] },
+      { ...applied, groups: [{ ...groupA, ref_indices: [1.5] }] },
+      { ...applied, groups: [{ ...groupA, ref_indices: 1 }] },
+      { ...applied, groups: [{ ...groupA, found: undefined }] },
+    ];
+    for (const via of [viaSse, viaJson]) {
+      expect((await via({ comparison: applied })).comparison).toEqual(applied);
+      const skipped = { applied: false, kind: null, reason: 'no_cue', groups: [] };
+      expect((await via({ comparison: skipped })).comparison).toEqual(skipped);
+
+      // Old backend, or a malformed echo: the plain analysis screen, with the documents intact.
+      expect('comparison' in (await via({}))).toBe(false);
+      for (const comparison of malformed) {
+        const data = await via({ comparison });
+        expect('comparison' in data, JSON.stringify(comparison)).toBe(false);
+        expect(data.references).toHaveLength(1);
+      }
+    }
+  });
+
   it('honours AbortController cancellation', async () => {
     const controller = new AbortController();
     fetchMock.mockImplementationOnce((_input, init) => {

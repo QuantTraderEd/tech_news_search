@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RagSession, RagStatus, RagTurn } from '../hooks/useRagStream';
-import type { RagReference } from '../types/search';
+import type { RagComparisonEcho, RagReference } from '../types/search';
 import {
   buildConversationInput,
   canAskFollowup,
+  comparisonGroupByRef,
+  comparisonGroupLabel,
   firstTurnConversation,
   followupLimitReached,
   mergeCitedOrder,
@@ -143,5 +145,36 @@ describe('mergeCitedOrder with an allowed set (F2, plan N7)', () => {
     expect(mergeCitedOrder('A [3][4][13]', [3, 4, 13], 13, allowed)).toEqual([3, 13]);
     expect(mergeCitedOrder('', [5, 2], 13, allowed)).toEqual([5]);
     expect(mergeCitedOrder('a [3] b [1]', [1, 3, 2], 4)).toEqual([3, 1, 2]);
+  });
+});
+
+describe('comparison groups (F1-2)', () => {
+  const comparison: RagComparisonEcho = {
+    applied: true,
+    kind: 'subject',
+    reason: 'vs_connector',
+    groups: [
+      { key: 'A', name: '엔비디아 블랙웰', query: '엔비디아 블랙웰 성능', ref_indices: [1, 2, 3, 4], found: 12 },
+      { key: 'B', name: '구글 TPU', query: '구글 TPU 성능', ref_indices: [5, 6, 7, 8], found: 12 },
+      { key: 'joint', name: '공통', query: '엔비디아 블랙웰 vs 구글 TPU 성능 비교', ref_indices: [9, 10, 11, 12], found: 12 },
+    ],
+  };
+
+  it('maps every citation number to its group', () => {
+    const byRef = comparisonGroupByRef(comparison);
+    expect(byRef.size).toBe(12);
+    expect(byRef.get(1)?.key).toBe('A');
+    expect(byRef.get(5)?.key).toBe('B');
+    expect(byRef.get(9)?.key).toBe('joint');
+  });
+
+  it('is empty without an applied comparison', () => {
+    expect(comparisonGroupByRef(null).size).toBe(0);
+    expect(comparisonGroupByRef(undefined).size).toBe(0);
+    expect(comparisonGroupByRef({ ...comparison, applied: false }).size).toBe(0);
+  });
+
+  it('labels the joint group 공통 and the others by key', () => {
+    expect(comparison.groups.map(comparisonGroupLabel)).toEqual(['A', 'B', '공통']);
   });
 });

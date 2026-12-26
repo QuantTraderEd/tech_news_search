@@ -23,6 +23,8 @@ export interface RagAnswerPanelProps {
   onFollowup: (question: string, mode: RagFollowupMode) => void;
   /** F1-1: re-run a failed / aborted / cut-off last follow-up turn. */
   onRetryTurn: (turnId: string) => void;
+  /** F1-2: ask the current question again without the comparison. */
+  onDisableCompare?: () => void;
   onOpenDetail: (id: number, terms: string[]) => void;
   onAuthHelp: () => void;
 }
@@ -38,6 +40,7 @@ export function RagAnswerPanel({
   onAsk,
   onFollowup,
   onRetryTurn,
+  onDisableCompare,
   onOpenDetail,
   onAuthHelp,
 }: RagAnswerPanelProps) {
@@ -82,7 +85,7 @@ export function RagAnswerPanel({
             <h2 className="mt-4 text-lg font-bold text-slate-900">뉴스 · X · 텔레그램을 근거로 한 AI 분석 질의</h2>
             <p className="mx-auto mt-2 max-w-xl text-sm leading-6 text-slate-500">
               자연어로 질문하면 관련 문서를 찾아 종합 분석 리포트를 실시간으로 작성합니다. 본문의 <span className="cite-badge pointer-events-none">1</span>{' '}
-              인용 배지를 누르면 해당 근거 텍스트와 실제 원문 링크로 이동합니다.
+              인용 배지를 누르면 해당 근거 텍스트와 실제 원문 링크로 이동합니다. A vs B처럼 물으면 양쪽 근거를 고르게 찾아 비교합니다.
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
               {RAG_QUICK_CHIPS.map((chip) => (
@@ -149,6 +152,7 @@ export function RagAnswerPanel({
           onRun={onRun}
           onStop={onStop}
           onRetry={onRetryTurn}
+          onDisableCompare={onDisableCompare}
           onOpenDetail={onOpenDetail}
           onAuthHelp={onAuthHelp}
         />

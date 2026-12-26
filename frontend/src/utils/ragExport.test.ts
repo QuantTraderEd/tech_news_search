@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RagSession, RagTurn } from '../hooks/useRagStream';
-import type { RagReference } from '../types/search';
+import type { RagComparisonEcho, RagReference } from '../types/search';
 import { mergeLedger } from './rag';
 import {
   buildConversationMarkdown,
@@ -371,6 +371,49 @@ describe('buildConversationMarkdown', () => {
   it('lists distinct models', () => {
     const md = buildConversationMarkdown(session([t1, { ...t2, model: 'gemini-x' }]));
     expect(md).toContain('- 모델: gemini-3.8-flash, gemini-x');
+  });
+});
+
+describe('comparison line (F1-2)', () => {
+  const comparison: RagComparisonEcho = {
+    applied: true,
+    kind: 'subject',
+    reason: 'vs_connector',
+    groups: [
+      { key: 'A', name: '엔비디아 블랙웰', query: '엔비디아 블랙웰 성능', ref_indices: [1], found: 12 },
+      { key: 'B', name: '구글 TPU', query: '구글 TPU 성능', ref_indices: [2], found: 12 },
+      { key: 'joint', name: '공통', query: '엔비디아 블랙웰 vs 구글 TPU 성능 비교', ref_indices: [3], found: 12 },
+    ],
+  };
+  const refs = [ref(1, 101), ref(2, 102), ref(3, 103)];
+  const first = (echo?: RagComparisonEcho | null) => turn('t1', '엔비디아 블랙웰 vs 구글 TPU 성능 비교', refs, { comparison: echo });
+  const followup = turn('t2', '그중 전력만', [ref(1, 101)]);
+  const lineAfterFilters = (md: string) => {
+    const lines = md.split('\n');
+    return lines[lines.findIndex((l) => l.startsWith('- 조건: ')) + 1];
+  };
+
+  it('adds the comparison line', () => {
+    const line = '- 비교: A 엔비디아 블랙웰 · B 구글 TPU';
+    const compared = session([first(comparison), followup]);
+    expect(lineAfterFilters(buildTurnMarkdown(compared, 0))).toBe(line);
+    expect(lineAfterFilters(buildConversationMarkdown(compared))).toBe(line);
+    expect(buildTurnMarkdown(compared, 1)).not.toContain('- 비교:');
+
+    // Without an applied comparison both documents are what they were, and the line is the only difference.
+    const plain = session([first(), followup]);
+    const skipped = session([first({ applied: false, kind: null, reason: 'no_cue', groups: [] }), followup]);
+    for (const build of [(s: RagSession) => buildTurnMarkdown(s, 0), buildConversationMarkdown]) {
+      expect(build(plain)).not.toContain('- 비교:');
+      expect(build(skipped)).toBe(build(plain));
+      expect(build(compared).replace(`${line}\n`, '')).toBe(build(plain));
+    }
+  });
+
+  it('escapes the compared names', () => {
+    const [a, b, joint] = comparison.groups;
+    const named = { ...comparison, groups: [{ ...a!, name: '*HBM4*' }, { ...b!, name: '_CXL' }, joint!] };
+    expect(lineAfterFilters(buildTurnMarkdown(session([first(named)]), 0))).toBe('- 비교: A \\*HBM4\\* · B \\_CXL');
   });
 });
 

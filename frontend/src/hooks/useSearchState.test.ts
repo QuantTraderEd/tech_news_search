@@ -44,6 +44,7 @@ describe('parseSearchState', () => {
       date_from: '2026-11-01',
       date_to: '2026-11-30',
       has_summary: true,
+      compare: 'auto',
       expand_synonyms: false,
       sort: 'oldest',
       page: 3,
@@ -194,6 +195,7 @@ describe('API mapping', () => {
       date_to: null,
       has_summary: false,
       top_k: 12,
+      compare: {},
     });
     // Paging / sort / synonyms do not affect RAG retrieval → same key.
     expect(getRagRunKey({ ...state, page: 4, sort: 'oldest' })).toBe(getRagRunKey(state));
@@ -373,5 +375,32 @@ describe('trend briefing mode (F1-3)', () => {
     expect(state).toEqual(makeState({ mode: 'briefing' }));
     expect(serializeSearchState(state)).toBe('mode=briefing');
     expect(parseSearchState('?mode=hack').mode).toBe('search');
+  });
+});
+
+describe('compare (F1-2)', () => {
+  it('lives in the URL only as compare=off in AI mode', () => {
+    expect(parseSearchState('?mode=rag&q=a').compare).toBe('auto');
+    expect(parseSearchState('?mode=rag&q=a&compare=OFF').compare).toBe('off');
+    expect(parseSearchState('?mode=rag&q=a&compare=on').compare).toBe('auto');
+    expect(parseSearchState('?q=a&compare=off').compare).toBe('auto'); // 키워드 검색 화면
+    const off = makeState({ mode: 'rag', q: 'a vs b', compare: 'off' });
+    expect(serializeSearchState(off)).toBe('mode=rag&q=a+vs+b&compare=off');
+    expect(serializeSearchState({ ...off, compare: 'auto' })).toBe('mode=rag&q=a+vs+b');
+    expect(applySearchStatePatch(off, { mode: 'search' }).compare).toBe('auto');
+    expect(clearFilters(off).compare).toBe('off');
+    expect(countActiveFilters(off)).toBe(0);
+  });
+
+  it('never writes compare=off outside AI mode', () => {
+    expect(serializeSearchState(makeState({ mode: 'search', q: 'a', compare: 'off' }))).toBe('q=a');
+    expect(serializeSearchState(makeState({ mode: 'briefing', compare: 'off' }))).toBe('mode=briefing');
+  });
+
+  it('sends compare: {} unless turned off', () => {
+    const auto = makeState({ mode: 'rag', q: 'a vs b' });
+    expect(toRagRequest(auto).compare).toEqual({});
+    expect('compare' in toRagRequest({ ...auto, compare: 'off' })).toBe(false);
+    expect(getRagRunKey({ ...auto, compare: 'off' })).not.toBe(getRagRunKey(auto));
   });
 });

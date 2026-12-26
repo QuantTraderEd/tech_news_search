@@ -13,6 +13,8 @@
  */
 
 import type {
+  RagComparisonEcho,
+  RagComparisonGroup,
   RagConversationEcho,
   RagReference,
   RagStreamDeltaData,
@@ -224,6 +226,30 @@ export function parseConversationEcho(value: unknown): RagConversationEcho | und
   };
 }
 
+/**
+ * Validate the F1-2 `comparison` echo. Anything malformed yields `undefined`: the UI then shows a plain analysis
+ * instead of wrong group badges or document counts.
+ */
+export function parseComparisonEcho(value: unknown): RagComparisonEcho | undefined {
+  if (!isRecord(value) || typeof value.applied !== 'boolean' || !Array.isArray(value.groups)) return undefined;
+  const groups: RagComparisonGroup[] = [];
+  for (const group of value.groups as unknown[]) {
+    if (!isRecord(group)) return undefined;
+    const { key, name, query, ref_indices: refIndices, found } = group;
+    if (key !== 'A' && key !== 'B' && key !== 'C' && key !== 'joint') return undefined;
+    if (typeof name !== 'string' || typeof query !== 'string' || !isIntArray(refIndices)) return undefined;
+    // No fallback to 0: the banner would then claim that no document was found.
+    if (typeof found !== 'number' || !Number.isInteger(found)) return undefined;
+    groups.push({ key, name, query, ref_indices: [...refIndices], found });
+  }
+  return {
+    applied: value.applied,
+    kind: value.kind === 'subject' ? 'subject' : null,
+    reason: typeof value.reason === 'string' ? value.reason : '',
+    groups,
+  };
+}
+
 /** Up to MAX_SUGGESTIONS non-empty strings, or null when `value` is not a string array. */
 export function parseSuggestionList(value: unknown): string[] | null {
   if (!Array.isArray(value) || !value.every((q) => typeof q === 'string')) return null;
@@ -265,6 +291,8 @@ export function parseRagStreamEvent(message: SseMessage): RagStreamEvent | null 
       };
       const conversation = parseConversationEcho(payload.conversation);
       if (conversation) data.conversation = conversation;
+      const comparison = parseComparisonEcho(payload.comparison);
+      if (comparison) data.comparison = comparison;
       return { event: 'references', data };
     }
     case 'delta': {

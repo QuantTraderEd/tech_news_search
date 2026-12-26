@@ -10,6 +10,16 @@ from typing import Any, Callable, Iterator, Sequence
 from dataclasses import field, dataclass
 
 from app.config import Settings, get_settings
+from app.rag.compare import (
+    JOINT_KEY,
+    COMPARE_RULES,
+    ComparePlan,
+    CompareInput,
+    merge_groups,
+    comparison_echo,
+    plan_comparison,
+    build_compare_user_prompt,
+)
 from app.rag.excerpt import (
     EXCERPT_NOTE,
     ORIGINAL_HEAD_CHARS,
@@ -114,6 +124,11 @@ class RagReferenceItem:
         }
 
 
+def _with_comparison(payload: dict[str, Any], comparison: dict[str, Any] | None) -> dict[str, Any]:
+    """``payload`` with the F1-2 echo as its last key, or as it is when there is no echo."""
+    return payload if comparison is None else {**payload, "comparison": comparison}
+
+
 @dataclass
 class RagAnswer:
     """Complete RAG response payload combining synthesized analysis and DB-verified references."""
@@ -130,9 +145,11 @@ class RagAnswer:
     finish_reason: str | None = None
     # True when generation ended abnormally, i.e. the answer may be cut off.
     truncated: bool = False
+    # F1-2: the `comparison` echo; None (and no key in the payload) when the request carried no `compare`.
+    comparison: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "question": self.question,
             "answer": self.answer,
             "references": [ref.to_dict() for ref in self.references],
@@ -144,6 +161,7 @@ class RagAnswer:
             "finish_reason": self.finish_reason,
             "truncated": self.truncated,
         }
+        return _with_comparison(payload, self.comparison)
 
 
 @dataclass
@@ -243,6 +261,22 @@ class FollowupLog:
         return " " + " ".join(parts)
 
 
+@dataclass
+class CompareLog:
+    """F1-2 fields of the summary line of a `compare` request: never the side names or the search texts."""
+
+    kind: str = "none"  # subject | none
+    reason: str = ""
+    groups: list[tuple[str, int, int]] = field(default_factory=list)  # (key, documents used, documents found)
+    embedded: int = 0  # query texts that got a vector (0 = keyword-only comparison)
+
+    def render(self) -> str:
+        groups = ",".join(f"{key}:{used}/{found}" for key, used, found in self.groups) or "-"
+        return (
+            f" compare={self.kind} compare_reason={self.reason} compare_groups={groups} compare_embed={self.embedded}"
+        )
+
+
 # I5-10: caps on the filter fields of the request summary line (the API puts no length limit on filter strings).
 FILTER_LOG_MAX_ITEMS = 10  # values shown per list field, the rest becomes `+K`
 FILTER_LOG_ITEM_CHARS = 40  # characters shown per value
@@ -309,6 +343,8 @@ class RagRequestLog:
     followup: FollowupLog | None = None
     # I5-10: the filters the request sent (a `reanalyze` follow-up does not search, so it does not use them).
     filters: SearchFilters | None = None
+    # F1-2: only set for requests that carry `compare` (applied or not) while the feature is on.
+    compare: CompareLog | None = None
 
     def ms_since_start(self) -> float:
         return round((time.perf_counter() - self.started) * 1000.0, 1)
@@ -518,7 +554,7 @@ class RagService:
             level,
             "RAG request: status=%s mode=%s finish_reason=%s truncated=%s docs=%d cited=%d answer_chars=%d "
             "prompt_tokens=%s thoughts_tokens=%s output_tokens=%s retrieve_ms=%s first_delta_ms=%s elapsed_ms=%s "
-            "model=%s thinking_level=%s max_output_tokens=%s%s%s%s question=%r",
+            "model=%s thinking_level=%s max_output_tokens=%s%s%s%s%s question=%r",
             log.status,
             log.mode,
             outcome.finish_reason,
@@ -538,6 +574,7 @@ class RagService:
             render_filter_fields(log.filters),
             f" error={type(log.error).__name__}: {log.error}" if log.error is not None else "",
             log.followup.render() if log.followup is not None else "",
+            log.compare.render() if log.compare is not None else "",
             log.question[:120],
             exc_info=log.error if log.status == "error" else None,
         )
@@ -591,14 +628,21 @@ class RagService:
         filters: SearchFilters | None = None,
         top_k: int = 12,
         conversation: ConversationInput | None = None,
+        compare: CompareInput | None = None,
     ) -> RagAnswer:
         """Retrieve relevant documents and synthesize a grounded answer with real DB URLs.
 
         ``conversation`` (F1-1, validated by ``followup.validate_conversation``) switches to the conversation path and
         returns a ``RagConversationAnswer``; without it (or with ``RAG_FOLLOWUP_ENABLED=false``) nothing changes.
+        ``compare`` (F1-2) searches the sides of an "A vs B" first question separately and adds the ``comparison``
+        echo; without it (or with ``RAG_COMPARE_ENABLED=false``) nothing changes.
         """
+        if not self.settings.rag_compare_enabled:
+            compare = None
         if conversation is not None and self.settings.rag_followup_enabled:
-            return self._ask_conversation(question, filters=filters, top_k=top_k, conversation=conversation)
+            return self._ask_conversation(
+                question, filters=filters, top_k=top_k, conversation=conversation, compare=compare
+            )
         started = time.perf_counter()
         cleaned_q = (question or "").strip()
         if not cleaned_q:
@@ -606,13 +650,8 @@ class RagService:
 
         log = RagRequestLog(mode="json", question=cleaned_q, started=started, filters=filters)
         try:
-            docs, expanded_keywords = self.retriever.retrieve(
-                cleaned_q,
-                filters=filters,
-                top_k=top_k,
-            )
-            log.retrieve_ms = log.ms_since_start()
-            log.retrieved_count = len(docs)
+            first = self._plan_first_turn(cleaned_q, filters, top_k, compare, log)
+            docs, expanded_keywords = first.docs, first.expanded_keywords
 
             if not docs:
                 log.status = "no_docs"
@@ -625,10 +664,10 @@ class RagService:
                     cited_count=0,
                     model=self.settings.gemini_rag_model,
                     elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    comparison=first.comparison,
                 )
 
-            user_prompt = self._user_prompt(cleaned_q, docs, expanded_keywords)
-            answer_text = self._generate_answer(_SYSTEM_INSTRUCTION, user_prompt, log.outcome)
+            answer_text = self._generate_answer(first.system, first.user_prompt, log.outcome)
             cited_list = extract_cited_indices(answer_text, len(docs))
             references = _docs_to_references(docs, set(cited_list))
             log.answer_chars = len(answer_text)
@@ -646,6 +685,7 @@ class RagService:
                 elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
                 finish_reason=log.outcome.finish_reason,
                 truncated=log.outcome.truncated,
+                comparison=first.comparison,
             )
         except Exception as exc:
             log.status, log.error = "error", exc
@@ -660,6 +700,7 @@ class RagService:
         filters: SearchFilters | None = None,
         top_k: int = 12,
         conversation: ConversationInput | None = None,
+        compare: CompareInput | None = None,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield SSE events: ('references', ...), ('delta', ...), ('done', ...).
 
@@ -667,10 +708,14 @@ class RagService:
         One summary line is logged per request, including client aborts and mid-stream errors
         (which reach the browser only as an SSE `error` frame after the HTTP 200 was sent).
         With ``conversation`` (F1-1) the `references` event carries the `conversation` echo and a `suggestions`
-        event may follow `done`.
+        event may follow `done`. With ``compare`` (F1-2, see ``ask``) it carries the `comparison` echo as last key.
         """
+        if not self.settings.rag_compare_enabled:
+            compare = None
         if conversation is not None and self.settings.rag_followup_enabled:
-            yield from self._ask_stream_conversation(question, filters=filters, top_k=top_k, conversation=conversation)
+            yield from self._ask_stream_conversation(
+                question, filters=filters, top_k=top_k, conversation=conversation, compare=compare
+            )
             return
         started = time.perf_counter()
         cleaned_q = (question or "").strip()
@@ -680,24 +725,22 @@ class RagService:
         log = RagRequestLog(mode="stream", question=cleaned_q, started=started, filters=filters)
         collected_chunks: list[str] = []
         try:
-            docs, expanded_keywords = self.retriever.retrieve(
-                cleaned_q,
-                filters=filters,
-                top_k=top_k,
-            )
-            log.retrieve_ms = log.ms_since_start()
-            log.retrieved_count = len(docs)
+            first = self._plan_first_turn(cleaned_q, filters, top_k, compare, log)
+            docs, expanded_keywords = first.docs, first.expanded_keywords
 
             if not docs:
                 log.status = "no_docs"
                 yield (
                     "references",
-                    {
-                        "question": cleaned_q,
-                        "expanded_keywords": expanded_keywords,
-                        "retrieved_count": 0,
-                        "references": [],
-                    },
+                    _with_comparison(
+                        {
+                            "question": cleaned_q,
+                            "expanded_keywords": expanded_keywords,
+                            "retrieved_count": 0,
+                            "references": [],
+                        },
+                        first.comparison,
+                    ),
                 )
                 yield ("delta", {"text": _NO_DOCS_MESSAGE})
                 yield (
@@ -717,16 +760,18 @@ class RagService:
             initial_refs = _docs_to_references(docs, set())
             yield (
                 "references",
-                {
-                    "question": cleaned_q,
-                    "expanded_keywords": expanded_keywords,
-                    "retrieved_count": len(docs),
-                    "references": [ref.to_dict() for ref in initial_refs],
-                },
+                _with_comparison(
+                    {
+                        "question": cleaned_q,
+                        "expanded_keywords": expanded_keywords,
+                        "retrieved_count": len(docs),
+                        "references": [ref.to_dict() for ref in initial_refs],
+                    },
+                    first.comparison,
+                ),
             )
 
-            user_prompt = self._user_prompt(cleaned_q, docs, expanded_keywords)
-            for chunk_text in self._stream_answer_chunks(_SYSTEM_INSTRUCTION, user_prompt, log.outcome):
+            for chunk_text in self._stream_answer_chunks(first.system, first.user_prompt, log.outcome):
                 if log.first_delta_ms is None:
                     log.first_delta_ms = log.ms_since_start()
                 collected_chunks.append(chunk_text)
@@ -760,6 +805,96 @@ class RagService:
             self._log_request(log)
 
     # -----------------------------------------------------------------------------------------------------------------
+    # First turn: plain request, `conversation` without turns, and the F1-2 comparison
+    # -----------------------------------------------------------------------------------------------------------------
+
+    def _plan_first_turn(
+        self,
+        question: str,
+        filters: SearchFilters | None,
+        top_k: int,
+        compare: CompareInput | None,
+        log: RagRequestLog,
+    ) -> _FirstTurn:
+        """Retrieve the documents (numbered 1..K) and build the prompt of a first question (JSON and SSE, any path).
+
+        Without an applied comparison the retrieval call and the prompt are those of a request without ``compare``.
+        """
+        comparison: dict[str, Any] | None = None
+        if compare is not None:
+            plan = plan_comparison(question, top_k=top_k, first_turn=True)
+            if plan.applied:
+                return self._plan_compared_turn(question, filters, top_k, plan, log)
+            log.compare = CompareLog(reason=plan.reason)
+            comparison = comparison_echo(plan, None, ())
+        docs, expanded_keywords = self.retriever.retrieve(question, filters=filters, top_k=top_k)
+        log.retrieve_ms = log.ms_since_start()
+        log.retrieved_count = len(docs)
+        return _FirstTurn(
+            docs=docs,
+            expanded_keywords=expanded_keywords,
+            system=_SYSTEM_INSTRUCTION,
+            user_prompt=self._user_prompt(question, docs, expanded_keywords) if docs else "",
+            comparison=comparison,
+        )
+
+    def _plan_compared_turn(
+        self,
+        question: str,
+        filters: SearchFilters | None,
+        top_k: int,
+        plan: ComparePlan,
+        log: RagRequestLog,
+    ) -> _FirstTurn:
+        """One search per group of an applied comparison (one embedding call for all), merged into numbers 1..K.
+
+        K is ``top_k`` plus the joint group's extra documents (``RAG_COMPARE_JOINT_EXTRA_DOCS``).
+        """
+        extra = self.settings.rag_compare_joint_extra_docs
+        clog = log.compare = CompareLog(kind=plan.kind or "none", reason=plan.reason)
+        texts = list(dict.fromkeys(group.query for group in plan.groups))
+        vectors = dict(zip(texts, self.retriever.embed_questions(texts), strict=True))
+        clog.embedded = sum(vec is not None for vec in vectors.values())
+        # `query_vec` is passed even when it is None: without it every group would embed its text again.
+        results = [
+            self.retriever.retrieve(group.query, filters=filters, top_k=top_k + extra, query_vec=vectors[group.query])
+            for group in plan.groups
+        ]
+        found = [len(group_docs) for group_docs, _ in results]
+        merged = merge_groups([[doc.id for doc in group_docs] for group_docs, _ in results], top_k, joint_extra=extra)
+        # Each document is the object found by the group that owns it (its relevant text and chunk fit that side).
+        docs_by_id = [{doc.id: doc for doc in group_docs} for group_docs, _ in results]
+        grouped_docs: list[list[tuple[int, RetrievedDoc]]] = [[] for _ in plan.groups]
+        for number, group_index, doc_id in merged.numbered:
+            grouped_docs[group_index].append((number, docs_by_id[group_index][doc_id]))
+        docs = [doc for numbered_docs in grouped_docs for _, doc in numbered_docs]
+        clog.groups = [
+            (group.key, len(used), count) for group, used, count in zip(plan.groups, grouped_docs, found, strict=True)
+        ]
+        log.retrieve_ms = log.ms_since_start()
+        log.retrieved_count = len(docs)
+
+        keywords_by_group = [keywords for _, keywords in results]
+        # The whole question's keywords first, then those of the sides.
+        ordered = sorted(zip(plan.groups, keywords_by_group, strict=True), key=lambda item: item[0].key != JOINT_KEY)
+        expanded_keywords: dict[str, str] = {}
+        for _, keywords in ordered:
+            for keyword in keywords:
+                expanded_keywords.setdefault(keyword.lower(), keyword)
+        user_prompt = ""
+        if docs:
+            user_prompt = build_compare_user_prompt(
+                question, plan, grouped_docs, keywords_by_group, self._head_extra(), self._doc_block_renderer()
+            )
+        return _FirstTurn(
+            docs=docs,
+            expanded_keywords=list(expanded_keywords.values()),
+            system=_SYSTEM_INSTRUCTION + COMPARE_RULES,
+            user_prompt=user_prompt,
+            comparison=comparison_echo(plan, merged, found),
+        )
+
+    # -----------------------------------------------------------------------------------------------------------------
     # F1-1: conversation path (multi-turn follow-up questions + suggested question chips)
     # -----------------------------------------------------------------------------------------------------------------
 
@@ -768,7 +903,7 @@ class RagService:
         return settings.rag_excerpt_head_extra_chars if settings.rag_excerpt_head_extra_enabled else 0
 
     def _doc_block_renderer(self) -> RenderBlock:
-        """Reference block renderer of the follow-up prompt, with the same Telegram summary switch as the first turn."""
+        """Block renderer of the follow-up and comparison prompts, with the plain prompt's Telegram summary switch."""
         return functools.partial(_render_doc_block, telegram_summary=self.settings.rag_telegram_summary_enabled)
 
     def _plan_turn(
@@ -778,27 +913,35 @@ class RagService:
         top_k: int,
         conversation: ConversationInput,
         flog: FollowupLog,
+        compare: CompareInput | None,
+        log: RagRequestLog,
     ) -> _TurnPlan:
         """Retrieve / reload the documents of this turn, number them and build the prompt (shared by JSON and SSE)."""
         settings = self.settings
         turns = conversation.turns
         if not turns:
             # First turn: the same retrieval and prompt as a request without `conversation` (byte-identical).
-            docs, expanded_keywords = self.retriever.retrieve(question, filters=filters, top_k=top_k)
-            numbers = list(range(1, len(docs) + 1))
+            first = self._plan_first_turn(question, filters, top_k, compare, log)
+            numbers = list(range(1, len(first.docs) + 1))
             flog.mode, flog.mode_reason = MODE_SEARCH, "first_turn"
-            flog.prompt_docs = flog.new_docs = len(docs)
+            flog.prompt_docs = flog.new_docs = len(first.docs)
             return _TurnPlan(
-                system=_SYSTEM_INSTRUCTION,
-                user_prompt=self._user_prompt(question, docs, expanded_keywords) if docs else "",
-                docs=docs,
+                system=first.system,
+                user_prompt=first.user_prompt,
+                docs=first.docs,
                 numbers=numbers,
-                expanded_keywords=expanded_keywords,
+                expanded_keywords=first.expanded_keywords,
                 echo=self._echo(conversation, MODE_SEARCH, "first_turn", numbers, numbers, [], []),
                 empty_message=_NO_DOCS_MESSAGE,
                 questions=[question],
+                comparison=first.comparison,
             )
 
+        comparison: dict[str, Any] | None = None
+        if compare is not None:  # F1-2 compares first questions only: a follow-up just says so
+            compare_plan = plan_comparison(question, top_k=top_k, first_turn=False)
+            log.compare = CompareLog(reason=compare_plan.reason)
+            comparison = comparison_echo(compare_plan, None, ())
         ledger = conversation.ledger
         previous_questions = [turn.question for turn in turns]
         if conversation.mode == MODE_AUTO:
@@ -859,6 +1002,7 @@ class RagService:
             ),
             empty_message=_NO_DOCS_MESSAGE if mode == MODE_SEARCH else _NO_CARRIED_DOCS_MESSAGE,
             questions=[*previous_questions, question],
+            comparison=comparison,
         )
 
     def _suggestions_wanted(self, conversation: ConversationInput) -> bool:
@@ -962,6 +1106,7 @@ class RagService:
         filters: SearchFilters | None,
         top_k: int,
         conversation: ConversationInput,
+        compare: CompareInput | None,
     ) -> RagConversationAnswer:
         """JSON variant of the conversation path (same plan / prompt / numbering as the stream)."""
         started = time.perf_counter()
@@ -973,7 +1118,7 @@ class RagService:
         flog = FollowupLog(turn=conversation.turn, requested_mode=conversation.mode)
         log = RagRequestLog(mode="json", question=cleaned_q, started=started, followup=flog, filters=filters)
         try:
-            plan = self._plan_turn(cleaned_q, filters, top_k, conversation, flog)
+            plan = self._plan_turn(cleaned_q, filters, top_k, conversation, flog, compare, log)
             log.retrieve_ms = log.ms_since_start()
             log.retrieved_count = len(plan.docs)
 
@@ -991,6 +1136,7 @@ class RagService:
                     cited_count=0,
                     model=self.settings.gemini_rag_model,
                     elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    comparison=plan.comparison,
                     conversation=plan.echo,
                     suggested_questions=[],
                 )
@@ -1022,6 +1168,7 @@ class RagService:
                 elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
                 finish_reason=log.outcome.finish_reason,
                 truncated=log.outcome.truncated,
+                comparison=plan.comparison,
                 conversation=plan.echo,
                 suggested_questions=suggestions,
             )
@@ -1038,6 +1185,7 @@ class RagService:
         filters: SearchFilters | None,
         top_k: int,
         conversation: ConversationInput,
+        compare: CompareInput | None,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """SSE variant: references(+conversation) -> delta... -> done -> suggestions (only when there are some)."""
         started = time.perf_counter()
@@ -1050,7 +1198,7 @@ class RagService:
         log = RagRequestLog(mode="stream", question=cleaned_q, started=started, followup=flog, filters=filters)
         collected_chunks: list[str] = []
         try:
-            plan = self._plan_turn(cleaned_q, filters, top_k, conversation, flog)
+            plan = self._plan_turn(cleaned_q, filters, top_k, conversation, flog, compare, log)
             log.retrieve_ms = log.ms_since_start()
             log.retrieved_count = len(plan.docs)
 
@@ -1061,13 +1209,16 @@ class RagService:
                 ) or "skipped_no_docs"
                 yield (
                     "references",
-                    {
-                        "question": cleaned_q,
-                        "expanded_keywords": plan.expanded_keywords,
-                        "retrieved_count": 0,
-                        "references": [],
-                        "conversation": plan.echo,
-                    },
+                    _with_comparison(
+                        {
+                            "question": cleaned_q,
+                            "expanded_keywords": plan.expanded_keywords,
+                            "retrieved_count": 0,
+                            "references": [],
+                            "conversation": plan.echo,
+                        },
+                        plan.comparison,
+                    ),
                 )
                 yield ("delta", {"text": plan.empty_message})
                 yield (
@@ -1086,13 +1237,16 @@ class RagService:
             initial_refs = _docs_to_references(plan.docs, set(), plan.numbers)
             yield (
                 "references",
-                {
-                    "question": cleaned_q,
-                    "expanded_keywords": plan.expanded_keywords,
-                    "retrieved_count": len(plan.docs),
-                    "references": [ref.to_dict() for ref in initial_refs],
-                    "conversation": plan.echo,
-                },
+                _with_comparison(
+                    {
+                        "question": cleaned_q,
+                        "expanded_keywords": plan.expanded_keywords,
+                        "retrieved_count": len(plan.docs),
+                        "references": [ref.to_dict() for ref in initial_refs],
+                        "conversation": plan.echo,
+                    },
+                    plan.comparison,
+                ),
             )
 
             for chunk_text in self._stream_answer_chunks(plan.system, plan.user_prompt, log.outcome):
@@ -1144,6 +1298,17 @@ class RagService:
 
 
 @dataclass
+class _FirstTurn:
+    """Documents (numbered 1..K) and prompt of a first question, compared (F1-2) or not."""
+
+    docs: list[RetrievedDoc]
+    expanded_keywords: list[str]
+    system: str
+    user_prompt: str  # "" when there are no documents
+    comparison: dict[str, Any] | None  # the response's echo; None when the request carried no `compare`
+
+
+@dataclass
 class _TurnPlan:
     """Documents, numbers and prompt of one conversation turn (F1-1)."""
 
@@ -1155,3 +1320,4 @@ class _TurnPlan:
     echo: dict[str, Any]
     empty_message: str
     questions: list[str]  # the conversation's questions including this one (suggestion prompt)
+    comparison: dict[str, Any] | None = None  # F1-2 echo

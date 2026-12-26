@@ -23,11 +23,19 @@ import type { RagSession, RagTurn } from '../hooks/useRagStream';
 import { readTelegramMetadata, type RagReference } from '../types/search';
 import { formatDateTime, formatNumber } from '../utils/format';
 import { termsFromQuery } from '../utils/highlight';
-import { describeIncompleteAnswer, mergeCitedOrder, orderReferences, turnCitationScope } from '../utils/rag';
+import {
+  comparisonGroupByRef,
+  comparisonGroupLabel,
+  describeIncompleteAnswer,
+  mergeCitedOrder,
+  orderReferences,
+  turnCitationScope,
+} from '../utils/rag';
 import { buildTurnMarkdown, canExportTurn, turnExportFilename } from '../utils/ragExport';
 import { displayUrl, safeExternalUrl } from '../utils/url';
 import { HighlightText } from './HighlightText';
 import { MarkdownLite } from './MarkdownLite';
+import { RagCompareBanner } from './RagCompareBanner';
 import { RagExportActions } from './RagExportActions';
 import { SourceBadge } from './SourceBadge';
 
@@ -111,6 +119,7 @@ function ReferenceCard({
   cardId,
   cited,
   isNew,
+  groupLabel,
   highlighted,
   terms,
   onOpenDetail,
@@ -119,6 +128,8 @@ function ReferenceCard({
   cardId: string;
   cited: boolean;
   isNew: boolean;
+  /** F1-2: comparison group the document was found for. */
+  groupLabel?: string;
   highlighted: boolean;
   terms: string[];
   onOpenDetail: (id: number, terms: string[]) => void;
@@ -144,6 +155,12 @@ function ReferenceCard({
         >
           {reference.ref_index}
         </span>
+        {groupLabel && (
+          <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-md bg-indigo-50 px-1.5 font-bold text-indigo-700 ring-1 ring-inset ring-indigo-200">
+            <span className="sr-only">비교 묶음 </span>
+            {groupLabel}
+          </span>
+        )}
         <SourceBadge sourceType={reference.source_type} source={reference.source} label={reference.source_label} />
         {reference.source_type === 'news' &&
           reference.categories.map((c) => (
@@ -242,6 +259,8 @@ export interface RagTurnSectionProps {
   onRun: () => void;
   onStop: () => void;
   onRetry: (turnId: string) => void;
+  /** F1-2: ask the first question again without the comparison (used by the first turn only). */
+  onDisableCompare?: () => void;
   onOpenDetail: (id: number, terms: string[]) => void;
   onAuthHelp: () => void;
 }
@@ -260,6 +279,7 @@ export function RagTurnSection({
   onRun,
   onStop,
   onRetry,
+  onDisableCompare,
   onOpenDetail,
   onAuthHelp,
 }: RagTurnSectionProps) {
@@ -291,6 +311,12 @@ export function RagTurnSection({
   );
   const { cited, others } = useMemo(() => orderReferences(references, citedOrder), [references, citedOrder]);
   const newSet = useMemo(() => new Set(isFirst ? [] : turn.newRefIndices), [isFirst, turn.newRefIndices]);
+  // Comparison applies to the first question only; follow-up cards carry no group even when they reuse its numbers.
+  const comparison = isFirst ? turn.comparison : null;
+  const groupLabelByRef = useMemo(
+    () => new Map([...comparisonGroupByRef(comparison)].map(([n, group]) => [n, comparisonGroupLabel(group)])),
+    [comparison],
+  );
   const terms = useMemo(() => [...turn.expandedKeywords, ...termsFromQuery(turn.question)], [turn.expandedKeywords, turn.question]);
   const titleByIndex = useMemo(
     () => new Map(references.map((r) => [r.ref_index, `[${r.ref_index}] ${r.source_label} · ${r.title}`])),
@@ -360,6 +386,7 @@ export function RagTurnSection({
                 cardId={ragRefCardId(turnNumber, ref.ref_index)}
                 cited
                 isNew={newSet.has(ref.ref_index)}
+                groupLabel={groupLabelByRef.get(ref.ref_index)}
                 highlighted={highlighted === ref.ref_index}
                 terms={terms}
                 onOpenDetail={onOpenDetail}
@@ -382,6 +409,7 @@ export function RagTurnSection({
                 cardId={ragRefCardId(turnNumber, ref.ref_index)}
                 cited={false}
                 isNew={newSet.has(ref.ref_index)}
+                groupLabel={groupLabelByRef.get(ref.ref_index)}
                 highlighted={highlighted === ref.ref_index}
                 terms={terms}
                 onOpenDetail={onOpenDetail}
@@ -453,6 +481,7 @@ export function RagTurnSection({
 
         <div className="px-4 py-4 sm:px-6 sm:py-5">
           <p className="text-sm font-semibold text-indigo-700">Q. {turn.question}</p>
+          <RagCompareBanner comparison={comparison} onDisable={stale ? undefined : onDisableCompare} />
           {(turn.retrievedCount > 0 || turn.expandedKeywords.length > 0) && (
             <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
               <span>
