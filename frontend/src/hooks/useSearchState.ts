@@ -2,8 +2,8 @@
  * Search / RAG UI state ↔ browser URL query-string two-way synchronization.
  *
  * Every condition (mode, q, source_type, media, twitter_user, telegram_channel, category,
- * date_from, date_to, has_summary, expand_synonyms, sort, page) lives in the URL so results are
- * bookmarkable / shareable, and Back / Forward (`popstate`) restores the exact previous view.
+ * date_from, date_to, has_summary, compare, expand_synonyms, sort, page) lives in the URL so results
+ * are bookmarkable / shareable, and Back / Forward (`popstate`) restores the exact previous view.
  *
  * Pure helpers (parse / serialize / patch / API mapping) are exported for unit tests.
  */
@@ -31,6 +31,8 @@ export interface SearchState {
   date_from: string;
   date_to: string;
   has_summary: boolean;
+  /** AI mode only (F1-2): 'auto' lets the server detect "A vs B" questions, 'off' asks for a plain analysis. */
+  compare: 'auto' | 'off';
   expand_synonyms: boolean;
   /** null = backend auto (relevance with a query, latest without). */
   sort: SortOrder | null;
@@ -52,6 +54,7 @@ export const DEFAULT_SEARCH_STATE: Readonly<SearchState> = Object.freeze({
   date_from: '',
   date_to: '',
   has_summary: false,
+  compare: 'auto',
   expand_synonyms: true,
   sort: null,
   page: 1,
@@ -72,6 +75,7 @@ export const URL_KEYS = [
   'date_from',
   'date_to',
   'has_summary',
+  'compare',
   'expand_synonyms',
   'sort',
   'page',
@@ -133,8 +137,11 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
   const parsedSort = (SORT_VALUES as readonly string[]).includes(sortRaw) ? (sortRaw as SortOrder) : null;
   const sort = parsedSort && (sourceType === 'telegram' || !isTelegramOnlySort(parsedSort)) ? parsedSort : null;
 
+  const mode: AppMode = modeRaw === 'rag' || modeRaw === 'briefing' ? modeRaw : 'search';
+  const compareRaw = params.get('compare')?.trim().toLowerCase();
+
   return {
-    mode: modeRaw === 'rag' || modeRaw === 'briefing' ? modeRaw : 'search',
+    mode,
     q: (params.get('q') ?? '').trim().slice(0, MAX_QUERY_LENGTH),
     source_type: sourceType,
     media: normalizeList(params.get('media'), 'media'),
@@ -144,6 +151,7 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
     date_from: dateFrom,
     date_to: dateTo,
     has_summary: parseBool(params.get('has_summary'), DEFAULT_SEARCH_STATE.has_summary),
+    compare: mode === 'rag' && compareRaw === 'off' ? 'off' : 'auto',
     expand_synonyms: parseBool(params.get('expand_synonyms'), DEFAULT_SEARCH_STATE.expand_synonyms),
     sort,
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.min(pageRaw, MAX_PAGE) : 1,
@@ -182,6 +190,9 @@ export function serializeSearchState(state: SearchState): string {
         break;
       case 'has_summary':
         if (state.has_summary) params.set(key, 'true');
+        break;
+      case 'compare':
+        if (state.mode === 'rag' && state.compare === 'off') params.set(key, 'off');
         break;
       case 'expand_synonyms':
         if (!state.expand_synonyms) params.set(key, 'false');
@@ -286,6 +297,7 @@ export function toRagRequest(state: SearchState, topK = 12): RagAskRequest {
     date_to: state.date_to || null,
     has_summary: state.has_summary,
     top_k: topK,
+    ...(state.compare === 'auto' ? { compare: {} } : {}),
   };
 }
 

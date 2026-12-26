@@ -3,8 +3,8 @@
  *
  * Produces a plain data structure (no HTML strings) that React renders as elements:
  * headings (#..####), bullet / ordered lists (with one nesting level), blockquotes, horizontal
- * rules, GFM pipe tables, fenced code blocks (``` / ~~~), paragraphs, and inline **bold**, `code`,
- * and citation badges `[1]`, `[1, 2]`.
+ * rules, GFM pipe tables, fenced code blocks (``` / ~~~), paragraphs, and inline **bold**, *emphasis*,
+ * `code`, `<br>` line breaks, and citation badges `[1]`, `[1, 2]`. Any other HTML tag stays literal text.
  * Unclosed markers during streaming simply render as literal text until completed; an unclosed code
  * fence renders as an open code block, and a table appears as soon as its delimiter row starts.
  */
@@ -12,6 +12,8 @@
 export type InlineToken =
   | { type: 'text'; text: string }
   | { type: 'bold'; children: InlineToken[] }
+  | { type: 'em'; children: InlineToken[] }
+  | { type: 'br' }
   | { type: 'code'; text: string }
   | { type: 'cite'; indices: number[]; raw: string };
 
@@ -57,7 +59,16 @@ export function extractCitedIndices(text: string, maxIndex: number, allowed?: Re
   return cited;
 }
 
-const INLINE_RE = /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]/g;
+/**
+ * Alternatives: bold (`**` / `__`), code, citation, line-break tag, emphasis. Emphasis is deliberately narrow so
+ * that multiplication signs (`256*256*2`, `2 * 3`), footnote asterisks (`10억 달러*`) and escaped ones (`\*`)
+ * stay literal.
+ * No lookbehind: browsers without it (Safari < 16.4) would reject the whole bundle as a syntax error, so
+ * `parseInline` checks the character before an opening `*` itself.
+ */
+const INLINE_RE =
+  /\*\*(.+?)\*\*|__(.+?)__|`([^`\n]+?)`|\[(\d+(?:\s*,\s*\d+)*)\]|(<[bB][rR](?: ?\/)?>)|\*(?!\s)([^*\n]*[^*\s\\])\*(?![A-Za-z0-9*])/g;
+const EM_BLOCKING_PREV_RE = /[A-Za-z0-9*\\]/;
 
 export function parseInline(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
@@ -69,10 +80,17 @@ export function parseInline(text: string): InlineToken[] {
     else tokens.push({ type: 'text', text: value });
   };
 
-  for (const match of text.matchAll(INLINE_RE)) {
-    const index = match.index ?? 0;
+  // Own copy per call: `lastIndex` is moved by hand below and must not leak into the recursive calls.
+  const re = new RegExp(INLINE_RE);
+  for (let match = re.exec(text); match; match = re.exec(text)) {
+    const index = match.index;
+    const [raw, bold1, bold2, code, cite, br, em] = match;
+    if (em !== undefined && EM_BLOCKING_PREV_RE.test(text.charAt(index - 1))) {
+      // Not an opening `*`: rescan right after it so that tokens inside the rejected span survive.
+      re.lastIndex = index + 1;
+      continue;
+    }
     pushText(text.slice(lastIndex, index));
-    const [raw, bold1, bold2, code, cite] = match;
     if (bold1 !== undefined || bold2 !== undefined) {
       tokens.push({ type: 'bold', children: parseInline(bold1 ?? bold2 ?? '') });
     } else if (code !== undefined) {
@@ -83,6 +101,10 @@ export function parseInline(text: string): InlineToken[] {
         .map((n) => Number.parseInt(n.trim(), 10))
         .filter((n) => Number.isInteger(n) && n > 0);
       tokens.push({ type: 'cite', indices, raw });
+    } else if (br !== undefined) {
+      tokens.push({ type: 'br' });
+    } else if (em !== undefined) {
+      tokens.push({ type: 'em', children: parseInline(em) });
     }
     lastIndex = index + raw.length;
   }

@@ -24,7 +24,11 @@ function onlyCode(source: string): CodeBlock {
 /** Plain-text view of table cells for compact assertions. */
 const cellText = (cell: InlineToken[]): string =>
   cell
-    .map((t) => (t.type === 'text' || t.type === 'code' ? t.text : t.type === 'cite' ? t.raw : cellText(t.children)))
+    .map((t) => {
+      if (t.type === 'text' || t.type === 'code') return t.text;
+      if (t.type === 'cite') return t.raw;
+      return t.type === 'br' ? '\n' : cellText(t.children);
+    })
     .join('');
 
 describe('extractCitedIndices (mirrors backend)', () => {
@@ -71,6 +75,123 @@ describe('parseInline', () => {
 
   it('leaves markdown links and HTML as plain text', () => {
     expect(parseInline('<b>x</b> [링크](javascript:alert(1))')).toEqual([{ type: 'text', text: '<b>x</b> [링크](javascript:alert(1))' }]);
+  });
+
+  describe('line-break tags', () => {
+    const broken: InlineToken[] = [{ type: 'text', text: 'a' }, { type: 'br' }, { type: 'text', text: 'b' }];
+
+    it.each(['a<br>b', 'a<br/>b', 'a<br />b', 'a<BR>b'])('turns the tag in %s into a br token', (source) => {
+      expect(parseInline(source)).toEqual(broken);
+    });
+
+    it('keeps the tag literal inside inline code', () => {
+      expect(parseInline('`a<br>b`')).toEqual([{ type: 'code', text: 'a<br>b' }]);
+    });
+
+    it('breaks the line inside bold and emphasis', () => {
+      expect(parseInline('**a<br>b**')).toEqual([{ type: 'bold', children: broken }]);
+      expect(parseInline('*a<br>b*')).toEqual([{ type: 'em', children: broken }]);
+    });
+
+    it.each(['a<b>c</b>', '<script>x</script>', '<br onclick=x>', '< br>'])('leaves %s as plain text', (source) => {
+      expect(parseInline(source)).toEqual(txt(source));
+    });
+  });
+
+  describe('single-asterisk emphasis', () => {
+    it('tokenizes *text* and parses citations and code inside it', () => {
+      expect(parseInline('*근거 없음*')).toEqual([{ type: 'em', children: txt('근거 없음') }]);
+      expect(parseInline('수치는 *문서에 없음* [3]')).toEqual([
+        { type: 'text', text: '수치는 ' },
+        { type: 'em', children: txt('문서에 없음') },
+        { type: 'text', text: ' ' },
+        { type: 'cite', indices: [3], raw: '[3]' },
+      ]);
+      expect(parseInline('*a [1] `b`*')).toEqual([
+        {
+          type: 'em',
+          children: [
+            { type: 'text', text: 'a ' },
+            { type: 'cite', indices: [1], raw: '[1]' },
+            { type: 'text', text: ' ' },
+            { type: 'code', text: 'b' },
+          ],
+        },
+      ]);
+      expect(parseInline('*a [1] b*')).toEqual([
+        {
+          type: 'em',
+          children: [
+            { type: 'text', text: 'a ' },
+            { type: 'cite', indices: [1], raw: '[1]' },
+            { type: 'text', text: ' b' },
+          ],
+        },
+      ]);
+    });
+
+    it('allows brackets and Korean letters right outside the asterisks', () => {
+      expect(parseInline('(*추정치*)')).toEqual([
+        { type: 'text', text: '(' },
+        { type: 'em', children: txt('추정치') },
+        { type: 'text', text: ')' },
+      ]);
+      expect(parseInline('값은*추정*이다')).toEqual([
+        { type: 'text', text: '값은' },
+        { type: 'em', children: txt('추정') },
+        { type: 'text', text: '이다' },
+      ]);
+    });
+
+    it.each(['256*256*2', '2 * 3 * 4', 'a*b*c', '매출 10억 달러* (추정)', '*닫히지 않음', '*a *', '*a*b', '*a*1', '5*a*', '* a*'])(
+      'leaves %s as plain text',
+      (source) => {
+        expect(parseInline(source)).toEqual(txt(source));
+      },
+    );
+
+    it('opens right after a citation', () => {
+      expect(parseInline('[1]*x*')).toEqual([
+        { type: 'cite', indices: [1], raw: '[1]' },
+        { type: 'em', children: txt('x') },
+      ]);
+    });
+
+    it.each([
+      ['a*b [1] *c*', ' '],
+      ['a*b [1]* *c*', '* '],
+    ])('keeps the citation and emphasis after the rejected asterisk in %s', (source, between) => {
+      expect(parseInline(source)).toEqual([
+        { type: 'text', text: 'a*b ' },
+        { type: 'cite', indices: [1], raw: '[1]' },
+        { type: 'text', text: between },
+        { type: 'em', children: txt('c') },
+      ]);
+    });
+
+    it.each(['**a*', '*a**'])('leaves the unbalanced %s as plain text', (source) => {
+      expect(parseInline(source)).toEqual(txt(source));
+    });
+
+    it.each(['가\\*나\\*', '\\*글*', '*글\\*'])('leaves the backslash-escaped %s as plain text', (source) => {
+      expect(parseInline(source)).toEqual(txt(source));
+    });
+
+    it('still finds emphasis after an escaped asterisk', () => {
+      expect(parseInline('\\*a* *b*')).toEqual([
+        { type: 'text', text: '\\*a* ' },
+        { type: 'em', children: txt('b') },
+      ]);
+    });
+
+    it('does not change **bold**', () => {
+      expect(parseInline('**굵게**')).toEqual([{ type: 'bold', children: txt('굵게') }]);
+      expect(parseInline('**a** *b*')).toEqual([
+        { type: 'bold', children: txt('a') },
+        { type: 'text', text: ' ' },
+        { type: 'em', children: txt('b') },
+      ]);
+    });
   });
 });
 
@@ -202,6 +323,17 @@ describe('parseMarkdown — GFM tables', () => {
     ]);
   });
 
+  it('splits a cell into lines on <br> and keeps its citations', () => {
+    const table = onlyTable('| 항목 | 내용 |\n|---|---|\n| 수율 | - 1c D램: 50~60% [3]<br>- 최종 수율은 더 낮음 [10] |');
+    expect(table.rows[0]?.[1]).toEqual([
+      { type: 'text', text: '- 1c D램: 50~60% ' },
+      { type: 'cite', indices: [3], raw: '[3]' },
+      { type: 'br' },
+      { type: 'text', text: '- 최종 수율은 더 낮음 ' },
+      { type: 'cite', indices: [10], raw: '[10]' },
+    ]);
+  });
+
   it('does not treat a pipe line without a delimiter row as a table', () => {
     expect(parseMarkdown('A | B 비교\n다음 줄').map((b) => b.type)).toEqual(['paragraph']);
     expect(parseMarkdown('| a | b |\n| c | d |').map((b) => b.type)).toEqual(['paragraph']);
@@ -295,6 +427,10 @@ describe('parseMarkdown — fenced code blocks', () => {
     const blocks = parseMarkdown(`앞 문단\n\`\`\`md\n${code}\n\`\`\`\n뒤 문단 [1]`);
     expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'code_block', 'paragraph']);
     expect((blocks[1] as CodeBlock).code).toBe(code);
+  });
+
+  it('keeps <br> and *x* literal inside the block', () => {
+    expect(onlyCode('```\na<br>b\n*x*\n```').code).toBe('a<br>b\n*x*');
   });
 
   it('requires a closing fence of the same char and at least the same length', () => {

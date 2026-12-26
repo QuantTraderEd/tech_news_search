@@ -64,7 +64,12 @@ QUESTION_LOG_CHARS = 120
 
 # 화면의 예시 버튼 문구 (frontend/src/utils/sources.ts 의 KEYWORD_QUICK_CHIPS · RAG_QUICK_CHIPS 와 같아야 한다).
 KEYWORD_EXAMPLES = ("엔비디아", "HBM", "SK하이닉스", "삼성전자", "TSMC", "DRAM", "CoWoS")
-QUESTION_EXAMPLES = ("DRAM 가격 추이 및 분석", "최신 AI 모델 성능 평가 분석", "엔비디아 HBM 공급망 및 패키징 동향")
+QUESTION_EXAMPLES = (
+    "DRAM 가격 추이 및 분석",
+    "최신 AI 모델 성능 평가 분석",
+    "엔비디아 HBM 공급망 및 패키징 동향",
+    "엔비디아 블랙웰 vs 구글 TPU 비교",
+)
 _EXAMPLE_KEYS = frozenset(text.casefold() for text in (*KEYWORD_EXAMPLES, *QUESTION_EXAMPLES))
 
 GCLOUD_TIMEOUT_SEC = 600

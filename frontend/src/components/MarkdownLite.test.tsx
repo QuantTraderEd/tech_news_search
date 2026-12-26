@@ -12,6 +12,14 @@ const TABLE = [
   '| 마이크론 | 12% [9] |',
 ].join('\n');
 
+/** Rows copied verbatim from a recorded comparison answer (F1-2). */
+const RECORDED_COMPARE_TABLE = [
+  '| 비교 항목 | 삼성전자 (A) | SK하이닉스 (B) |',
+  '| :--- | :--- | :--- |',
+  '| **핵심 공정 노드 (D램/로직)** | - 코어 다이: 1c D램 적용 [3], [10]<br>- 로직(베이스) 다이: 파운드리 4나노 선제 채택 [4], [10] | - HBM4 베이스 다이: TSMC 12나노 위탁 [7]<br>- (차세대 HBM4E: 1c D램 및 TSMC 3나노 계획) [7] |',
+  '| **수율 현황 및 목표** | - 1c D램 수율: 약 50~60% 내외 (70% 미달) [3], [10]<br>- 최종 패키징 수율은 이보다 더 낮을 것으로 예상 [10] | - HBM4 수율 목표: 80~90% 수준 [10]<br>- 성숙한 HBM3 수준에 근접한 수율 달성 [5] |',
+].join('\n');
+
 describe('MarkdownLite — tables', () => {
   it('renders a scrollable <table> with thead / tbody and alignment classes', () => {
     const { container } = render(<MarkdownLite text={TABLE} refCount={3} />);
@@ -96,7 +104,53 @@ describe('MarkdownLite — fenced code blocks', () => {
   });
 });
 
+describe('MarkdownLite — line breaks and emphasis', () => {
+  it('renders <br> in a table cell as a line break', () => {
+    const { container } = render(<MarkdownLite text={'| 항목 | 내용 |\n|---|---|\n| 수율 | - 50~60% [3]<br>- 더 낮음 |'} refCount={3} />);
+    const cell = container.querySelectorAll('td')[1];
+    expect(cell?.querySelectorAll('br')).toHaveLength(1);
+    expect(cell?.textContent).toBe('- 50~60% 3- 더 낮음');
+  });
+
+  it.each([
+    ['가\n나', 1],
+    ['가<br>\n나', 1],
+    ['가<br><br>\n나', 2],
+    ['가<br>나\n다', 2],
+  ])('does not double the line break when a paragraph line ends with <br>: %j', (text, count) => {
+    const { container } = render(<MarkdownLite text={text} refCount={0} />);
+    expect(container.querySelectorAll('p')).toHaveLength(1);
+    expect(container.querySelectorAll('p br')).toHaveLength(count);
+  });
+
+  it('renders *text* as <em> without the asterisks', () => {
+    const { container } = render(<MarkdownLite text="수치는 *근거 없음*" refCount={0} />);
+    expect(container.querySelector('em')?.textContent).toBe('근거 없음');
+    expect(container.textContent).toBe('수치는 근거 없음');
+  });
+
+  it('keeps heading content in one flex item so that <br> between elements still breaks the line', () => {
+    const { container } = render(<MarkdownLite text="### **가**<br>**나**" refCount={0} />);
+    const heading = container.querySelector('h4');
+    expect(heading?.children).toHaveLength(2); // accent bar + content
+    expect(Array.from(heading?.children[1]?.children ?? []).map((el) => el.tagName)).toEqual(['STRONG', 'BR', 'STRONG']);
+  });
+
+  it('renders every <br> of a recorded comparison answer', () => {
+    const { container } = render(<MarkdownLite text={RECORDED_COMPARE_TABLE} refCount={12} />);
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(2);
+    expect(Array.from(container.querySelectorAll('td')).map((td) => td.querySelectorAll('br').length)).toEqual([0, 1, 1, 0, 1, 1]);
+    expect(container.textContent).not.toContain('<br');
+  });
+});
+
 describe('MarkdownLite — XSS safety', () => {
+  it.each(['<script>alert(1)</script>', '<img src=x onerror=alert(1)>'])('shows %s as text', (payload) => {
+    const { container } = render(<MarkdownLite text={payload} refCount={0} />);
+    expect(container.querySelectorAll('script, img')).toHaveLength(0);
+    expect(container.textContent).toBe(payload);
+  });
+
   it('renders HTML in table cells and code blocks as text, never as elements', () => {
     const payload = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
     const { container } = render(

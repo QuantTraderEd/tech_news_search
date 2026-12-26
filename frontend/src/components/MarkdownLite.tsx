@@ -34,6 +34,14 @@ function renderInline(
             {renderInline(token.children, ctx, key)}
           </strong>
         );
+      case 'em':
+        return (
+          <em key={key} className="italic">
+            {renderInline(token.children, ctx, key)}
+          </em>
+        );
+      case 'br':
+        return <br key={key} />;
       case 'code':
         return (
           <code key={key} className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[0.85em] text-slate-800">
@@ -93,7 +101,8 @@ function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLite
       return (
         <h4 key={key} className="mt-4 mb-1.5 flex items-center gap-2 text-[15px] font-bold text-slate-900 first:mt-0">
           <span className="h-4 w-1 rounded-full bg-indigo-500" aria-hidden />
-          {content}
+          {/* One flex item: a <br> placed directly in the flex container would not break the line. */}
+          <span className="min-w-0">{content}</span>
         </h4>
       );
     }
@@ -102,7 +111,8 @@ function renderBlock(block: MarkdownBlock, index: number, ctx: Pick<MarkdownLite
         <p key={key} className="my-2 leading-7 text-slate-700">
           {block.lines.map((line, i) => (
             <Fragment key={i}>
-              {i > 0 && <br />}
+              {/* A line that already ends with <br> must not break twice. */}
+              {i > 0 && block.lines[i - 1]?.at(-1)?.type !== 'br' && <br />}
               {renderInline(line, ctx, `${key}-${i}`)}
             </Fragment>
           ))}

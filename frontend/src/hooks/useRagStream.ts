@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { ApiError, isAbortError, streamRagAnswer, type RagStreamHandlers } from '../api/client';
-import type { RagAskRequest, RagFollowupMode, RagReference } from '../types/search';
+import type { RagAskRequest, RagComparisonEcho, RagFollowupMode, RagReference } from '../types/search';
 import {
   DEFAULT_MAX_TURNS,
   buildConversationInput,
@@ -47,6 +47,8 @@ export interface RagTurn {
   /** Mode the backend actually used (null: backend without follow-up support). */
   mode: 'reanalyze' | 'search' | null;
   modeReason: string | null;
+  /** F1-2 comparison echo (null: none sent; only the first turn asks for a comparison). */
+  comparison?: RagComparisonEcho | null;
   expandedKeywords: string[];
   retrievedCount: number;
   /** Final citation order from the `done` event (empty until then). */
@@ -69,7 +71,7 @@ export interface RagTurn {
 export interface RagSession {
   /** getRagRunKey of the first question + filters. */
   key: string;
-  /** First request without `conversation` (filters stay fixed for the whole conversation). */
+  /** First request without `conversation` and `compare` (filters stay fixed for the whole conversation). */
   baseRequest: RagAskRequest;
   turns: RagTurn[];
   /** Reference table: every document shown in the conversation, by its pinned number. */
@@ -98,6 +100,7 @@ function createTurn(question: string, requestedMode: RagFollowupMode): RagTurn {
     missingRefIndices: [],
     mode: null,
     modeReason: null,
+    comparison: null,
     expandedKeywords: [],
     retrievedCount: 0,
     citedIndices: [],
@@ -200,6 +203,7 @@ export function useRagStream(): UseRagStreamResult {
               missingRefIndices: echo?.missing_ref_indices ?? [],
               mode: echo?.mode ?? null,
               modeReason: echo?.mode_reason ?? null,
+              comparison: data.comparison ?? null,
               expandedKeywords: data.expanded_keywords,
               retrievedCount: data.retrieved_count,
             },
@@ -273,6 +277,8 @@ export function useRagStream(): UseRagStreamResult {
     (request: RagAskRequest, key: string) => {
       const baseRequest: RagAskRequest = { ...request };
       delete baseRequest.conversation;
+      // Comparison applies to the first turn only: follow-ups and retries are built from baseRequest.
+      delete baseRequest.compare;
       const turn = createTurn(request.question, 'auto');
       const next: RagSession = {
         key,
@@ -282,7 +288,11 @@ export function useRagStream(): UseRagStreamResult {
         followupSupported: null,
         maxTurns: DEFAULT_MAX_TURNS,
       };
-      runTurn(next, turn.id, { ...baseRequest, conversation: firstTurnConversation() });
+      runTurn(next, turn.id, {
+        ...baseRequest,
+        ...(request.compare ? { compare: request.compare } : {}),
+        conversation: firstTurnConversation(),
+      });
     },
     [runTurn],
   );

@@ -326,6 +326,14 @@ DEFAULT_RAG_FOLLOWUP_MAX_DOCS = 20  # documents of a follow-up turn's prompt (th
 RAG_FOLLOWUP_MAX_DOCS_RANGE = (12, 40)
 DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED = True
 
+# F1-2: RAG subject comparison ("A vs B"), see doc/plans/DEV_PLAN_F1_2_PHASE1_SUBJECT_COMPARE_20261225.md.
+# RAG_COMPARE_ENABLED=false makes the service ignore `compare` (same as a backend without the feature).
+DEFAULT_RAG_COMPARE_ENABLED = True
+# RAG_COMPARE_JOINT_EXTRA_DOCS: documents the whole-question (joint) group gets on top of its share of `top_k`
+# (12 -> 4 / 4 / 8). The plain split (0 -> 4 / 4 / 4) drops recent and side-by-side articles from its lower ranks.
+DEFAULT_RAG_COMPARE_JOINT_EXTRA_DOCS = 4
+RAG_COMPARE_JOINT_EXTRA_DOCS_RANGE = (0, 8)
+
 # I5-6: retention roll (POST /api/v1/retention/roll) and the sync floor check,
 # see doc/plans/DEV_PLAN_I5_6_RETENTION_ROLLING_20261211.md. RETENTION_ENABLED=false turns both off (the stored floor is
 # kept). The lower bound of RETENTION_MONTHS keeps a typo (e.g. 1) from deleting eleven months.
@@ -454,6 +462,9 @@ class Settings:
     rag_followup_max_turns: int = DEFAULT_RAG_FOLLOWUP_MAX_TURNS
     rag_followup_max_docs: int = DEFAULT_RAG_FOLLOWUP_MAX_DOCS
     rag_followup_suggestions_enabled: bool = DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED
+    # F1-2: per-side retrieval and comparison prompt for "A vs B" questions (off = `compare` is ignored).
+    rag_compare_enabled: bool = DEFAULT_RAG_COMPARE_ENABLED
+    rag_compare_joint_extra_docs: int = DEFAULT_RAG_COMPARE_JOINT_EXTRA_DOCS
     # I5-6: retention roll and sync floor check (false = 42b4a9a behaviour), months kept in the search DB.
     retention_enabled: bool = DEFAULT_RETENTION_ENABLED
     retention_months: int = DEFAULT_RETENTION_MONTHS
@@ -579,6 +590,7 @@ def get_settings() -> Settings:
         **_rag_chunk_settings(),
         **_rag_excerpt_settings(),
         **_rag_followup_settings(),
+        **_rag_compare_settings(),
         **_retention_settings(),
         **_similar_settings(),
         **_briefing_settings(),
@@ -690,6 +702,22 @@ def _rag_followup_settings() -> dict[str, bool | int]:
             env("RAG_FOLLOWUP_SUGGESTIONS_ENABLED"),
             DEFAULT_RAG_FOLLOWUP_SUGGESTIONS_ENABLED,
         ),
+    }
+
+
+def _rag_compare_settings() -> dict[str, bool | int]:
+    """F1-2 comparison knobs (see the block above Settings)."""
+    low, high = RAG_COMPARE_JOINT_EXTRA_DOCS_RANGE
+    joint_extra = _parse_int(os.environ.get("RAG_COMPARE_JOINT_EXTRA_DOCS"), DEFAULT_RAG_COMPARE_JOINT_EXTRA_DOCS)
+    if not low <= joint_extra <= high:
+        raise ValueError(
+            f"Unsupported RAG_COMPARE_JOINT_EXTRA_DOCS '{joint_extra}'. Expected an integer in [{low}, {high}]."
+        )
+    return {
+        "rag_compare_enabled": _parse_bool(
+            "RAG_COMPARE_ENABLED", os.environ.get("RAG_COMPARE_ENABLED"), DEFAULT_RAG_COMPARE_ENABLED
+        ),
+        "rag_compare_joint_extra_docs": joint_extra,
     }
 
 

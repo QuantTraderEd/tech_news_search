@@ -350,6 +350,10 @@ class RagConversation(BaseModel):
     suggest: bool = True
 
 
+class RagCompare(BaseModel):
+    """F1-2 comparison switch: the object's presence turns the detection on. No fields yet; unknown keys are ignored."""
+
+
 class RagAskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=500)
     source_type: str = "all"
@@ -360,10 +364,13 @@ class RagAskRequest(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     has_summary: bool = False
+    # An applied comparison returns more documents than this: RAG_COMPARE_JOINT_EXTRA_DOCS (default 4) come on top.
     top_k: int = Field(default=12, ge=1, le=25)
     stream: bool = False
     # F1-1: absent = single question exactly as before.
     conversation: RagConversation | None = None
+    # F1-2: absent = no comparison detection, exactly as before.
+    compare: RagCompare | None = None
 
 
 class RagReference(BaseModel):
@@ -419,6 +426,37 @@ class RagAskConversationResponse(RagAskResponse):
 
     conversation: RagConversationEcho
     suggested_questions: list[str] = Field(default_factory=list)
+
+
+class RagComparisonGroup(BaseModel):
+    """One search group of an applied comparison and the documents it contributed."""
+
+    key: Literal["A", "B", "C", "joint"]
+    name: str
+    query: str
+    ref_indices: list[int]
+    found: int  # documents the group's search returned, before the merge
+
+
+class RagComparisonEcho(BaseModel):
+    """How the server handled a `compare` request: the rule that fired, or why no comparison was applied."""
+
+    applied: bool
+    kind: Literal["subject"] | None
+    reason: str
+    groups: list[RagComparisonGroup]
+
+
+class RagAskComparisonResponse(RagAskResponse):
+    """JSON answer that carries the comparison echo (answers without one keep the plain RagAskResponse bytes)."""
+
+    comparison: RagComparisonEcho
+
+
+class RagAskConversationComparisonResponse(RagAskConversationResponse):
+    """JSON answer of a `conversation` request that carries the comparison echo."""
+
+    comparison: RagComparisonEcho
 
 
 class RetentionRollRequest(BaseModel):

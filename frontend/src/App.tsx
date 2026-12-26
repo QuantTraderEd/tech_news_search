@@ -109,6 +109,12 @@ export default function App() {
     if (state.q) startRag(toRagRequest(state), ragKey);
   }, [state, ragKey, startRag]);
 
+  // F1-2: same question without the comparison. Its own history entry, so Back shows the comparison from the cache.
+  const handleDisableCompare = useCallback(() => {
+    const next = update({ compare: 'off' });
+    if (next.q) startRag(toRagRequest(next), getRagRunKey(next));
+  }, [update, startRag]);
+
   const handleClear = useCallback(() => {
     if (state.mode === 'search' && state.q) update({ q: '' });
   }, [state.mode, state.q, update]);
@@ -314,6 +320,7 @@ export default function App() {
                   onAsk={handleAsk}
                   onFollowup={askFollowup}
                   onRetryTurn={retryTurn}
+                  onDisableCompare={handleDisableCompare}
                   onOpenDetail={openRagDetail}
                   onAuthHelp={openTokenSettings}
                 />

@@ -34,9 +34,12 @@ from app.api.schemas import (
     BriefingSummaryRequest,
     BriefingSummaryResponse,
     SimilarContentsResponse,
+    RagAskComparisonResponse,
     RagAskConversationResponse,
+    RagAskConversationComparisonResponse,
 )
 from app.db.snapshot import SnapshotConflictError
+from app.rag.compare import CompareInput
 from app.rag.service import RagService, RagConversationAnswer, RagNotConfiguredError
 from app.rag.similar import find_similar
 from app.rag.briefing import MAX_LIMIT, DEFAULT_LIMIT, BriefingService, briefing_without_issues
@@ -401,6 +404,9 @@ async def ask_rag(
     F1-1: with `conversation` (and RAG_FOLLOWUP_ENABLED) the request is a turn of a multi-turn conversation. The
     conversation is validated here, before any stream is opened, so SSE requests also get HTTP 422 on bad input.
     Without it the service is called exactly as before (no `conversation=` keyword).
+
+    F1-2: `compare` is passed on the same way. The service decides whether the feature is on, so the response model
+    follows the answer (does it carry a `comparison` echo?), not the request.
     """
     question = payload.question.strip()
     if not question:
@@ -439,6 +445,8 @@ async def ask_rag(
         except ConversationError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
+    compare_kwargs: dict[str, object] = {"compare": CompareInput()} if payload.compare is not None else {}
+
     if payload.stream:
         def _sse_iter() -> Iterator[str]:
             try:
@@ -447,6 +455,7 @@ async def ask_rag(
                     filters=filters,
                     top_k=payload.top_k,
                     **conversation_kwargs,
+                    **compare_kwargs,
                 ):
                     encoded = json.dumps(data, ensure_ascii=False)
                     yield f"event: {event_name}\ndata: {encoded}\n\n"
@@ -470,6 +479,7 @@ async def ask_rag(
             filters=filters,
             top_k=payload.top_k,
             **conversation_kwargs,
+            **compare_kwargs,
         )
     except RagNotConfiguredError as exc:
         raise HTTPException(
@@ -487,9 +497,14 @@ async def ask_rag(
             detail=f"RAG 응답 생성 중 오류가 발생했습니다: {exc}",
         ) from exc
 
+    # Explicit responses so answers without a conversation or comparison echo keep the exact RagAskResponse bytes (no
+    # null keys).
+    compared = getattr(answer, "comparison", None) is not None
     if isinstance(answer, RagConversationAnswer):
-        # Explicit response so requests without `conversation` keep the exact RagAskResponse bytes (no null keys).
-        return JSONResponse(RagAskConversationResponse(**answer.to_dict()).model_dump(mode="json"))
+        conversation_model = RagAskConversationComparisonResponse if compared else RagAskConversationResponse
+        return JSONResponse(conversation_model(**answer.to_dict()).model_dump(mode="json"))
+    if compared:
+        return JSONResponse(RagAskComparisonResponse(**answer.to_dict()).model_dump(mode="json"))
     return RagAskResponse(**answer.to_dict())
 
 
