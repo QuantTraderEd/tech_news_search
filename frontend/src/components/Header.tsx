@@ -1,5 +1,5 @@
 import { Brain, ChartColumn, Clock, Newspaper, RefreshCw, Search, WifiOff } from 'lucide-react';
-import type { ReactNode } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 
 import type { ApiError } from '../api/client';
 import type { HealthResponse, StatsResponse, SyncResponse } from '../types/search';
@@ -33,7 +33,15 @@ function CountBadge({ icon, label, value, className }: { icon: ReactNode; label:
   );
 }
 
-/** Service title, 3-source index + embedding counts, last sync time, the `[트렌드 브리핑]` toggle, and the `[데이터 동기화]` modal trigger. */
+/** Where the logo links to. Relative, so `링크 주소 복사` gives the home of whichever host served this page. */
+const HOME_HREF = '/';
+
+/** A click the browser should handle itself: new tab / new window / download (modifier keys) or a non-primary button. */
+function isModifiedClick(event: MouseEvent): boolean {
+  return event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+}
+
+/** Service title (a link to the site home), 3-source index + embedding counts, last sync time, the `[트렌드 브리핑]` toggle, and the `[데이터 동기화]` modal trigger. */
 export function Header({
   health,
   stats,
@@ -53,11 +61,18 @@ export function Header({
   const lastSynced = stats?.last_synced_at ?? health?.last_synced_at ?? null;
   const online = health !== null && !healthError;
 
+  // The logo is a real link, so the browser menu offers `링크 주소 복사`. A plain click still resets the app in place.
+  const handleHomeClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (isModifiedClick(event)) return;
+    event.preventDefault();
+    onHome();
+  };
+
   return (
     <>
     <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-md">
       <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-2 gap-y-2 px-4 py-3 sm:px-6 lg:gap-x-4">
-        <button type="button" onClick={onHome} className="flex items-center gap-2.5 text-left" aria-label="처음 화면으로">
+        <a href={HOME_HREF} onClick={handleHomeClick} className="flex items-center gap-2.5 text-left" aria-label="Tech Radar 홈">
           <span className="flex size-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-sky-500 text-white shadow-md shadow-indigo-500/25">
             <Search className="size-[18px]" strokeWidth={2.5} aria-hidden />
           </span>
@@ -65,7 +80,7 @@ export function Header({
             <span className="block text-[15px] font-extrabold tracking-tight text-slate-900 sm:text-base">Tech Radar</span>
             <span className="block text-[11px] font-medium text-slate-500">뉴스 · X · 텔레그램 통합 검색 & AI 분석</span>
           </span>
-        </button>
+        </a>
 
         <div className="order-3 flex w-full flex-wrap items-center gap-1.5 sm:order-2 sm:w-auto sm:flex-1 sm:justify-center">
           <CountBadge
