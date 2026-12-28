@@ -605,8 +605,19 @@ def _upsert_content(
                 merged_title = rec_title
         elif rec.is_translated:
             merged_clean_content = rec.clean_content
-            # Prefer explicit/translated title over an auto-derived English stub title.
-            if rec.title and (not existing_is_translated or rec.summary or not existing["title"]):
+            # Prefer explicit/translated title over an auto-derived English stub title. I3-3: the collector writes a
+            # title only together with a summary, so a row without a summary is a short post whose title was made
+            # from a translation. Its title follows the incoming record, like the body does; this also repairs a
+            # title left over from an earlier translation. A summarized row's title follows only when it is the
+            # first line of the stored body.
+            title_is_derived = existing["title"] == derive_short_title(existing["clean_content"] or "")
+            if rec.title and (
+                not existing_is_translated
+                or rec.summary
+                or not existing["title"]
+                or not existing["summary"]
+                or title_is_derived
+            ):
                 merged_title = rec.title
         elif not existing_is_translated:
             if len(rec.clean_content) > len(existing["clean_content"]):
