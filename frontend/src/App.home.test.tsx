@@ -94,7 +94,7 @@ describe('App header home link (I4-5, I4-6)', () => {
     expect(click.defaultPrevented).toBe(false);
   });
 
-  it('the page the link loads asks for the list, the health and the counts once each', () => {
+  it('a fresh load of "/" asks for the list, the health and the counts once each', () => {
     render(<App />);
     expect(address()).toBe('/');
     expect(api.searchContents).toHaveBeenCalledTimes(1);

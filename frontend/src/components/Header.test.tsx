@@ -59,4 +59,15 @@ describe('Header home link (I4-5, I4-6)', () => {
     const { logo } = renderHeader();
     expect(fireEvent.click(logo, init)).toBe(true);
   });
+
+  it('has no attribute that changes what a click, Enter or a drag does', () => {
+    const { logo } = renderHeader();
+    for (const name of ['download', 'tabindex', 'target', 'rel', 'draggable', 'title']) expect(logo.hasAttribute(name)).toBe(false);
+  });
+
+  it('leaves Enter and the middle button to the browser', () => {
+    const { logo } = renderHeader();
+    expect(fireEvent.keyDown(logo, { key: 'Enter' })).toBe(true);
+    expect(fireEvent(logo, new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }))).toBe(true);
+  });
 });
