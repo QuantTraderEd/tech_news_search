@@ -603,6 +603,25 @@ def _upsert_content(
                 rec.summary or not existing["title"] or (title_is_derived and not rec_title_is_derived)
             ):
                 merged_title = rec_title
+        elif (
+            rec.is_translated
+            and existing_is_translated
+            and bool(rec.collected_ymd)
+            and rec.collected_ymd < (existing["collected_ymd"] or "")
+        ):
+            # I3-3 follow-up: the collector reads a timeline again the next day, so one post can be in the files of
+            # two days, each with its own translation, title and summary. A record from a day before the last day the
+            # row was collected in is the older copy. The stored translation, title and summary stay, so reading a
+            # corrected old file alone no longer puts the older translation back. Such a record only adds a summary
+            # (with its file title) to a row that has none, as reading the files in date order does. Otherwise the
+            # title of a row without a summary is the first line of its stored translation (I3-3), which also repairs
+            # a title left over from an earlier translation.
+            if existing["summary"]:
+                merged_summary = existing["summary"]
+            elif rec.summary and rec.title != derive_short_title(rec.clean_content):
+                merged_title = rec.title
+            else:
+                merged_title = derive_short_title(existing["clean_content"])
         elif rec.is_translated:
             merged_clean_content = rec.clean_content
             # Prefer explicit/translated title over an auto-derived English stub title. I3-3: the collector makes a
