@@ -619,8 +619,10 @@ def _upsert_content(
         ):
             # I3-3 follow-up: the collector reads a timeline again the next day, so one post can be in the files of
             # two days, each with its own translation, title and summary. A record from a day before the last day the
-            # row was collected in is the older copy. The stored translation, title and summary stay, so reading a
-            # corrected old file alone no longer puts the older translation back. Such a record only adds a summary
+            # row was collected in is treated as the older copy: the stored translation, title and summary stay, so
+            # reading a corrected old file alone no longer puts the older translation back. The row does not record
+            # which day gave its translation, so a correction of that day's file is held back too when a later day
+            # only raised collected_ymd (it held the post without a translation). Such a record only adds a summary
             # (with its file title) to a row that has none, as reading the files in date order does. Otherwise the
             # title of a row without a summary is the first line of its stored translation (I3-3), which also repairs
             # a title left over from an earlier translation.

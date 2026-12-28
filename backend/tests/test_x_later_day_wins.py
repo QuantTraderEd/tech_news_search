@@ -5,8 +5,10 @@ each with its own translation, title and summary. The body used to follow the fi
 corrected an old day's file and only that file was read again, its older translation came back (2026-12-28: 1,150 of
 the 2,361 re-embedded rows). Now a record from a day before the last day the row was collected in keeps the stored
 translation, title and summary. It still adds a summary the row lacks, so the final row is the same whichever order
-the two days are read in. The same day's file and later days replace as before. Posts written in Korean are not
-covered: their body is the original, and their title and summary follow the file read last as before.
+the two days are read in (one exception: a file title that the later day brought without a summary). The same day's
+file and later days replace as before. Posts written in Korean are not covered: their body is the original, and their
+title and summary follow the file read last as before. The tests named test_known_gap_* pin what the rule is known to
+get wrong, so a change to it shows up there.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from dataclasses import replace
 import pytest
 
 from app.config import get_settings
+from tests.fake_gcs import FakeStorageClient
 from app.db.connection import db_session
 from app.ingestion.normalizer import derive_short_title
 from app.ingestion.sync_service import SyncService
@@ -92,6 +95,10 @@ def _row(cfg, canonical_url: str = CANON) -> dict:
     with db_session(cfg.db_path, settings=cfg) as conn:
         sql = "SELECT title, summary, clean_content, collected_ymd FROM contents WHERE canonical_url = ?"
         return dict(conn.execute(sql, (canonical_url,)).fetchone())
+
+
+def _log_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("X later day wins:")]
 
 
 def test_earlier_day_file_read_alone_keeps_the_later_translation(tmp_path: Path) -> None:
@@ -223,17 +230,33 @@ def test_switch_off_brings_back_the_last_file_read_wins(tmp_path: Path) -> None:
 def test_kept_records_are_logged_per_file(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     cfg = _settings(tmp_path)
     _sync_day(cfg, DAY1, _raw(KO_DAY1))
-
-    def lines() -> list[str]:
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith("X later day wins:")]
-
     with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
         _sync_day(cfg, DAY2, _raw(KO_DAY2))
         # The earlier day's file with the same translation (the collector reused it): nothing is held back.
         _sync_day(cfg, DAY1, _raw(KO_DAY2))
-        assert lines() == []
+        assert _log_lines(caplog) == []
         _sync_day(cfg, DAY1, _raw(KO_DAY1_FIXED))
-    assert lines() == ["X later day wins: file=local:mcp:summarized_posts_agg.json day=20261210 kept=1"]
+    assert _log_lines(caplog) == ["X later day wins: file=local:mcp:summarized_posts_agg.json day=20261210 kept=1"]
+
+
+def test_each_file_logs_its_own_count_in_one_run(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # One GCS run over three day folders, each with its own translation of the post: every earlier day logs the
+    # records of its own file (not a running total) and the last day, which kept nothing, logs no line.
+    cfg = replace(_settings(tmp_path), gcs_bucket_name="test-bucket", gcs_news_data_prefix="news_data")
+    client = FakeStorageClient()
+    day0 = (dt.datetime.strptime(DAY1, "%Y%m%d") - dt.timedelta(days=1)).strftime("%Y%m%d")
+    for ymd, translated in ((day0, "맨 앞날 번역"), (DAY1, KO_DAY1), (DAY2, KO_DAY2)):
+        client.bucket("test-bucket").put_json(f"news_data/{ymd}/summarized_posts_agg.json", [_raw(translated)])
+    service = SyncService(cfg, storage_client=client)
+    service.sync_gcs(date_from=day0, date_to=DAY2, upload_snapshot=False)
+    assert _row(cfg)["clean_content"] == KO_DAY2
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        again = service.sync_gcs(date_from=day0, date_to=DAY2, upload_snapshot=False, force=True)
+    assert again.errors == []
+    assert (again.updated_count, again.unchanged_count) == (0, 3)
+    assert _log_lines(caplog) == [
+        f"X later day wins: file=gcs:news_data/{ymd}/summarized_posts_agg.json day={ymd} kept=1" for ymd in (day0, DAY1)
+    ]
 
 
 def test_switch_is_on_by_default_and_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -244,3 +267,84 @@ def test_switch_is_on_by_default_and_read_from_the_environment(monkeypatch: pyte
     monkeypatch.setenv("SYNC_X_LATER_DAY_WINS_ENABLED", "maybe")
     with pytest.raises(ValueError):
         get_settings()
+
+
+def test_earlier_day_record_without_a_translation_goes_the_old_way(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Not covered: such a record (a {user}_posts.json) only merges a longer original, as before. It does not remake
+    # the title and is not counted as held back.
+    cfg = _settings(tmp_path)
+    _sync_day(cfg, DAY1, _raw(KO_DAY1))
+    _sync_day(cfg, DAY2, _raw(KO_DAY2))
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute("UPDATE contents SET title = ? WHERE canonical_url = ?", (derive_short_title(KO_DAY1), CANON))
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        again = _sync_day(cfg, DAY1, _raw(None))
+    assert (again.updated_count, again.unchanged_count) == (0, 1)
+    assert _row(cfg)["title"] == derive_short_title(KO_DAY1)
+    assert _log_lines(caplog) == []
+
+
+def test_earlier_day_across_a_year_boundary_is_held_back_and_still_gives_its_longer_original(tmp_path: Path) -> None:
+    # 20251231 is a day before 20260101 (the days are compared whole), and what is held back is the translation, title
+    # and summary only: the longer original of the earlier record is merged as before.
+    cfg = _settings(tmp_path)
+    _sync_day(cfg, "20260101", _raw(KO_DAY2, **DAY2_EXTRA))
+    longer = _raw(KO_DAY1_FIXED)
+    longer["text"] += " More soon."
+    assert _sync_day(cfg, "20251231", longer).updated_count == 1
+    assert _row(cfg) == {
+        "title": "둘째 날 제목", "summary": "* 둘째 날 요약", "clean_content": KO_DAY2, "collected_ymd": "20260101",
+    }
+    with db_session(cfg.db_path, settings=cfg) as conn:
+        assert conn.execute("SELECT original_text FROM contents").fetchone()[0] == EN_TEXT + " More soon."
+
+
+def test_known_gap_a_later_day_without_a_translation_still_holds_back_the_earlier_day(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # collected_ymd also rises when a later day holds the post without a translation, and the row does not record
+    # which day gave its translation. A correction of the file that gave it is then held back (and counted in the log
+    # line). Reading that day with the switch off takes it.
+    cfg = _settings(tmp_path)
+    _sync_day(cfg, DAY1, _raw(KO_DAY1))
+    _sync_day(cfg, DAY2, _raw(None))
+    stored = {"title": derive_short_title(KO_DAY1), "summary": None, "clean_content": KO_DAY1, "collected_ymd": DAY2}
+    assert _row(cfg) == stored
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        again = _sync_day(cfg, DAY1, _raw(KO_DAY1_FIXED))
+    assert (again.updated_count, again.unchanged_count) == (0, 1)
+    assert _row(cfg) == stored
+    assert _log_lines(caplog) == [f"X later day wins: file=local:mcp:summarized_posts_agg.json day={DAY1} kept=1"]
+
+    off = replace(cfg, sync_x_later_day_wins_enabled=False)
+    assert _sync_day(off, DAY1, _raw(KO_DAY1_FIXED)).updated_count == 1
+    assert _row(cfg)["clean_content"] == KO_DAY1_FIXED
+
+
+def test_known_gap_summary_that_came_from_the_earlier_day_is_not_corrected_by_that_day(tmp_path: Path) -> None:
+    # The later day brought a translation without a summary, so the summary and file title are the earlier day's. A
+    # correction of them in the earlier day's file is held back like any other earlier-day record.
+    cfg = _settings(tmp_path)
+    _sync_day(cfg, DAY1, _raw(KO_DAY1, **DAY1_EXTRA))
+    _sync_day(cfg, DAY2, _raw(KO_DAY2))
+    stored = {"title": "첫날 제목", "summary": "* 첫날 요약", "clean_content": KO_DAY2, "collected_ymd": DAY2}
+    assert _row(cfg) == stored
+    again = _sync_day(cfg, DAY1, _raw(KO_DAY1, title="첫날 제목(고침)", summary="* 첫날 요약(고침)"))
+    assert (again.updated_count, again.unchanged_count) == (0, 1)
+    assert _row(cfg) == stored
+
+
+def test_known_gap_file_title_without_a_summary_from_the_later_day_gives_way_to_the_first_line(tmp_path: Path) -> None:
+    # A file title that came without a summary cannot be told from a title left over from another translation, so an
+    # earlier day's record remakes it from the stored translation. For this shape the final title depends on the order
+    # the two days are read in.
+    cfg = _settings(tmp_path)
+    _sync_day(cfg, DAY1, _raw(KO_DAY1))
+    _sync_day(cfg, DAY2, _raw(KO_DAY2, title="둘째 날 제목"))
+    assert _row(cfg)["title"] == "둘째 날 제목"
+    assert _sync_day(cfg, DAY1, _raw(KO_DAY1)).updated_count == 1
+    assert _row(cfg) == {
+        "title": derive_short_title(KO_DAY2), "summary": None, "clean_content": KO_DAY2, "collected_ymd": DAY2,
+    }

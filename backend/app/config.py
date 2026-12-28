@@ -428,6 +428,7 @@ class Settings:
     # I5-4 follow-up: post-sync FTS5 maintenance mode ("merge" | "optimize" | "none") and merge page cap.
     sync_fts_maintenance_mode: str = DEFAULT_SYNC_FTS_MAINTENANCE_MODE
     sync_fts_merge_pages: int = DEFAULT_SYNC_FTS_MERGE_PAGES
+    # I3-3 follow-up: an earlier day's translated X record does not replace what a later day's file gave.
     sync_x_later_day_wins_enabled: bool = DEFAULT_SYNC_X_LATER_DAY_WINS_ENABLED
     # I5-4: snapshot upload streams DB pages (sqlite_dbpage) straight into the compressor instead of first writing
     # a full staging copy to /tmp (RAM on Cloud Run). False, or a SQLite build without sqlite_dbpage, keeps the copy.
