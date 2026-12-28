@@ -130,10 +130,6 @@ export default function App() {
   const handleTabChange = useCallback((source_type: SourceTypeFilter) => update({ source_type }), [update]);
   const handleFilterPatch = useCallback((patch: Partial<SearchState>) => update(patch), [update]);
   const handleResetFilters = useCallback(() => replaceAll(clearFilters(state)), [replaceAll, state]);
-  const handleHome = useCallback(() => {
-    replaceAll({ ...DEFAULT_SEARCH_STATE, media: [], twitter_user: [], telegram_channel: [], category: [] });
-    if (isBriefing) scrollToTop();
-  }, [replaceAll, isBriefing]);
 
   // Trend briefing (F1-3): its own screen without query or filters. Toggling it off lands on the first search screen;
   // Back returns to whatever was open before.
@@ -230,7 +226,6 @@ export default function App() {
         onCloseSync={closeSync}
         onSynced={refreshAll}
         onTokensSaved={refreshAll}
-        onHome={handleHome}
         briefingActive={isBriefing}
         onToggleBriefing={handleToggleBriefing}
       />

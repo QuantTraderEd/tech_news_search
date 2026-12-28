@@ -1,4 +1,4 @@
-import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createEvent, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
@@ -17,6 +17,7 @@ vi.mock('./api/client', async (importOriginal) => {
 
 const pending = () => new Promise<never>(() => {});
 const FILTERED = '?q=HBM&source_type=telegram&telegram_channel=bumgore&date_from=2026-12-01&page=2';
+const RAG = '?mode=rag&q=HBM+%EC%A0%84%EB%A7%9D&source_type=news';
 
 const logo = () => screen.getByRole<HTMLAnchorElement>('link', { name: 'Tech Radar 홈' });
 const searchInput = () => screen.getByRole<HTMLInputElement>('searchbox');
@@ -38,7 +39,9 @@ function clickLeftToBrowser(target: Element, init?: MouseEventInit): boolean {
   return followed;
 }
 
-describe('App header home link (I4-5)', () => {
+// I4-6: the logo is a plain link. The browser loads "/" again, which is what fetches the list and the counts anew;
+// the app itself changes nothing in place. The reload itself is checked in a real browser (jsdom cannot load a page).
+describe('App header home link (I4-5, I4-6)', () => {
   beforeEach(() => {
     for (const mock of Object.values(api)) mock.mockReset().mockImplementation(pending);
     window.history.replaceState(null, '', '/');
@@ -47,50 +50,12 @@ describe('App header home link (I4-5)', () => {
     window.history.replaceState(null, '', '/');
   });
 
-  it('a plain click clears the query and filters in one history entry; Back restores them', async () => {
-    window.history.replaceState(null, '', `/${FILTERED}`);
-    render(<App />);
-    const entries = window.history.length;
-    const searches = api.searchContents.mock.calls.length;
-
-    expect(clickLeftToBrowser(logo())).toBe(false);
-    expect(address()).toBe('/');
-    expect(window.history.length).toBe(entries + 1);
-    expect(searchInput().value).toBe('');
-    expect(api.searchContents.mock.calls.length).toBe(searches + 1);
-    expect(api.searchContents.mock.calls.at(-1)![0]).toMatchObject({ q: '', source_type: 'all', telegram_channel: 'all', page: 1 });
-
-    act(() => window.history.back());
-    await waitFor(() => expect(searchInput().value).toBe('HBM'));
-    expect(address()).toBe(`/${FILTERED}`);
-  });
-
-  it('a plain click leaves the AI analysis screen for the first search screen', () => {
-    window.history.replaceState(null, '', '/?mode=rag&q=HBM+%EC%A0%84%EB%A7%9D&source_type=news');
-    render(<App />);
-    expect(screen.getByRole('tab', { name: /AI 분석/ }).getAttribute('aria-selected')).toBe('true');
-    expect(clickLeftToBrowser(logo())).toBe(false);
-    expect(address()).toBe('/');
-    expect(screen.getByRole('tab', { name: /키워드 검색/ }).getAttribute('aria-selected')).toBe('true');
-    expect(api.streamRagAnswer).not.toHaveBeenCalled();
-  });
-
-  it('on the first screen a plain click adds no history entry and sends no request', () => {
-    render(<App />);
-    const entries = window.history.length;
-    const searches = api.searchContents.mock.calls.length;
-
-    expect(clickLeftToBrowser(logo())).toBe(false);
-    expect(address()).toBe('/');
-    expect(window.history.length).toBe(entries);
-    expect(api.searchContents.mock.calls.length).toBe(searches);
-  });
-
   it.each([
+    ['plain', {}],
     ['Ctrl', { ctrlKey: true }],
     ['Meta', { metaKey: true }],
     ['Shift', { shiftKey: true }],
-  ])('a %s-click is left to the browser and keeps this screen as it is', (_name, init) => {
+  ])('a %s click is left to the browser and changes nothing in place', (_name, init) => {
     window.history.replaceState(null, '', `/${FILTERED}`);
     render(<App />);
     const entries = window.history.length;
@@ -101,6 +66,50 @@ describe('App header home link (I4-5)', () => {
     expect(window.history.length).toBe(entries);
     expect(searchInput().value).toBe('HBM');
     expect(api.searchContents.mock.calls.length).toBe(searches);
+  });
+
+  it('a plain click on the AI analysis screen is left to the browser and starts no AI request', () => {
+    window.history.replaceState(null, '', `/${RAG}`);
+    render(<App />);
+    expect(clickLeftToBrowser(logo())).toBe(true);
+    expect(address()).toBe(`/${RAG}`);
+    expect(screen.getByRole('tab', { name: /AI 분석/ }).getAttribute('aria-selected')).toBe('true');
+    expect(api.streamRagAnswer).not.toHaveBeenCalled();
+  });
+
+  it('on the first screen a plain click is left to the browser too', () => {
+    render(<App />);
+    const entries = window.history.length;
+    expect(clickLeftToBrowser(logo())).toBe(true);
+    expect(address()).toBe('/');
+    expect(window.history.length).toBe(entries);
+  });
+
+  it('a plain click on the icon is not cancelled on its way up', () => {
+    render(<App />);
+    const icon = logo().querySelector('svg')!;
+    // Read the event itself: clickLeftToBrowser listens on window, so it would miss a click stopped on its way up.
+    const click = createEvent.click(icon);
+    fireEvent(icon, click);
+    expect(click.defaultPrevented).toBe(false);
+  });
+
+  it('the page the link loads asks for the list, the health and the counts once each', () => {
+    render(<App />);
+    expect(address()).toBe('/');
+    expect(api.searchContents).toHaveBeenCalledTimes(1);
+    expect(api.searchContents.mock.calls.at(0)![0]).toMatchObject({ q: '', source_type: 'all', page: 1 });
+    expect(api.fetchHealth).toHaveBeenCalledTimes(1);
+    expect(api.fetchStats).toHaveBeenCalledTimes(1);
+    expect(api.streamRagAnswer).not.toHaveBeenCalled();
+  });
+
+  it('opening an AI analysis address again starts no AI request', () => {
+    // Back after the logo loads this address in a new page: the answer is gone, and nothing asks Gemini until the user does.
+    window.history.replaceState(null, '', `/${RAG}`);
+    render(<App />);
+    expect(searchInput().value).toBe('HBM 전망');
+    expect(api.streamRagAnswer).not.toHaveBeenCalled();
   });
 
   it('links to the bare home while a filtered search is on screen', () => {
@@ -114,14 +123,5 @@ describe('App header home link (I4-5)', () => {
     for (const target of [logo().querySelector('svg')!, screen.getByText('Tech Radar')]) {
       expect(fireEvent.contextMenu(target)).toBe(true);
     }
-  });
-
-  it('a plain click on the icon is handled by the app', () => {
-    render(<App />);
-    const icon = logo().querySelector('svg')!;
-    // Read the event itself: clickLeftToBrowser listens on window, so it would miss a click stopped on its way up.
-    const click = createEvent.click(icon);
-    fireEvent(icon, click);
-    expect(click.defaultPrevented).toBe(true);
   });
 });
