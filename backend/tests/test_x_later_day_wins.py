@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import datetime as dt
 from pathlib import Path
 from dataclasses import replace
@@ -208,3 +209,38 @@ def test_korean_original_row_is_not_covered_and_follows_the_file_read_last(tmp_p
         "title": "첫날 제목(고침)", "summary": "* 첫날 요약(고침)", "clean_content": KO_TEXT, "collected_ymd": DAY2,
     }
 
+
+def test_switch_off_brings_back_the_last_file_read_wins(tmp_path: Path) -> None:
+    cfg = replace(_settings(tmp_path), sync_x_later_day_wins_enabled=False)
+    _sync_day(cfg, DAY1, _raw(KO_DAY1))
+    _sync_day(cfg, DAY2, _raw(KO_DAY2))
+    assert _sync_day(cfg, DAY1, _raw(KO_DAY1_FIXED)).updated_count == 1
+    assert _row(cfg) == {
+        "title": derive_short_title(KO_DAY1_FIXED), "summary": None, "clean_content": KO_DAY1_FIXED, "collected_ymd": DAY2,
+    }
+
+
+def test_kept_records_are_logged_per_file(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    cfg = _settings(tmp_path)
+    _sync_day(cfg, DAY1, _raw(KO_DAY1))
+
+    def lines() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.getMessage().startswith("X later day wins:")]
+
+    with caplog.at_level(logging.INFO, logger="app.ingestion.sync_service"):
+        _sync_day(cfg, DAY2, _raw(KO_DAY2))
+        # The earlier day's file with the same translation (the collector reused it): nothing is held back.
+        _sync_day(cfg, DAY1, _raw(KO_DAY2))
+        assert lines() == []
+        _sync_day(cfg, DAY1, _raw(KO_DAY1_FIXED))
+    assert lines() == ["X later day wins: file=local:mcp:summarized_posts_agg.json day=20261210 kept=1"]
+
+
+def test_switch_is_on_by_default_and_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SYNC_X_LATER_DAY_WINS_ENABLED", raising=False)
+    assert get_settings().sync_x_later_day_wins_enabled is True
+    monkeypatch.setenv("SYNC_X_LATER_DAY_WINS_ENABLED", "false")
+    assert get_settings().sync_x_later_day_wins_enabled is False
+    monkeypatch.setenv("SYNC_X_LATER_DAY_WINS_ENABLED", "maybe")
+    with pytest.raises(ValueError):
+        get_settings()

@@ -11,6 +11,7 @@ import sqlite3
 import argparse
 import datetime as dt
 import threading
+import collections
 from typing import Any, Literal, Callable
 from dataclasses import field, dataclass
 
@@ -455,11 +456,17 @@ def _upsert_content(
     file_role: str,
     now_iso: str,
     retention_floor: str | None = None,
+    x_later_day_wins: bool = True,
+    kept: collections.Counter[str] | None = None,
 ) -> Literal["inserted", "updated", "unchanged", "skipped_retention"]:
     """Insert or smartly merge a normalized content record by canonical_url.
 
     I5-6 (R8): with a ``retention_floor``, a NEW document published before it is not inserted
     ("skipped_retention"); updates of existing documents are never blocked.
+
+    I3-3 follow-up: with ``x_later_day_wins``, a translated X record from a day before the last day the row was
+    collected in does not replace the stored translation, title or summary. ``kept`` counts the records whose
+    different translation was held back that way.
     """
     existing = conn.execute(
         """
@@ -604,7 +611,8 @@ def _upsert_content(
             ):
                 merged_title = rec_title
         elif (
-            rec.is_translated
+            x_later_day_wins
+            and rec.is_translated
             and existing_is_translated
             and bool(rec.collected_ymd)
             and rec.collected_ymd < (existing["collected_ymd"] or "")
@@ -616,6 +624,8 @@ def _upsert_content(
             # (with its file title) to a row that has none, as reading the files in date order does. Otherwise the
             # title of a row without a summary is the first line of its stored translation (I3-3), which also repairs
             # a title left over from an earlier translation.
+            if kept is not None and rec.clean_content != existing["clean_content"]:
+                kept[rec.source_type] += 1
             if existing["summary"]:
                 merged_summary = existing["summary"]
             elif rec.summary and rec.title != derive_short_title(rec.clean_content):
@@ -1228,6 +1238,7 @@ class SyncService:
 
                 pending_after_cursor = slice_items_after_cursor(all_pending, cursor)
                 attempted = 0
+                kept_later_day: collections.Counter[str] = collections.Counter()
                 last_item: SourceFileItem | None = None
 
                 for item in pending_after_cursor:
@@ -1253,6 +1264,7 @@ class SyncService:
 
                     now_iso = _utc_now_iso()
                     file_upserted = 0
+                    kept_before = kept_later_day.total()
                     try:
                         with conn:
                             for rec in records:
@@ -1262,6 +1274,8 @@ class SyncService:
                                     file_role=item.file_role,
                                     now_iso=now_iso,
                                     retention_floor=result.retention_floor,
+                                    x_later_day_wins=self.settings.sync_x_later_day_wins_enabled,
+                                    kept=kept_later_day,
                                 )
                                 if outcome == "inserted":
                                     result.inserted_count += 1
@@ -1306,6 +1320,13 @@ class SyncService:
                             file_upserted,
                             skipped,
                         )
+                        if kept_later_day.total() > kept_before:
+                            logger.info(
+                                "X later day wins: file=%s day=%s kept=%d",
+                                item.file_key,
+                                item.base_ymd,
+                                kept_later_day.total() - kept_before,
+                            )
                     except Exception as exc:
                         msg = f"{item.file_key}: DB error: {type(exc).__name__}: {exc}"
                         logger.error("Database failure ingesting %s", msg)
