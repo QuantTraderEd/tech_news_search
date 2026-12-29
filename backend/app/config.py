@@ -195,6 +195,12 @@ SYNC_FTS_MAINTENANCE_MODES: tuple[str, ...] = ("merge", "optimize", "none")
 DEFAULT_SYNC_FTS_MERGE_PAGES = 256
 SYNC_FTS_MERGE_PAGES_RANGE: tuple[int, int] = (1, 10000)
 
+# I3-3 follow-up: one X post can be in the files of two days with two translations. When on, a translated record from a
+# day before the last day the row was collected in does not replace the stored translation, title or summary (the later
+# day wins), see doc/plans/DEV_PLAN_I3_3_FOLLOWUP_X_LATER_DAY_WINS_20261228.md. SYNC_X_LATER_DAY_WINS_ENABLED=false
+# brings back "the file read last wins". Posts written in Korean are not covered.
+DEFAULT_SYNC_X_LATER_DAY_WINS_ENABLED = True
+
 
 def _parse_page_size(raw_value: str | None, default: int = DEFAULT_SQLITE_PAGE_SIZE) -> int:
     """Unset/empty -> default, otherwise one of SQLITE_PAGE_SIZES (anything else raises ValueError)."""
@@ -423,6 +429,8 @@ class Settings:
     # I5-4 follow-up: post-sync FTS5 maintenance mode ("merge" | "optimize" | "none") and merge page cap.
     sync_fts_maintenance_mode: str = DEFAULT_SYNC_FTS_MAINTENANCE_MODE
     sync_fts_merge_pages: int = DEFAULT_SYNC_FTS_MERGE_PAGES
+    # I3-3 follow-up: an earlier day's translated X record does not replace what a later day's file gave.
+    sync_x_later_day_wins_enabled: bool = DEFAULT_SYNC_X_LATER_DAY_WINS_ENABLED
     # I5-4: snapshot upload streams DB pages (sqlite_dbpage) straight into the compressor instead of first writing
     # a full staging copy to /tmp (RAM on Cloud Run). False, or a SQLite build without sqlite_dbpage, keeps the copy.
     snapshot_direct_compress_enabled: bool = True
@@ -578,6 +586,11 @@ def get_settings() -> Settings:
         sqlite_page_size=_parse_page_size(os.environ.get("SQLITE_PAGE_SIZE")),
         sync_fts_maintenance_mode=_parse_sync_fts_maintenance_mode(os.environ.get("SYNC_FTS_MAINTENANCE_MODE")),
         sync_fts_merge_pages=_parse_sync_fts_merge_pages(os.environ.get("SYNC_FTS_MERGE_PAGES")),
+        sync_x_later_day_wins_enabled=_parse_bool(
+            "SYNC_X_LATER_DAY_WINS_ENABLED",
+            os.environ.get("SYNC_X_LATER_DAY_WINS_ENABLED"),
+            DEFAULT_SYNC_X_LATER_DAY_WINS_ENABLED,
+        ),
         snapshot_direct_compress_enabled=_parse_bool(
             "SNAPSHOT_DIRECT_COMPRESS_ENABLED", os.environ.get("SNAPSHOT_DIRECT_COMPRESS_ENABLED"), True
         ),
