@@ -153,7 +153,7 @@ def test_search_entry_keeps_filters_and_drops_ip_and_user_agent() -> None:
         "date_from": "2026-03-10",
         "date_to": "2026-03-12",
     }
-    assert event.has_summary is True and event.expand_synonyms is False
+    assert event.has_summary is True and event.expand_synonyms is False and event.has_images is False
     assert event.browser is True and event.response_size == 640 and event.page == 1
     assert SECRET_IP not in repr(event) and "SecretAgent" not in repr(event)
     assert cli.describe_filters(event) == "텔레그램, 텔레그램 채널 chan\\_a, 03-10~03-12 (3일), 요약 있는 글만, 동의어 확장 끔"
@@ -840,3 +840,35 @@ def test_long_query_judged_by_the_local_db_is_listed_as_estimate(tmp_path: Path)
     assert cli.main(["--no-db", "--output-dir", str(out)], now=NOW, runner=runner) == 0  # DB 없이는 판단하지 않는다
     text = next(out.glob("*.md")).read_text(encoding="utf-8")
     assert "## 결과가 없던 검색어" in text and "| 가가" not in text.split("## 많이 쓴 검색어")[0]
+
+
+def test_search_entry_reads_the_x_image_filter(tmp_path: Path) -> None:  # F2-4
+    base = "q=%EA%B0%80%EC%83%81%EC%B9%A9&source_type=twitter"
+    on = cli.parse_search_entry(req("2026-03-18 10:00", base + "&has_images=true"))
+    off = cli.parse_search_entry(req("2026-03-18 10:01", base))
+    odd = cli.parse_search_entry(req("2026-03-18 10:02", base + "&has_images=maybe"))
+    assert on is not None and off is not None and odd is not None
+    assert (on.has_images, off.has_images, odd.has_images) == (True, False, False)
+    assert on.filter_key != off.filter_key == odd.filter_key
+    assert cli.describe_filters(on) == "X, 이미지 있는 X 글만" and cli.describe_filters(off) == "X"
+    assert on.search_filters(with_filters=True).has_images is True
+    assert on.search_filters(with_filters=False).has_images is False
+
+    db = _seed_db(tmp_path / "db" / "news.db")
+    cfg = replace(get_settings(), storage_mode="local", db_path=db)
+    with db_session(db, settings=cfg, commit=True) as conn:
+        for no, images in enumerate(("[]", '["https://pbs.twimg.com/media/a.jpg"]')):
+            conn.execute(
+                """
+                INSERT INTO contents (
+                    canonical_url, url, source_type, source, source_label, published_date, published_at,
+                    title, clean_content, image_urls, collected_ymd, created_at, updated_at
+                ) VALUES (?, ?, 'twitter', 'acct', 'acct', '2026-03-07', '2026-03-07', '가상칩 글', '가상칩 본문', ?, '20260307',
+                          '2026-03-08T00:00:00Z', '2026-03-08T00:00:00Z')
+                """,
+                (f"https://x.test/{no}", f"https://x.test/{no}", images),
+            )
+    counts = cli.CurrentCounts(db)
+    assert counts.count(off, with_filters=True) == 2
+    assert counts.count(on, with_filters=True) == 1
+    assert counts.count(on, with_filters=False) == 5

@@ -208,6 +208,9 @@ async def search_contents(
     date_from: str | None = Query(default=None, description="Start published_date (YYYY-MM-DD)"),
     date_to: str | None = Query(default=None, description="End published_date (YYYY-MM-DD)"),
     has_summary: bool = Query(default=False, description="Only items with AI summary"),
+    has_images: bool = Query(
+        default=False, description="Only X posts with attached images (other source types are not narrowed)"
+    ),
     expand_synonyms: bool = Query(default=True, description="Enable Korean/English synonym expansion"),
     sort: Literal["relevance", "latest", "oldest", "views", "forwards"] | None = Query(
         default=None,
@@ -236,6 +239,7 @@ async def search_contents(
         date_from=valid_from,
         date_to=valid_to,
         has_summary=has_summary,
+        has_images=has_images,
         expand_synonyms=expand_synonyms,
         sort=sort,
         page=page,

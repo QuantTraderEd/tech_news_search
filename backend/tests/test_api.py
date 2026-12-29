@@ -662,3 +662,52 @@ def test_integers_outside_sqlite_range_are_rejected_with_422(tmp_path: Path) -> 
             response = client.get("/api/v1/search", params={"q": "AI", "page": page})
             assert response.status_code == 422, response.text
             assert response.json()["detail"][0]["loc"] == ["query", "page"]
+
+
+def test_search_api_has_images_filter_after_a_real_sync(tmp_path: Path) -> None:
+    """F2-4: `has_images=true` keeps the X posts whose synced `image_urls` is not the empty list."""
+    app = _make_test_app(tmp_path)
+    posts = [
+        {"id": "9101", "text": "NVIDIA post without the image_urls key at all."},
+        {"id": "9102", "text": "NVIDIA post with an empty image list.", "image_urls": []},
+        {"id": "9103", "text": "NVIDIA post whose image list holds only blanks.", "image_urls": ["", "  "]},
+        {"id": "9104", "text": "NVIDIA post with a null image list.", "image_urls": None},
+        {"id": "9105", "text": "NVIDIA post with two charts.", "image_urls": ["https://pbs.twimg.com/media/c1.jpg", "https://pbs.twimg.com/media/c2.jpg"]},
+    ]
+    for post in posts:
+        post["url"] = f"https://x.com/semianalysis_/status/{post['id']}"
+        post["created_at"] = f"2026-12-04T00:0{post['id'][-1]}:00.000Z"
+    (tmp_path / "mcp_data" / "semianalysis__posts.json").write_text(
+        json.dumps({"data": posts}, ensure_ascii=False), encoding="utf-8"
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/v1/sync", json={"source": "local"}).status_code == 200
+
+        with db_session(tmp_path / "api_test.db", settings=get_settings(), read_only=True) as conn:
+            stored = dict(conn.execute("SELECT external_id, image_urls FROM contents WHERE source_type = 'twitter'").fetchall())
+        assert {stored[key] for key in ("9101", "9102", "9103", "9104")} == {"[]"}  # the literal the filter compares
+        assert len(json.loads(stored["9105"])) == 2
+
+        off = client.get("/api/v1/search", params={"source_type": "twitter"}).json()
+        assert off["total"] == 6 and off["query"]["has_images"] is False
+
+        res = client.get("/api/v1/search", params={"source_type": "twitter", "has_images": "true"})
+        assert res.status_code == 200
+        on = res.json()
+        assert on["query"]["has_images"] is True
+        assert [(item["url"].rsplit("/", 1)[-1], item["image_count"]) for item in on["items"]] == [("9105", 2), ("9001", 1)]
+        assert on["total"] == 2 and on["facets"] == {"all": 4, "news": 1, "twitter": 2, "telegram": 1}
+
+        keyword = client.get("/api/v1/search", params={"q": "NVIDIA", "source_type": "twitter", "has_images": "1"}).json()
+        assert keyword["total"] == 2 and keyword["query"]["sort"] == "relevance"
+
+        # Other tabs are not narrowed; a malformed value is rejected like has_summary.
+        news = client.get("/api/v1/search", params={"source_type": "news", "has_images": "true"}).json()
+        assert news["total"] == 1 and news["facets"]["twitter"] == 2
+        assert client.get("/api/v1/search", params={"has_images": "maybe"}).status_code == 422
+
+        spec = client.get("/openapi.json").json()
+        names = [param["name"] for param in spec["paths"]["/api/v1/search"]["get"]["parameters"]]
+        assert names.index("has_images") == names.index("has_summary") + 1
+        assert "has_images" not in spec["components"]["schemas"]["RagAskRequest"]["properties"]

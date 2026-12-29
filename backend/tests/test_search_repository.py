@@ -925,6 +925,10 @@ _SOURCE_FILTER_CASES: list[dict[str, Any]] = [
     {"source_type": "news", "media": "zdnet", "date_from": "2026-11-01"},
     {"source_type": "news", "media": "zdnet", "date_to": "2026-11-30"},
     {"source_type": "news", "media": "zdnet", "date_from": "2026-11-01", "date_to": "2026-11-30"},
+    # F2-4: the X image condition is one more residual filter on `contents`.
+    {"source_type": "twitter", "has_images": True},
+    {"source_type": "twitter", "twitter_user": "pequityresearch", "date_from": "2026-12-01", "has_images": True},
+    {"has_images": True},
 ]
 
 

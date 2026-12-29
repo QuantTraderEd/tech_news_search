@@ -1,22 +1,30 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
+import type { AppMode } from '../hooks/useSearchState';
 import type { SortOrder, SourceTypeFilter } from '../types/search';
 import { DateAndSortBar, resolveEffectiveSort, type DateAndSortBarProps } from './DateAndSortBar';
 
 function renderBar(
   sourceType?: SourceTypeFilter,
-  overrides: Partial<{ sort: SortOrder | null; hasQuery: boolean; onChange: DateAndSortBarProps['onChange'] }> = {},
+  overrides: Partial<{
+    sort: SortOrder | null;
+    hasQuery: boolean;
+    onChange: DateAndSortBarProps['onChange'];
+    mode: AppMode;
+    hasImages: boolean;
+  }> = {},
 ) {
   const onChange = overrides.onChange ?? vi.fn<DateAndSortBarProps['onChange']>();
   const result = render(
     <DateAndSortBar
-      mode="search"
+      mode={overrides.mode ?? 'search'}
       dateFrom=""
       dateTo=""
       sort={overrides.sort ?? null}
       hasQuery={overrides.hasQuery ?? false}
       hasSummary={false}
+      hasImages={overrides.hasImages}
       onChange={onChange}
       activeFilterCount={0}
       onResetFilters={vi.fn()}
@@ -105,5 +113,49 @@ describe('DateAndSortBar Telegram engagement sort options (F2-4)', () => {
 
     renderBar('news', { sort: 'forwards', hasQuery: true });
     expect(sortSelect().value).toBe('relevance');
+  });
+});
+
+describe('DateAndSortBar X image toggle (F2-4)', () => {
+  const imageToggle = () => screen.queryByRole('switch', { name: '이미지 있는 글만' });
+
+  it('is shown on the X tab of the keyword search only', () => {
+    const { unmount } = renderBar('twitter');
+    expect(imageToggle()).not.toBeNull();
+    unmount();
+
+    for (const sourceType of ['all', 'news', 'telegram', undefined] as const) {
+      const view = renderBar(sourceType, { hasImages: true });
+      expect(imageToggle()).toBeNull();
+      view.unmount();
+    }
+    for (const mode of ['rag', 'briefing'] as const) {
+      const view = renderBar('twitter', { mode, hasImages: true });
+      expect(imageToggle()).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('emits has_images patches and reflects the current state', () => {
+    const off = renderBar('twitter');
+    expect(imageToggle()!.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(imageToggle()!);
+    expect(off.onChange).toHaveBeenCalledTimes(1);
+    expect(off.onChange).toHaveBeenCalledWith({ has_images: true });
+    off.unmount();
+
+    const on = renderBar('twitter', { hasImages: true });
+    expect(imageToggle()!.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(imageToggle()!);
+    expect(on.onChange).toHaveBeenCalledWith({ has_images: false });
+  });
+
+  it('sits right after the summary toggle, which keeps working on the X tab', () => {
+    const { onChange } = renderBar('twitter');
+    expect(summaryToggle().nextElementSibling).toBe(imageToggle());
+    expect(summaryToggle().hasAttribute('title')).toBe(false);
+    expect(imageToggle()!.hasAttribute('title')).toBe(false);
+    fireEvent.click(summaryToggle());
+    expect(onChange).toHaveBeenCalledWith({ has_summary: true });
   });
 });

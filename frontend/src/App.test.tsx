@@ -233,6 +233,103 @@ describe('App mode tabs', () => {
   });
 });
 
+describe('App X image filter (F2-4)', () => {
+  beforeEach(() => {
+    for (const mock of Object.values(api)) mock.mockReset().mockImplementation(pending);
+    window.history.replaceState(null, '', '/');
+  });
+
+  const imageToggle = () => screen.queryByRole('switch', { name: '이미지 있는 글만' });
+  const lastSearch = () => api.searchContents.mock.calls.at(-1)?.[0];
+
+  it('turns on from the X tab, is cleared on another tab, and comes back on Back', () => {
+    render(<App />);
+    expect(imageToggle()).toBeNull();
+
+    fireEvent.click(screen.getByRole('tab', { name: /트위터/ }));
+    fireEvent.click(imageToggle()!);
+
+    expect(window.location.search).toBe('?source_type=twitter&has_images=true');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter', has_images: true, page: 1 });
+    expect(imageToggle()!.getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('𝕏 이미지 있는 글')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /필터 초기화 \(1\)/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('tab', { name: /뉴스 기사/ }));
+
+    expect(window.location.search).toBe('?source_type=news');
+    expect('has_images' in lastSearch()).toBe(false);
+    expect(imageToggle()).toBeNull();
+    expect(screen.queryByText('𝕏 이미지 있는 글')).toBeNull();
+
+    act(() => {
+      window.history.replaceState(null, '', '/?source_type=twitter&has_images=true');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(imageToggle()!.getAttribute('aria-checked')).toBe('true');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter', has_images: true });
+  });
+
+  it('is dropped in AI mode (not restored by the mode tab) and by 필터 초기화', () => {
+    window.history.replaceState(null, '', '/?source_type=twitter&has_summary=true&has_images=true');
+    render(<App />);
+
+    fireEvent.click(modeTab(/AI 분석 질의/));
+    expect(window.location.search).toBe('?mode=rag&source_type=twitter&has_summary=true');
+    expect(imageToggle()).toBeNull();
+    expect(screen.queryByText('𝕏 이미지 있는 글')).toBeNull();
+    expect(screen.getByRole('button', { name: /필터 초기화 \(1\)/ })).toBeTruthy();
+
+    fireEvent.click(modeTab(/키워드 검색/));
+    expect(window.location.search).toBe('?source_type=twitter&has_summary=true');
+    expect(imageToggle()!.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(imageToggle()!);
+    expect(window.location.search).toBe('?source_type=twitter&has_summary=true&has_images=true');
+    fireEvent.click(screen.getByRole('button', { name: /필터 초기화 \(2\)/ }));
+    expect(window.location.search).toBe('?source_type=twitter');
+    expect('has_images' in lastSearch()).toBe(false);
+    expect(imageToggle()!.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('removes has_images from an initial URL where it does not apply, and never asks AI with it', () => {
+    window.history.replaceState(null, '', '/?source_type=news&has_images=true');
+    const { unmount } = render(<App />);
+    expect(window.location.search).toBe('?source_type=news');
+    expect('has_images' in lastSearch()).toBe(false);
+    unmount();
+
+    window.history.replaceState(null, '', '/?mode=rag&source_type=twitter&has_images=true');
+    render(<App />);
+    expect(window.location.search).toBe('?mode=rag&source_type=twitter');
+    submitQuery('X 이미지 글 요약');
+    expect(api.streamRagAnswer).toHaveBeenCalledTimes(1);
+    expect('has_images' in api.streamRagAnswer.mock.calls[0]![0]).toBe(false);
+  });
+
+  it('goes back to page 1 when a round trip through AI mode drops the filter', () => {
+    window.history.replaceState(null, '', '/?source_type=twitter&has_images=true&page=3');
+    render(<App />);
+    expect(lastSearch()).toMatchObject({ has_images: true, page: 3 });
+
+    fireEvent.click(modeTab(/AI 분석 질의/));
+    fireEvent.click(modeTab(/키워드 검색/));
+
+    expect(window.location.search).toBe('?source_type=twitter');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter', page: 1 });
+    expect('has_images' in lastSearch()).toBe(false);
+  });
+
+  it('resets paging when toggled and keeps the keyword', () => {
+    window.history.replaceState(null, '', '/?q=HBM&source_type=twitter&page=3');
+    render(<App />);
+    fireEvent.click(imageToggle()!);
+    expect(window.location.search).toBe('?q=HBM&source_type=twitter&has_images=true');
+    expect(lastSearch()).toMatchObject({ q: 'HBM', has_images: true, page: 1 });
+  });
+});
+
 describe('App subject comparison (F1-2)', () => {
   beforeEach(() => {
     for (const mock of Object.values(api)) mock.mockReset().mockImplementation(pending);

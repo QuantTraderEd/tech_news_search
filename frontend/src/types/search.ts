@@ -70,6 +70,8 @@ export interface SearchQueryEcho {
   date_from: string | null;
   date_to: string | null;
   has_summary: boolean;
+  /** Absent in answers from an API older than this filter. */
+  has_images?: boolean;
   expand_synonyms: boolean;
   sort: SortOrder;
 }
@@ -117,6 +119,8 @@ export interface SearchParams {
   date_from?: string | null;
   date_to?: string | null;
   has_summary?: boolean;
+  /** X posts with images only; sent only when on. */
+  has_images?: boolean;
   expand_synonyms?: boolean;
   sort?: SortOrder | null;
   page?: number;

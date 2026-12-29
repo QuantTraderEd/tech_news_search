@@ -683,3 +683,23 @@ def test_max_date_is_the_latest_text_date_up_to_the_bound() -> None:  # F1-3 B24
     assert partition.max_date("2026-12-20") is None
     assert _dated_partition([]).max_date() is None
     assert _dated_partition([None]).max_date("2026-12-24") is None
+
+
+def test_has_images_is_not_a_retrieval_filter(tmp_path: Path) -> None:  # F2-4
+    cfg = _seed(tmp_path / "images.db")
+    with db_session(cfg.db_path, settings=cfg, commit=True) as conn:
+        conn.execute("UPDATE contents SET image_urls = '[\"https://pbs.twimg.com/media/a.jpg\"]' WHERE id % 2 = 0")
+    query = _unit(np.random.default_rng(5))
+    cached = HybridRetriever(settings=cfg, embedder=_FixedEmbedder(query))
+    uncached = HybridRetriever(settings=cfg, embedder=_FixedEmbedder(query), cache_enabled=False)
+    for kwargs in ({}, {"source_type": "twitter"}, {"twitter_user": "karpathy", "date_from": "2026-11-01"}):
+        plain, flagged = SearchFilters(**kwargs), SearchFilters(has_images=True, **kwargs)
+        for retriever in (cached, uncached):
+            a, _ = retriever.retrieve("body title", filters=plain, top_k=8)
+            b, _ = retriever.retrieve("body title", filters=flagged, top_k=8)
+            assert a and [(d.id, d.vector_rank, d.fts_rank) for d in a] == [(d.id, d.vector_rank, d.fts_rank) for d in b]
+        index = cached.vector_cache.get_index()
+        assert index is not None
+        partition = index.partition(DIM)
+        plain_mask, flagged_mask = partition.mask(plain), partition.mask(flagged)
+        assert (plain_mask is None and flagged_mask is None) or np.array_equal(plain_mask, flagged_mask)
