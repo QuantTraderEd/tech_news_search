@@ -40,6 +40,7 @@ class SearchQueryEcho(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     has_summary: bool
+    has_images: bool = False
     expand_synonyms: bool
     sort: Literal["relevance", "latest", "oldest", "views", "forwards"]
 

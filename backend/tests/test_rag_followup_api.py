@@ -427,3 +427,14 @@ def test_route_follows_the_service_setting_when_route_and_service_settings_diffe
     assert _drop_elapsed(conv.json()) == _drop_elapsed(plain.json())
     assert _drop_elapsed(_sse(conv_sse.text)) == _drop_elapsed(_sse(plain_sse.text))
     assert suggest_calls == []
+
+
+def test_rag_ask_ignores_has_images_in_the_body(tmp_path: Path) -> None:
+    """F2-4: the image filter is a keyword-search filter. /rag/ask has no such field and drops it."""
+    app, prompts, _ = _app(tmp_path)
+    with TestClient(app) as client:
+        plain = client.post("/api/v1/rag/ask", json={"question": DRAM_Q, "source_type": "twitter"})
+        flagged = client.post("/api/v1/rag/ask", json={"question": DRAM_Q, "source_type": "twitter", "has_images": True})
+    assert plain.status_code == flagged.status_code == 200
+    assert [ref["id"] for ref in flagged.json()["references"]] == [ref["id"] for ref in plain.json()["references"]]
+    assert prompts[0] == prompts[1]

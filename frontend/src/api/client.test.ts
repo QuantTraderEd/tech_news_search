@@ -114,6 +114,19 @@ describe('token headers', () => {
   });
 });
 
+describe('search query string (F2-4)', () => {
+  it('sends has_images right after has_summary, and only when it is set', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ total: 0, items: [] }));
+    await searchContents({ source_type: 'twitter', has_summary: false, has_images: true, expand_synonyms: true });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ total: 0, items: [] }));
+    await searchContents({ source_type: 'twitter', has_summary: false, expand_synonyms: true });
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      '/api/v1/search?source_type=twitter&has_summary=false&has_images=true&expand_synonyms=true',
+    );
+    expect(String(fetchMock.mock.calls[1]![0])).toBe('/api/v1/search?source_type=twitter&has_summary=false&expand_synonyms=true');
+  });
+});
+
 describe('error handling', () => {
   it('maps FastAPI string details to ApiError', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ detail: 'Content 99 not found.' }, 404));

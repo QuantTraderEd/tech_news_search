@@ -253,6 +253,7 @@ export function searchContents(params: SearchParams, signal?: AbortSignal): Prom
     date_from: params.date_from,
     date_to: params.date_to,
     has_summary: params.has_summary,
+    has_images: params.has_images,
     expand_synonyms: params.expand_synonyms,
     sort: params.sort,
     page: params.page,

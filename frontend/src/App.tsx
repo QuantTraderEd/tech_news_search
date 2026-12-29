@@ -291,6 +291,7 @@ export default function App() {
                   sort={state.sort}
                   hasQuery={state.q.trim().length > 0}
                   hasSummary={state.has_summary}
+                  hasImages={state.has_images}
                   onChange={handleFilterPatch}
                   sourceFilters={combinedSourceFilters}
                   activeFilterCount={activeFilterCount}

@@ -120,6 +120,7 @@ class SearchEvent:
     filters: tuple[tuple[str, str], ...] = ()  # 결과 수에 영향을 주는 필터 (기본값이 아닌 것만)
     has_summary: bool = False
     expand_synonyms: bool = True
+    has_images: bool = False
 
     @property
     def key(self) -> str:
@@ -127,7 +128,7 @@ class SearchEvent:
 
     @property
     def filter_key(self) -> tuple[Any, ...]:
-        return (self.filters, self.has_summary, self.expand_synonyms)
+        return (self.filters, self.has_summary, self.has_images, self.expand_synonyms)
 
     def search_filters(self, *, with_filters: bool) -> SearchFilters:
         if not with_filters:
@@ -135,6 +136,7 @@ class SearchEvent:
         return SearchFilters(
             q=self.query,
             has_summary=self.has_summary,
+            has_images=self.has_images,
             expand_synonyms=self.expand_synonyms,
             size=1,
             **dict(self.filters),
@@ -223,6 +225,7 @@ def parse_search_entry(entry: dict[str, Any]) -> SearchEvent | None:
         filters=tuple(filters),
         has_summary=_parse_bool(params.get("has_summary"), False),
         expand_synonyms=_parse_bool(params.get("expand_synonyms"), True),
+        has_images=_parse_bool(params.get("has_images"), False),
     )
 
 
@@ -644,7 +647,9 @@ def _describe_names(items: Sequence[str]) -> str:
     return "·".join(md_cell(item) for item in shown) + (f" 외 {hidden}개" if hidden else "")
 
 
-def _describe(filters: Mapping[str, str], year: int, *, has_summary: bool, expand_synonyms: bool = True) -> str:
+def _describe(
+    filters: Mapping[str, str], year: int, *, has_summary: bool, expand_synonyms: bool = True, has_images: bool = False
+) -> str:
     """Filters in words, already safe for a md table cell (values are escaped)."""
     parts: list[str] = []
     for name in _LIST_FILTERS:
@@ -666,6 +671,8 @@ def _describe(filters: Mapping[str, str], year: int, *, has_summary: bool, expan
         parts.append(span)
     if has_summary:
         parts.append("요약 있는 글만")
+    if has_images:
+        parts.append("이미지 있는 X 글만")
     if not expand_synonyms:
         parts.append("동의어 확장 끔")
     return ", ".join(parts) or "없음"
@@ -674,7 +681,11 @@ def _describe(filters: Mapping[str, str], year: int, *, has_summary: bool, expan
 def describe_filters(event: SearchEvent) -> str:
     """Filters of a search request in words, safe for a md table cell."""
     return _describe(
-        dict(event.filters), event.at.year, has_summary=event.has_summary, expand_synonyms=event.expand_synonyms
+        dict(event.filters),
+        event.at.year,
+        has_summary=event.has_summary,
+        expand_synonyms=event.expand_synonyms,
+        has_images=event.has_images,
     )
 
 

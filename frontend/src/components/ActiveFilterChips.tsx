@@ -6,7 +6,7 @@ import { shortChannelLabel } from '../utils/format';
 import { NEWS_MEDIA_OPTIONS } from '../utils/sources';
 
 type FilterPatch = Partial<
-  Pick<SearchState, 'media' | 'category' | 'twitter_user' | 'telegram_channel' | 'date_from' | 'date_to' | 'has_summary' | 'compare'>
+  Pick<SearchState, 'media' | 'category' | 'twitter_user' | 'telegram_channel' | 'date_from' | 'date_to' | 'has_summary' | 'has_images' | 'compare'>
 >;
 
 export interface ActiveFilterChipsProps {
@@ -74,6 +74,14 @@ export function ActiveFilterChips({ state, stats, onChange }: ActiveFilterChipsP
       label: '✨ AI 요약 보유',
       className: 'bg-violet-50 text-violet-700 ring-violet-100',
       remove: { has_summary: false },
+    });
+  }
+  if (state.has_images) {
+    items.push({
+      key: 'images',
+      label: '𝕏 이미지 있는 글',
+      className: 'bg-slate-100 text-slate-800 ring-slate-200',
+      remove: { has_images: false },
     });
   }
   if (state.mode === 'rag' && state.compare === 'off') {

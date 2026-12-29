@@ -29,3 +29,23 @@ describe('ActiveFilterChips', () => {
     }
   });
 });
+
+describe('ActiveFilterChips X image filter (F2-4)', () => {
+  it('shows a removable chip while the filter is on', () => {
+    const { onChange, unmount } = renderChips({ source_type: 'twitter', has_images: true });
+    expect(screen.getByText('𝕏 이미지 있는 글')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '𝕏 이미지 있는 글 필터 제거' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({ has_images: false });
+    unmount();
+
+    const { container } = renderChips({ source_type: 'twitter', has_images: false });
+    expect(container.childElementCount).toBe(0);
+  });
+
+  it('lists it after the summary chip', () => {
+    renderChips({ source_type: 'twitter', has_summary: true, has_images: true, twitter_user: ['wallstengine'] });
+    const labels = screen.getAllByRole('button').map((button) => button.getAttribute('aria-label'));
+    expect(labels).toEqual(['𝕏 @wallstengine 필터 제거', '✨ AI 요약 보유 필터 제거', '𝕏 이미지 있는 글 필터 제거']);
+  });
+});
