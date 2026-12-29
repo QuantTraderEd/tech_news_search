@@ -34,6 +34,7 @@ NEWS_FILE_METADATA: dict[str, tuple[str, str]] = {
     "thelec_semiconductor_articles.json": ("thelec", "반도체"),
     "thelec_automotive_articles.json": ("thelec", "자동차"),
     "thelec_battery_articles.json": ("thelec", "배터리"),
+    "thelec_defense_energy_articles.json" : ("thelec", "방산‧에너지"),
     "etnews_electronics_articles.json": ("etnews", "전자"),
     "etnews_software_articles.json": ("etnews", "SW"),
     "etnews_it_articles.json": ("etnews", "IT"),
