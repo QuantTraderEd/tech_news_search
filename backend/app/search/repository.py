@@ -81,6 +81,7 @@ class SearchFilters:
     date_from: str | None = None
     date_to: str | None = None
     has_summary: bool = False
+    has_images: bool = False
     expand_synonyms: bool = True
     sort: SortOption | None = None
     page: int = 1
@@ -602,6 +603,17 @@ def _build_source_where(
     return where_clauses, params
 
 
+_X_HAS_IMAGES_SQL = "(c.source_type <> 'twitter' OR c.image_urls <> '[]')"
+
+
+def _build_search_where(filters: SearchFilters, *, apply_source_type_filter: bool) -> tuple[list[str], list[Any]]:
+    """``_build_source_where`` plus the conditions only the keyword search applies."""
+    where_clauses, params = _build_source_where(filters, apply_source_type_filter=apply_source_type_filter)
+    if filters.has_images:
+        where_clauses.append(_X_HAS_IMAGES_SQL)
+    return where_clauses, params
+
+
 @functools.lru_cache(maxsize=256)
 def _whole_word_pattern(lower_term: str) -> re.Pattern[str]:
     """Regex twin of the whole-word token rule on lower-cased text: not preceded by a letter/digit of any script
@@ -915,8 +927,8 @@ class SearchRepository:
                 base_query_params = list(query_params)
                 score_expr = None
 
-            filter_where, filter_params = _build_source_where(filters, apply_source_type_filter=True)
-            facet_where, facet_params = _build_source_where(filters, apply_source_type_filter=False)
+            filter_where, filter_params = _build_search_where(filters, apply_source_type_filter=True)
+            facet_where, facet_params = _build_search_where(filters, apply_source_type_filter=False)
 
             full_where = base_query_where + filter_where
             full_params = base_query_params + filter_params
@@ -1040,6 +1052,7 @@ class SearchRepository:
                 "date_from": filters.date_from,
                 "date_to": filters.date_to,
                 "has_summary": filters.has_summary,
+                "has_images": filters.has_images,
                 "expand_synonyms": filters.expand_synonyms,
                 "sort": effective_sort,
             },
