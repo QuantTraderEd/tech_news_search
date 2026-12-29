@@ -2,7 +2,7 @@
  * Search / RAG UI state ↔ browser URL query-string two-way synchronization.
  *
  * Every condition (mode, q, source_type, media, twitter_user, telegram_channel, category,
- * date_from, date_to, has_summary, compare, expand_synonyms, sort, page) lives in the URL so results
+ * date_from, date_to, has_summary, has_images, compare, expand_synonyms, sort, page) lives in the URL so results
  * are bookmarkable / shareable, and Back / Forward (`popstate`) restores the exact previous view.
  *
  * Pure helpers (parse / serialize / patch / API mapping) are exported for unit tests.
@@ -31,6 +31,8 @@ export interface SearchState {
   date_from: string;
   date_to: string;
   has_summary: boolean;
+  /** X posts with images only (F2-4); false outside the X tab of the keyword search. */
+  has_images: boolean;
   /** AI mode only (F1-2): 'auto' lets the server detect "A vs B" questions, 'off' asks for a plain analysis. */
   compare: 'auto' | 'off';
   expand_synonyms: boolean;
@@ -54,6 +56,7 @@ export const DEFAULT_SEARCH_STATE: Readonly<SearchState> = Object.freeze({
   date_from: '',
   date_to: '',
   has_summary: false,
+  has_images: false,
   compare: 'auto',
   expand_synonyms: true,
   sort: null,
@@ -75,6 +78,7 @@ export const URL_KEYS = [
   'date_from',
   'date_to',
   'has_summary',
+  'has_images',
   'compare',
   'expand_synonyms',
   'sort',
@@ -82,6 +86,11 @@ export const URL_KEYS = [
 ] as const;
 
 type ListKey = 'media' | 'twitter_user' | 'telegram_channel' | 'category';
+
+/** The image filter (F2-4) exists on the X tab of the keyword search only; AI analysis does not apply it. */
+export function isImageFilterScope(mode: AppMode, sourceType: SourceTypeFilter | undefined): boolean {
+  return mode === 'search' && sourceType === 'twitter';
+}
 
 // ---------------------------------------------------------------------------------------------
 // Parsing
@@ -151,6 +160,7 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
     date_from: dateFrom,
     date_to: dateTo,
     has_summary: parseBool(params.get('has_summary'), DEFAULT_SEARCH_STATE.has_summary),
+    has_images: isImageFilterScope(mode, sourceType) && parseBool(params.get('has_images'), DEFAULT_SEARCH_STATE.has_images),
     compare: mode === 'rag' && compareRaw === 'off' ? 'off' : 'auto',
     expand_synonyms: parseBool(params.get('expand_synonyms'), DEFAULT_SEARCH_STATE.expand_synonyms),
     sort,
@@ -191,6 +201,9 @@ export function serializeSearchState(state: SearchState): string {
       case 'has_summary':
         if (state.has_summary) params.set(key, 'true');
         break;
+      case 'has_images':
+        if (state.has_images && isImageFilterScope(state.mode, state.source_type)) params.set(key, 'true');
+        break;
       case 'compare':
         if (state.mode === 'rag' && state.compare === 'off') params.set(key, 'off');
         break;
@@ -216,7 +229,7 @@ export function areSearchStatesEqual(a: SearchState, b: SearchState): boolean {
 
 /**
  * Apply a partial update. Any change other than `page` (or `mode`) resets pagination to page 1,
- * unless the patch sets `page` explicitly.
+ * unless the patch sets `page` explicitly. A `mode` change that drops the image filter resets it too.
  */
 export function applySearchStatePatch(prev: SearchState, patch: Partial<SearchState>): SearchState {
   const merged: SearchState = { ...prev, ...patch };
@@ -226,12 +239,12 @@ export function applySearchStatePatch(prev: SearchState, patch: Partial<SearchSt
     const filterChanged = (Object.keys(patch) as Array<keyof SearchState>).some(
       (key) => key !== 'page' && key !== 'mode' && JSON.stringify(prev[key]) !== JSON.stringify(next[key]),
     );
-    if (filterChanged) next.page = 1;
+    if (filterChanged || prev.has_images !== next.has_images) next.page = 1;
   }
   return next;
 }
 
-/** Clear every narrowing filter (sources, sections, period, summary-only); keep query, tab, and options. */
+/** Clear every narrowing filter (sources, sections, period, summary-only, images-only); keep query, tab, and options. */
 export function clearFilters(state: SearchState): SearchState {
   return {
     ...state,
@@ -242,6 +255,7 @@ export function clearFilters(state: SearchState): SearchState {
     date_from: '',
     date_to: '',
     has_summary: false,
+    has_images: false,
     page: 1,
   };
 }
@@ -253,7 +267,8 @@ export function countActiveFilters(state: SearchState): number {
     state.telegram_channel.length +
     state.category.length +
     (state.date_from || state.date_to ? 1 : 0) +
-    (state.has_summary ? 1 : 0)
+    (state.has_summary ? 1 : 0) +
+    (state.has_images ? 1 : 0)
   );
 }
 
@@ -277,6 +292,8 @@ export function toSearchApiParams(state: SearchState, size: number = PAGE_SIZE):
     date_from: state.date_from || null,
     date_to: state.date_to || null,
     has_summary: state.has_summary,
+    // Left out when off, so a search without the filter sends the same request as before.
+    ...(state.has_images && isImageFilterScope(state.mode, state.source_type) ? { has_images: true } : {}),
     expand_synonyms: state.expand_synonyms,
     sort: state.sort,
     page: state.page,

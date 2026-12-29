@@ -1,13 +1,13 @@
-import { ArrowUpDown, CalendarDays, RotateCcw, Sparkles } from 'lucide-react';
+import { ArrowUpDown, CalendarDays, ImageIcon, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 
-import type { AppMode, SearchState } from '../hooks/useSearchState';
+import { isImageFilterScope, type AppMode, type SearchState } from '../hooks/useSearchState';
 import { isTelegramOnlySort, type RetentionInfo, type SortOrder, type SourceTypeFilter } from '../types/search';
 import { DATE_PRESETS, detectDatePreset, getPresetRange, isValidIsoDate, type DatePresetKey } from '../utils/date';
 import { TELEGRAM_SUMMARY_FILTER_HINT } from '../utils/sources';
 import { Chip } from './Chip';
 
-type DateSortPatch = Partial<Pick<SearchState, 'date_from' | 'date_to' | 'sort' | 'has_summary'>>;
+type DateSortPatch = Partial<Pick<SearchState, 'date_from' | 'date_to' | 'sort' | 'has_summary' | 'has_images'>>;
 
 export interface DateAndSortBarProps {
   mode: AppMode;
@@ -16,6 +16,8 @@ export interface DateAndSortBarProps {
   sort: SortOrder | null;
   hasQuery: boolean;
   hasSummary: boolean;
+  /** X image filter (F2-4); its toggle shows on the X tab of the keyword search only. */
+  hasImages?: boolean;
   onChange: (patch: DateSortPatch) => void;
   /** Combined source dropdowns shown on the `전체 통합` tab (뉴스 매체 ▾ · 𝕏 사용자 ▾ · ✈️ 채널 ▾). */
   sourceFilters?: ReactNode;
@@ -54,7 +56,41 @@ export function resolveEffectiveSort(
   return sort ?? autoSort;
 }
 
-/** Period presets (전체/오늘/3일/7일/30일/직접 입력), sort, and "AI 요약 있는 항목만" toggle. */
+interface FilterSwitchProps {
+  checked: boolean;
+  onToggle: () => void;
+  icon: ReactNode;
+  label: string;
+  title?: string;
+  /** Button and track colors while on. */
+  onClass: string;
+  trackOnClass: string;
+}
+
+function FilterSwitch({ checked, onToggle, icon, label, title, onClass, trackOnClass }: FilterSwitchProps) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      title={title}
+      onClick={onToggle}
+      className={`inline-flex h-8 items-center gap-2 rounded-lg border px-2.5 text-[13px] font-medium transition ${
+        checked ? onClass : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+      }`}
+    >
+      <span className={`relative h-4 w-7 rounded-full transition ${checked ? trackOnClass : 'bg-slate-300'}`} aria-hidden>
+        <span
+          className={`absolute top-0.5 size-3 rounded-full bg-white shadow transition-all ${checked ? 'left-3.5' : 'left-0.5'}`}
+        />
+      </span>
+      {icon}
+      {label}
+    </button>
+  );
+}
+
+/** Period presets (전체/오늘/3일/7일/30일/직접 입력), sort, "AI 요약 있는 항목만" toggle, and the X tab's "이미지 있는 글만". */
 export function DateAndSortBar({
   mode,
   dateFrom,
@@ -62,6 +98,7 @@ export function DateAndSortBar({
   sort,
   hasQuery,
   hasSummary,
+  hasImages = false,
   onChange,
   sourceFilters,
   activeFilterCount,
@@ -176,27 +213,26 @@ export function DateAndSortBar({
             </label>
           )}
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={hasSummary}
+          <FilterSwitch
+            checked={hasSummary}
             title={sourceType === 'telegram' ? TELEGRAM_SUMMARY_FILTER_HINT : undefined}
-            onClick={() => onChange({ has_summary: !hasSummary })}
-            className={`inline-flex h-8 items-center gap-2 rounded-lg border px-2.5 text-[13px] font-medium transition ${
-              hasSummary ? 'border-violet-200 bg-violet-50 text-violet-700' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-            }`}
-          >
-            <span
-              className={`relative h-4 w-7 rounded-full transition ${hasSummary ? 'bg-violet-600' : 'bg-slate-300'}`}
-              aria-hidden
-            >
-              <span
-                className={`absolute top-0.5 size-3 rounded-full bg-white shadow transition-all ${hasSummary ? 'left-3.5' : 'left-0.5'}`}
-              />
-            </span>
-            <Sparkles className="size-3.5" aria-hidden />
-            AI 요약 있는 항목만
-          </button>
+            onToggle={() => onChange({ has_summary: !hasSummary })}
+            icon={<Sparkles className="size-3.5" aria-hidden />}
+            label="AI 요약 있는 항목만"
+            onClass="border-violet-200 bg-violet-50 text-violet-700"
+            trackOnClass="bg-violet-600"
+          />
+
+          {isImageFilterScope(mode, sourceType) && (
+            <FilterSwitch
+              checked={hasImages}
+              onToggle={() => onChange({ has_images: !hasImages })}
+              icon={<ImageIcon className="size-3.5" aria-hidden />}
+              label="이미지 있는 글만"
+              onClass="border-slate-300 bg-slate-100 text-slate-900"
+              trackOnClass="bg-slate-800"
+            />
+          )}
 
           {activeFilterCount > 0 && (
             <button

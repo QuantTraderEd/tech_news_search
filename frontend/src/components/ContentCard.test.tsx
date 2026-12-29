@@ -160,3 +160,20 @@ describe('ContentCard Telegram engagement metric highlight (F2-4)', () => {
     }
   });
 });
+
+describe('ContentCard X image count badge (F2-4 relies on it)', () => {
+  const X_ITEM: Partial<SearchItem> = { source_type: 'twitter', source: 'wallstengine', source_label: '@wallstengine', metadata: {} };
+
+  it('shows the number of attached images on an X card', () => {
+    renderCard(item({ ...X_ITEM, image_count: 3 }));
+    expect(screen.getByTitle('첨부 이미지').textContent).toBe('3');
+  });
+
+  it('shows no badge without images or on other source types', () => {
+    for (const patch of [{ ...X_ITEM, image_count: 0 }, { image_count: 2 }, { ...NEWS_ITEM, image_count: 2 }]) {
+      const { unmount } = renderCard(item(patch));
+      expect(screen.queryByTitle('첨부 이미지')).toBeNull();
+      unmount();
+    }
+  });
+});

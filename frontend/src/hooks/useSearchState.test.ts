@@ -44,6 +44,7 @@ describe('parseSearchState', () => {
       date_from: '2026-11-01',
       date_to: '2026-11-30',
       has_summary: true,
+      has_images: false,
       compare: 'auto',
       expand_synonyms: false,
       sort: 'oldest',
@@ -402,5 +403,107 @@ describe('compare (F1-2)', () => {
     expect(toRagRequest(auto).compare).toEqual({});
     expect('compare' in toRagRequest({ ...auto, compare: 'off' })).toBe(false);
     expect(getRagRunKey({ ...auto, compare: 'off' })).not.toBe(getRagRunKey(auto));
+  });
+});
+
+describe('X image filter (F2-4)', () => {
+  const ON = '?source_type=twitter&has_images=true';
+
+  it('reads and writes has_images on the X tab of the keyword search, right after has_summary', () => {
+    expect(parseSearchState(ON)).toEqual(makeState({ source_type: 'twitter', has_images: true }));
+    expect(serializeSearchState(parseSearchState(ON))).toBe('source_type=twitter&has_images=true');
+    expect(serializeSearchState(parseSearchState('?has_images=1&q=HBM&has_summary=true&source_type=twitter&page=2'))).toBe(
+      'q=HBM&source_type=twitter&has_summary=true&has_images=true&page=2',
+    );
+    expect(parseSearchState('?source_type=twitter').has_images).toBe(false);
+    expect(parseSearchState('?source_type=twitter&has_images=maybe').has_images).toBe(false);
+  });
+
+  it.each([
+    '?has_images=true',
+    '?source_type=news&has_images=true',
+    '?source_type=telegram&has_images=true',
+    '?mode=rag&source_type=twitter&has_images=true',
+    '?mode=briefing&source_type=twitter&has_images=true',
+  ])('drops has_images outside the X tab of the keyword search: %s', (url) => {
+    const state = parseSearchState(url);
+    expect(state.has_images).toBe(false);
+    expect(serializeSearchState(state)).not.toContain('has_images');
+    // A state object built by hand is cleaned the same way when it is written.
+    expect(serializeSearchState({ ...state, has_images: true })).not.toContain('has_images');
+  });
+
+  it('is cleared by a patch that leaves the X tab or the keyword search, and kept by the others', () => {
+    const prev = parseSearchState(`${ON}&page=3`);
+    for (const patch of [{ source_type: 'news' }, { source_type: 'all' }, { source_type: 'telegram' }] as const) {
+      expect(applySearchStatePatch(prev, patch)).toMatchObject({ ...patch, has_images: false, page: 1 });
+    }
+    // A mode change alone keeps the page, except when it drops this filter: the list is a different one.
+    expect(applySearchStatePatch(prev, { mode: 'rag', q: '' })).toMatchObject({ mode: 'rag', has_images: false, page: 1 });
+    expect(applySearchStatePatch(prev, { mode: 'briefing' })).toMatchObject({ mode: 'briefing', has_images: false, page: 1 });
+    expect(applySearchStatePatch(parseSearchState('?source_type=twitter&page=3'), { mode: 'rag', q: '' })).toMatchObject({ page: 3 });
+    expect(applySearchStatePatch(prev, { mode: 'rag', page: 3 })).toMatchObject({ has_images: false, page: 3 });
+
+    expect(applySearchStatePatch(prev, { twitter_user: ['wallstengine'] })).toMatchObject({ has_images: true, page: 1 });
+    expect(applySearchStatePatch(prev, { q: 'HBM' })).toMatchObject({ has_images: true, page: 1 });
+    expect(applySearchStatePatch(prev, { has_summary: true })).toMatchObject({ has_images: true, page: 1 });
+    expect(applySearchStatePatch(prev, { page: 2 })).toMatchObject({ has_images: true, page: 2 });
+    expect(applySearchStatePatch(prev, { has_images: false })).toMatchObject({ has_images: false, page: 1 });
+    // Turning it on resets paging; turning it on anywhere else does nothing.
+    expect(applySearchStatePatch(parseSearchState('?source_type=twitter&page=4'), { has_images: true })).toMatchObject({
+      has_images: true,
+      page: 1,
+    });
+    expect(areSearchStatesEqual(applySearchStatePatch(makeState(), { has_images: true }), makeState())).toBe(true);
+  });
+
+  it('counts as one active filter and is cleared with the others', () => {
+    const state = parseSearchState(`${ON}&twitter_user=wallstengine&date_from=2026-12-01`);
+    expect(countActiveFilters(state)).toBe(3);
+    expect(countActiveFilters(parseSearchState(ON))).toBe(1);
+    const cleared = clearFilters(state);
+    expect(cleared).toMatchObject({ source_type: 'twitter', has_images: false, twitter_user: [], date_from: '' });
+    expect(countActiveFilters(cleared)).toBe(0);
+  });
+
+  it('goes to the search API only when on, and never to an AI request', () => {
+    expect(toSearchApiParams(parseSearchState(ON))).toMatchObject({ source_type: 'twitter', has_images: true });
+    expect('has_images' in toSearchApiParams(parseSearchState('?source_type=twitter'))).toBe(false);
+    expect('has_images' in toSearchApiParams(makeState({ source_type: 'news', has_images: true }))).toBe(false);
+
+    const rag = makeState({ mode: 'rag', q: 'DRAM 수급', source_type: 'twitter' });
+    expect('has_images' in toRagRequest({ ...rag, has_images: true })).toBe(false);
+    expect(getRagRunKey({ ...rag, has_images: true })).toBe(getRagRunKey(rag));
+  });
+
+  it('is cleared when the hook switches tab or mode and restored on popstate', () => {
+    window.history.replaceState(null, '', `/${ON}&page=3`);
+    const { result } = renderHook(() => useSearchState());
+    expect(result.current.state).toMatchObject({ source_type: 'twitter', has_images: true, page: 3 });
+
+    act(() => {
+      result.current.update({ source_type: 'telegram' });
+    });
+    expect(result.current.state).toMatchObject({ source_type: 'telegram', has_images: false, page: 1 });
+    expect(window.location.search).toBe('?source_type=telegram');
+
+    act(() => {
+      window.history.replaceState(null, '', `/${ON}&page=3`);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(result.current.state).toMatchObject({ source_type: 'twitter', has_images: true, page: 3 });
+
+    act(() => {
+      result.current.update({ mode: 'rag', q: '' });
+    });
+    expect(result.current.state).toMatchObject({ mode: 'rag', source_type: 'twitter', has_images: false });
+    expect(window.location.search).toBe('?mode=rag&source_type=twitter');
+  });
+
+  it('canonicalizes an initial URL that carries has_images where it does not apply', () => {
+    window.history.replaceState(null, '', '/?source_type=news&has_images=true');
+    const { result } = renderHook(() => useSearchState());
+    expect(result.current.state.has_images).toBe(false);
+    expect(window.location.search).toBe('?source_type=news');
   });
 });
