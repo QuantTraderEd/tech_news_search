@@ -212,17 +212,5 @@ describe('App trend briefing (F1-3)', () => {
       await waitFor(() => expect(briefingHeading()).toBeTruthy());
       expect(scrollTo).not.toHaveBeenCalled();
     });
-
-    it('starts at the top when the logo leaves the briefing, and stays put on the other screens', () => {
-      render(<App />);
-      const logo = screen.getByRole('link', { name: 'Tech Radar 홈' });
-      fireEvent.click(logo);
-      expect(scrollTo).not.toHaveBeenCalled();
-
-      fireEvent.click(briefingButton());
-      scrollTo.mockClear();
-      fireEvent.click(logo);
-      expect(scrollTo.mock.calls).toEqual(TOP);
-    });
   });
 });

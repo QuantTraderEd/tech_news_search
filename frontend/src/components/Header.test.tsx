@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { Header } from './Header';
 
 function renderHeader() {
-  const onHome = vi.fn();
   render(
     <Header
       health={null}
@@ -17,15 +16,15 @@ function renderHeader() {
       onCloseSync={vi.fn()}
       onSynced={vi.fn()}
       onTokensSaved={vi.fn()}
-      onHome={onHome}
       briefingActive={false}
       onToggleBriefing={vi.fn()}
     />,
   );
-  return { onHome, logo: screen.getByRole<HTMLAnchorElement>('link', { name: 'Tech Radar 홈' }) };
+  return { logo: screen.getByRole<HTMLAnchorElement>('link', { name: 'Tech Radar 홈' }) };
 }
 
-describe('Header home link (I4-5)', () => {
+// fireEvent returns false when a handler cancelled the event. The address here is already "/", so jsdom stays put.
+describe('Header home link (I4-5, I4-6)', () => {
   it('wraps the icon and the title in one link to the site home', () => {
     const { logo } = renderHeader();
     expect(logo.getAttribute('href')).toBe('/');
@@ -38,19 +37,16 @@ describe('Header home link (I4-5)', () => {
   });
 
   it('leaves the right-click menu to the browser', () => {
-    const { logo, onHome } = renderHeader();
-    // fireEvent returns false when a handler cancelled the event.
+    const { logo } = renderHeader();
     expect(fireEvent.contextMenu(logo)).toBe(true);
     expect(fireEvent.contextMenu(screen.getByText('Tech Radar'))).toBe(true);
-    expect(onHome).not.toHaveBeenCalled();
   });
 
-  it('a plain click goes home in place instead of loading the page', () => {
-    const { logo, onHome } = renderHeader();
-    expect(fireEvent.click(logo)).toBe(false);
-    expect(onHome).toHaveBeenCalledTimes(1);
-    expect(fireEvent.click(screen.getByText('Tech Radar'))).toBe(false);
-    expect(onHome).toHaveBeenCalledTimes(2);
+  it('a plain click is left to the browser, which loads the home page again (I4-6)', () => {
+    const { logo } = renderHeader();
+    for (const target of [logo, screen.getByText('Tech Radar'), logo.querySelector('svg')!]) {
+      expect(fireEvent.click(target)).toBe(true);
+    }
   });
 
   it.each([
@@ -60,8 +56,18 @@ describe('Header home link (I4-5)', () => {
     ['Alt', { altKey: true }],
     ['the middle button', { button: 1 }],
   ])('a click with %s is left to the browser', (_name, init) => {
-    const { logo, onHome } = renderHeader();
+    const { logo } = renderHeader();
     expect(fireEvent.click(logo, init)).toBe(true);
-    expect(onHome).not.toHaveBeenCalled();
+  });
+
+  it('has no attribute that changes what a click, Enter or a drag does', () => {
+    const { logo } = renderHeader();
+    for (const name of ['download', 'tabindex', 'target', 'rel', 'draggable', 'title']) expect(logo.hasAttribute(name)).toBe(false);
+  });
+
+  it('leaves Enter and the middle button to the browser', () => {
+    const { logo } = renderHeader();
+    expect(fireEvent.keyDown(logo, { key: 'Enter' })).toBe(true);
+    expect(fireEvent(logo, new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }))).toBe(true);
   });
 });
