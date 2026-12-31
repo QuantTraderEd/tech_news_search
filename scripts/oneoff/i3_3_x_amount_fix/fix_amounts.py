@@ -221,10 +221,16 @@ def prepare(settings: Settings, storage_client: Any, out_dir: Path, *, now_iso: 
         (out_dir / name).unlink(missing_ok=True)
     settings = replace(settings, storage_mode="local", db_path=work)
 
-    pull_snapshot(settings, storage_client=storage_client, output=base, backup=False)
+    # When production is replaced during the pull, pull_snapshot reads the generation again and may record one newer
+    # than the data it got. Only a pull that starts and ends on the same generation is safe to upload over.
+    generation = SnapshotManager(settings, storage_client=storage_client).remote_generation()
+    pull_snapshot(settings, storage_client=storage_client, output=base, force=True, backup=False)
     marker = read_snapshot_marker(base)
     if marker is None:
         raise RuntimeError("base.db has no snapshot marker")
+    if marker["generation"] != generation:
+        print(f"멈춤: 받는 동안 운영 스냅샷이 바뀌었다 ({generation} -> {marker['generation']}). 다시 실행한다.")
+        return 1
     with closing(sqlite3.connect(base)) as src, closing(sqlite3.connect(work)) as dst:
         src.backup(dst)
     shutil.copyfile(snapshot_marker_path(base), snapshot_marker_path(work))

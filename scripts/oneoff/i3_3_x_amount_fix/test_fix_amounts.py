@@ -226,6 +226,28 @@ def test_upload_refuses_a_work_copy_changed_after_the_preview(prod: SimpleNamesp
     assert _generation(prod) == 1
 
 
+def test_uploads_during_the_pull_stop_prepare(prod: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two uploads during one pull: the marker would name the last one while base.db holds the one before it."""
+    download = SnapshotManager.download_snapshot
+
+    def busy_download(self: SnapshotManager, **kwargs: object) -> object:
+        _reseed(prod)
+        status = download(self, **kwargs)  # type: ignore[arg-type]
+        _edit(prod.settings.db_path, "UPDATE contents SET summary='* 새 글' WHERE external_id=?", OTHER)
+        _reseed(prod)
+        return status
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SnapshotManager, "download_snapshot", busy_download)
+        assert _prepare(prod) == 1
+    assert _generation(prod) == 3
+    assert not (prod.dir / "prepared.json").exists()
+
+    assert _prepare(prod) == 0  # a rerun must pull again, not trust the marker of the stopped run
+    assert json.loads((prod.dir / "prepared.json").read_text())["generation"] == 3
+    assert _rows(prod.dir / "work.db")[OTHER]["summary"] == "* 새 글"
+
+
 def _sync_after_upload(prod: SimpleNamespace, *, embed: bool = True, sql: str = "", param: str = "") -> None:
     """What the next scheduled sync does to the uploaded snapshot: embed, then upload the DB again."""
     db = prod.dir.parent / "instance.db"
