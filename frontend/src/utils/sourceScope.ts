@@ -57,14 +57,39 @@ export function apiSourceType(tab: 'all' | SourceType, lists: SourceLists): stri
   return scope.length === SOURCE_TYPES.length && !narrowed ? 'all' : scope.join(',');
 }
 
+/** The known types a `source_type` value lists, in SOURCE_TYPES order (`twitter, Telegram,bogus` → twitter, telegram). */
+export function listedSourceTypes(raw: string | null | undefined): SourceType[] {
+  const wanted = (raw ?? '').split(',').map((part) => part.trim().toLowerCase());
+  return SOURCE_TYPES.filter((type) => wanted.includes(type));
+}
+
 /**
  * Reads a `source_type` in the API spelling (`twitter,telegram`): the listed types to mark whole, which are those not
  * already specified. Null unless at least two known types are listed. All three without a pick is the plain `전체`.
  */
 export function wholeTypesFromApiSourceType(raw: string | null | undefined, lists: SourceLists): SourceType[] | null {
-  const wanted = (raw ?? '').split(',').map((part) => part.trim().toLowerCase());
-  const listed = SOURCE_TYPES.filter((type) => wanted.includes(type));
+  const listed = listedSourceTypes(raw);
   if (listed.length < 2) return null;
   const whole = listed.filter((type) => !isSpecified(lists, type));
   return whole.length === SOURCE_TYPES.length ? [] : whole;
+}
+
+/**
+ * Reads the lists of an address in the API spelling with the API's meaning. That is a `source_type` the app never writes
+ * itself: exactly `all`, or two or more known types. There `all` in a list is "no filter", not the marker, and the lists
+ * of the types left out of `source_type` do not apply. Null for any other address: its lists stay as they are.
+ */
+export function listsFromApiSpelling(raw: string | null | undefined, lists: SourceLists): Record<keyof SourceLists, string[]> | null {
+  const listed = listedSourceTypes(raw);
+  const exactlyAll = (raw ?? '').trim().toLowerCase() === SOURCE_ALL;
+  if (listed.length < 2 && !exactlyAll) return null;
+  const applies = (type: SourceType) => exactlyAll || listed.includes(type);
+  const read = {
+    media: applies('news') ? pickedSources(lists.media) : [],
+    twitter_user: applies('twitter') ? pickedSources(lists.twitter_user) : [],
+    telegram_channel: applies('telegram') ? pickedSources(lists.telegram_channel) : [],
+    category: applies('news') ? [...lists.category] : [],
+  };
+  for (const type of wholeTypesFromApiSourceType(raw, read) ?? []) read[SOURCE_LIST_OF[type]] = [SOURCE_ALL];
+  return read;
 }

@@ -7,10 +7,11 @@
  */
 
 import type { RagSession, RagTurn } from '../hooks/useRagStream';
-import { SOURCE_TYPES, type RagAskRequest, type RagReference } from '../types/search';
+import type { RagAskRequest, RagReference } from '../types/search';
 import { formatDateTime, shortChannelLabel, truncate } from './format';
 import { comparisonGroupLabel, isTurnRunning, turnCitedOrder, type RagIncompleteReason } from './rag';
 import { NEWS_MEDIA_OPTIONS, SOURCE_TYPE_META } from './sources';
+import { listedSourceTypes } from './sourceScope';
 import { safeExternalUrl } from './url';
 
 /** Longest reference title written to the sources list (characters). */
@@ -143,8 +144,7 @@ function csvValues(value: string | undefined): string[] {
 export function describeRagFilters(request: RagAskRequest): string {
   const list = (values: string[]) => values.map(escapeMarkdownInline).join(', ');
   // One type, or several joined (`twitter,telegram`, F2-6); without a known type it reads as 전체.
-  const wanted = (request.source_type ?? '').split(',').map((part) => part.trim().toLowerCase());
-  const types = SOURCE_TYPES.filter((type) => wanted.includes(type));
+  const types = listedSourceTypes(request.source_type);
   const scope = types.map((type) => SOURCE_TYPE_META[type].shortLabel).join(' + ') || SOURCE_TYPE_META.all.shortLabel;
   const parts = [`출처 ${scope}`];
   const media = csvValues(request.media).map((code) => NEWS_MEDIA_OPTIONS.find((m) => m.source === code)?.label ?? code);

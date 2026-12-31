@@ -12,7 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { isTelegramOnlySort, type RagAskRequest, type SearchParams, type SortOrder, type SourceTypeFilter } from '../types/search';
 import { isValidIsoDate } from '../utils/date';
-import { SOURCE_ALL, SOURCE_LIST_OF, apiSourceType, pickedSources, wholeTypesFromApiSourceType } from '../utils/sourceScope';
+import { SOURCE_ALL, apiSourceType, listsFromApiSpelling, pickedSources } from '../utils/sourceScope';
 
 export type AppMode = 'search' | 'rag' | 'briefing';
 
@@ -160,14 +160,13 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
     telegram_channel: normalizeList(params.get('telegram_channel'), 'telegram_channel'),
     category: normalizeList(params.get('category'), 'category'),
   };
-  // F2-6: the API spelling (`source_type=twitter,telegram`) opens the `전체 통합` tab with those types specified.
-  for (const type of wholeTypesFromApiSourceType(sourceTypeRaw, lists) ?? []) lists[SOURCE_LIST_OF[type]] = [SOURCE_ALL];
 
   return {
     mode,
     q: (params.get('q') ?? '').trim().slice(0, MAX_QUERY_LENGTH),
     source_type: sourceType,
-    ...lists,
+    // F2-6: the API spelling (`source_type=twitter,telegram`) opens the `전체 통합` tab with those types specified.
+    ...(listsFromApiSpelling(sourceTypeRaw, lists) ?? lists),
     date_from: dateFrom,
     date_to: dateTo,
     has_summary: parseBool(params.get('has_summary'), DEFAULT_SEARCH_STATE.has_summary),
