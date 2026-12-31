@@ -654,6 +654,22 @@ def test_question_filters_from_the_apps_real_log_line_read_like_search_filters(c
     assert cli.FILTER_SHOW_MAX_ITEMS == FILTER_LOG_MAX_ITEMS  # the log line's `+K` comes after exactly this many
 
 
+def test_mixed_source_tabs_read_as_both_types() -> None:
+    """F2-6: a mixed tab sends `source_type=twitter,telegram`; the browser writes the comma as %2C."""
+    plain, encoded, narrowed, images = _entry_events(
+        [
+            req("2026-03-18 10:00", "q=abc&source_type=twitter,telegram"),
+            req("2026-03-18 10:01", "q=abc&source_type=news%2Ctelegram"),
+            req("2026-03-18 10:02", "q=abc&source_type=twitter%2Ctelegram&telegram_channel=chan_a"),
+            req("2026-03-18 10:03", "q=abc&source_type=twitter%2Ctelegram&has_images=true"),
+        ]
+    )
+    assert cli.describe_filters(plain) == "X·텔레그램"
+    assert cli.describe_filters(encoded) == "뉴스·텔레그램"
+    assert cli.describe_filters(narrowed) == "X·텔레그램, 텔레그램 채널 chan\\_a"
+    assert cli.describe_filters(images) == "X·텔레그램, 이미지 있는 X 글만"
+
+
 def test_search_table_counts_requests_per_filter(tmp_path: Path) -> None:
     channel = "q=abc&source_type=telegram&telegram_channel=chan_a&date_from=2026-03-16&date_to=2026-03-18"
     searches = [
