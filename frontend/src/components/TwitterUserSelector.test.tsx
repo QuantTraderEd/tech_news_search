@@ -144,3 +144,29 @@ describe('TwitterUserSelector pins (I4-3)', () => {
     expect(optionLabels()[0]).toContain('@SSSJeffPu');
   });
 });
+
+describe('TwitterUserSelector 전체 선택 (F2-6)', () => {
+  beforeEach(() => window.localStorage.clear());
+
+  it('offers 전체 선택 in the 전체 통합 dropdown and shows it as on', () => {
+    const onChange = vi.fn();
+    render(<TwitterUserSelector users={USERS} selected={['all']} onChange={onChange} variant="compact" />);
+    const trigger = screen.getByRole('button', { name: /𝕏 사용자/ });
+    expect(trigger.textContent).toContain('전체');
+    fireEvent.click(trigger);
+    expect(screen.getByRole('button', { name: '전체 선택' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: '전체 선택' }));
+    expect(onChange).toHaveBeenLastCalledWith([]);
+  });
+
+  it('does not offer it on the X tab, where the marker is not a pick', () => {
+    const onChange = vi.fn();
+    render(<TwitterUserSelector users={USERS} selected={['all']} onChange={onChange} />);
+    expect(screen.getByRole('button', { name: '전체' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: /@wallstengine/ }));
+    expect(onChange).toHaveBeenLastCalledWith(['wallstengine']);
+    fireEvent.click(screen.getByRole('button', { name: /계정 검색/ }));
+    expect(screen.queryByRole('button', { name: '전체 선택' })).toBeNull();
+    expect(screen.getByText(/^전체 · /)).toBeTruthy();
+  });
+});

@@ -136,3 +136,24 @@ describe('TelegramChannelSelector pins (I4-3)', () => {
     expect(chips()).toEqual(['전체', '고정됨@bumgore', ...TOP8.slice(0, 7)]);
   });
 });
+
+describe('TelegramChannelSelector 전체 선택 (F2-6)', () => {
+  beforeEach(() => window.localStorage.clear());
+
+  it('offers 전체 선택 in the 전체 통합 dropdown only', () => {
+    const { onChange } = renderSelector({ variant: 'compact' });
+    openDropdown(/텔레그램 채널/);
+    fireEvent.click(screen.getByRole('button', { name: '전체 선택' }));
+    expect(onChange).toHaveBeenLastCalledWith(['all']);
+  });
+
+  it('ignores the marker on the Telegram tab', () => {
+    const { onChange } = renderSelector({ selected: ['all'] });
+    expect(chips()).toEqual(['전체', ...TOP8]);
+    expect(screen.getByRole('button', { name: '전체' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: /@aether/ }));
+    expect(onChange).toHaveBeenLastCalledWith(['aether']);
+    openDropdown();
+    expect(screen.queryByRole('button', { name: '전체 선택' })).toBeNull();
+  });
+});

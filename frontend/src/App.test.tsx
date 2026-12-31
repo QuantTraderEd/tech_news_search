@@ -330,6 +330,141 @@ describe('App X image filter (F2-4)', () => {
   });
 });
 
+describe('App 전체 선택 in the 전체 통합 dropdowns (F2-6)', () => {
+  const FACETS = { all: 139513, news: 34435, twitter: 68437, telegram: 36641 };
+
+  beforeEach(() => {
+    for (const mock of Object.values(api)) mock.mockReset().mockImplementation(pending);
+    window.localStorage.clear();
+    window.history.replaceState(null, '', '/');
+  });
+
+  const lastSearch = () => api.searchContents.mock.calls.at(-1)?.[0];
+  const sourceTab = (name: RegExp) => screen.getByRole('tab', { name });
+  /** Opens a 출처 조합 dropdown and presses its 전체 선택 button. */
+  function selectAll(dropdown: RegExp) {
+    fireEvent.click(screen.getByRole('button', { name: dropdown }));
+    fireEvent.click(screen.getByRole('button', { name: '전체 선택' }));
+    fireEvent.click(screen.getByRole('button', { name: '닫기' }));
+  }
+  const answerSearchWith = (total: number) =>
+    api.searchContents.mockResolvedValue({
+      items: [], total, page: 1, size: 20, total_pages: Math.ceil(total / 20), elapsed_ms: 1, facets: FACETS,
+      query: { q: '', expanded_terms: [], source_type: 'all', sort: 'latest' },
+    });
+
+  it('mixes two whole types picked from the 출처 조합 dropdowns, staying on the 전체 통합 tab', () => {
+    render(<App />);
+    expect(lastSearch()).toMatchObject({ source_type: 'all', twitter_user: 'all', telegram_channel: 'all' });
+
+    selectAll(/𝕏 사용자/);
+    expect(window.location.search).toBe('?twitter_user=all');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter', twitter_user: 'all', page: 1 });
+
+    selectAll(/텔레그램 채널/);
+    expect(window.location.search).toBe('?twitter_user=all&telegram_channel=all');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter,telegram', media: 'all', twitter_user: 'all', telegram_channel: 'all' });
+    expect(sourceTab(/전체 통합/).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('𝕏 X 전체')).toBeTruthy();
+    expect(screen.getByText('✈️ 텔레그램 전체')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /필터 초기화 \(2\)/ })).toBeTruthy();
+    expect(screen.getByText(/지정한 출처 유형\(뉴스·X·텔레그램\)의 결과만 조합해 표시합니다/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '𝕏 X 전체 필터 제거' }));
+    expect(window.location.search).toBe('?telegram_channel=all');
+    expect(lastSearch()).toMatchObject({ source_type: 'telegram' });
+
+    fireEvent.click(screen.getByRole('button', { name: /필터 초기화 \(1\)/ }));
+    expect(window.location.search).toBe('');
+    expect(lastSearch()).toMatchObject({ source_type: 'all' });
+  });
+
+  it('counts on the 전체 통합 badge what that tab lists', async () => {
+    answerSearchWith(105078);
+    window.history.replaceState(null, '', '/?twitter_user=all&telegram_channel=all');
+    render(<App />);
+    await screen.findByText('105,078', { selector: '[role="tab"] span' });
+    expect(sourceTab(/전체 통합/).textContent).toContain('105,078');
+    expect(sourceTab(/뉴스 기사/).textContent).toContain('34,435');
+    expect(sourceTab(/트위터/).textContent).toContain('68,437');
+  });
+
+  it('keeps the whole 전체 통합 count when nothing is specified, and counts only the picked type otherwise', async () => {
+    answerSearchWith(139513);
+    const first = render(<App />);
+    await screen.findByText('139,513', { selector: '[role="tab"] span' });
+    first.unmount();
+
+    window.history.replaceState(null, '', '/?telegram_channel=growth_semi');
+    render(<App />);
+    await screen.findByText('34,435');
+    expect(sourceTab(/전체 통합/).textContent).toContain('36,641');
+  });
+
+  it('reads the API spelling, follows Back, and leaves the single-type tabs as they were', () => {
+    window.history.replaceState(null, '', '/?source_type=telegram,news&telegram_channel=growth_semi');
+    render(<App />);
+    expect(window.location.search).toBe('?media=all&telegram_channel=growth_semi');
+    expect(lastSearch()).toMatchObject({ source_type: 'news,telegram', media: 'all', telegram_channel: 'growth_semi' });
+    expect(sourceTab(/전체 통합/).getAttribute('aria-selected')).toBe('true');
+
+    fireEvent.click(sourceTab(/트위터/));
+    expect(window.location.search).toBe('?source_type=twitter&media=all&telegram_channel=growth_semi');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter', media: 'all', twitter_user: 'all' });
+
+    act(() => {
+      window.history.replaceState(null, '', '/?twitter_user=all&telegram_channel=all');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter,telegram' });
+    expect(screen.getByText('𝕏 X 전체')).toBeTruthy();
+  });
+
+  it('keeps the sum on the 전체 통합 badge on a single-type tab, and shows the mixed list again on the way back', async () => {
+    answerSearchWith(68437);
+    window.history.replaceState(null, '', '/?twitter_user=all&telegram_channel=all');
+    render(<App />);
+
+    fireEvent.click(sourceTab(/트위터/));
+    await act(async () => {});
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter' });
+    expect(sourceTab(/트위터/).getAttribute('aria-selected')).toBe('true');
+    expect(sourceTab(/전체 통합/).textContent).toContain('105,078');
+
+    fireEvent.click(sourceTab(/전체 통합/));
+    await act(async () => {});
+    expect(window.location.search).toBe('?twitter_user=all&telegram_channel=all');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter,telegram', twitter_user: 'all', telegram_channel: 'all' });
+    expect(screen.getByText('𝕏 X 전체')).toBeTruthy();
+    expect(screen.getByText('✈️ 텔레그램 전체')).toBeTruthy();
+  });
+
+  it('reads news as a whole on the 뉴스 tab as no media filter', () => {
+    window.history.replaceState(null, '', '/?media=all&telegram_channel=all');
+    render(<App />);
+    fireEvent.click(sourceTab(/뉴스 기사/));
+    expect(window.location.search).toBe('?source_type=news&media=all&telegram_channel=all');
+    expect(lastSearch()).toMatchObject({ source_type: 'news', media: 'all', category: 'all' });
+
+    const mediaChips = [...screen.getByText('매체').parentElement!.querySelectorAll('button')];
+    expect(mediaChips.map((chip) => [chip.textContent, chip.getAttribute('aria-pressed')])).toEqual([
+      ['전체', 'true'],
+      ['ZDNet Korea', 'false'],
+      ['디일렉', 'false'],
+      ['전자신문', 'false'],
+    ]);
+  });
+
+  it('asks AI with the same scope', () => {
+    window.history.replaceState(null, '', '/?mode=rag&media=all&telegram_channel=all');
+    answerRagWith('답변');
+    render(<App />);
+    submitQuery('HBM');
+    expect(api.streamRagAnswer).toHaveBeenCalledTimes(1);
+    expect(api.streamRagAnswer.mock.calls[0]![0]).toMatchObject({ question: 'HBM', source_type: 'news,telegram', media: 'all', telegram_channel: 'all' });
+  });
+});
+
 describe('App subject comparison (F1-2)', () => {
   beforeEach(() => {
     for (const mock of Object.values(api)) mock.mockReset().mockImplementation(pending);

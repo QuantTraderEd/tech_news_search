@@ -49,3 +49,21 @@ describe('ActiveFilterChips X image filter (F2-4)', () => {
     expect(labels).toEqual(['𝕏 @wallstengine 필터 제거', '✨ AI 요약 보유 필터 제거', '𝕏 이미지 있는 글 필터 제거']);
   });
 });
+
+describe('ActiveFilterChips 전체 선택 (F2-6)', () => {
+  it('shows one removable chip per whole type and the 전체 통합 note', () => {
+    const { onChange } = renderChips({ media: ['all'], twitter_user: ['all'], telegram_channel: ['all'] });
+    const labels = screen.getAllByRole('button').map((button) => button.getAttribute('aria-label'));
+    expect(labels).toEqual(['📰 뉴스 전체 필터 제거', '𝕏 X 전체 필터 제거', '✈️ 텔레그램 전체 필터 제거']);
+    expect(screen.getByText(/지정한 출처 유형\(뉴스·X·텔레그램\)의 결과만 조합해 표시합니다/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '𝕏 X 전체 필터 제거' }));
+    expect(onChange).toHaveBeenCalledWith({ twitter_user: [] });
+  });
+
+  it('keeps the chip of a picked source next to a whole type', () => {
+    renderChips({ twitter_user: ['all'], telegram_channel: ['growth_semi'] });
+    expect(screen.getByText('𝕏 X 전체')).toBeTruthy();
+    expect(screen.getByText('✈️ @growth_semi')).toBeTruthy();
+  });
+});

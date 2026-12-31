@@ -26,6 +26,11 @@ export interface MultiSelectDropdownProps {
   onChange: (next: string[]) => void;
   searchPlaceholder?: string;
   bulkActions?: BulkAction[];
+  /**
+   * The value of `selected` that stands for "every option". The `전체 선택` button renders only when this is given;
+   * while it is on, `selected` is `[allValue]` and any other pick replaces it.
+   */
+  allValue?: string;
   emptyText?: string;
   align?: 'left' | 'right';
   disabled?: boolean;
@@ -73,6 +78,7 @@ export function MultiSelectDropdown({
   onChange,
   searchPlaceholder = '검색…',
   bulkActions = [],
+  allValue,
   emptyText = '검색 결과가 없습니다.',
   align = 'left',
   disabled = false,
@@ -89,6 +95,7 @@ export function MultiSelectDropdown({
   const listId = useId();
 
   const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const whole = allValue !== undefined && selectedSet.has(allValue);
   const pinnedSet = useMemo(() => new Set(pinned), [pinned]);
   const rows = useMemo(() => toRows(options), [options]);
   const filtered = useMemo(() => rows.filter((row) => matches(row.option, query.trim())), [rows, query]);
@@ -121,11 +128,19 @@ export function MultiSelectDropdown({
   }, [activeIndex, open]);
 
   const toggle = (value: string) => {
+    if (whole) {
+      onChange([value]);
+      return;
+    }
     onChange(selectedSet.has(value) ? selected.filter((v) => v !== value) : [...selected, value]);
   };
 
   const toggleBulk = (values: string[]) => {
     if (values.length === 0) return;
+    if (whole) {
+      onChange(values);
+      return;
+    }
     const allSelected = values.every((v) => selectedSet.has(v));
     if (allSelected) {
       const remove = new Set(values);
@@ -156,7 +171,8 @@ export function MultiSelectDropdown({
     }
   };
 
-  const count = selected.length;
+  // The marker is not a pick: it is neither counted nor listed.
+  const count = whole ? 0 : selected.length;
   const selectedLabels = options.filter((o) => selectedSet.has(o.value)).map((o) => o.label);
 
   return (
@@ -167,17 +183,19 @@ export function MultiSelectDropdown({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
-        title={selectedLabels.length ? selectedLabels.join(', ') : undefined}
+        title={whole ? '전체 선택' : selectedLabels.length ? selectedLabels.join(', ') : undefined}
         className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50 ${
-          count > 0
+          whole || count > 0
             ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
             : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
         }`}
       >
         {icon}
         <span className="whitespace-nowrap">{label}</span>
-        {count > 0 && (
-          <span className="rounded-full bg-indigo-600 px-1.5 text-[11px] font-semibold leading-5 text-white">{count}</span>
+        {(whole || count > 0) && (
+          <span className="rounded-full bg-indigo-600 px-1.5 text-[11px] font-semibold leading-5 text-white">
+            {whole ? '전체' : count}
+          </span>
         )}
         <ChevronDown className={`size-4 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
       </button>
@@ -213,6 +231,19 @@ export function MultiSelectDropdown({
               )}
             </label>
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {allValue !== undefined && (
+                <button
+                  type="button"
+                  onClick={() => onChange(whole ? [] : [allValue])}
+                  aria-pressed={whole}
+                  className={`rounded-md px-2 py-1 text-xs font-medium ring-1 ring-inset transition disabled:opacity-40 ${
+                    whole ? 'bg-indigo-600 text-white ring-indigo-600' : 'bg-white text-slate-600 ring-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {whole && <Check className="-ml-0.5 mr-0.5 inline size-3" aria-hidden />}
+                  전체 선택
+                </button>
+              )}
               {bulkActions.map((action) => {
                 const all = action.values.length > 0 && action.values.every((v) => selectedSet.has(v));
                 return (
@@ -233,7 +264,7 @@ export function MultiSelectDropdown({
               <button
                 type="button"
                 onClick={() => onChange([])}
-                disabled={count === 0}
+                disabled={count === 0 && !whole}
                 className="ml-auto rounded-md px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40"
               >
                 초기화
@@ -304,7 +335,8 @@ export function MultiSelectDropdown({
 
           <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/70 px-3 py-2 text-xs text-slate-500">
             <span>
-              {count > 0 ? `${count}개 선택됨` : '전체'} · {filtered.length}/{options.length}
+              {whole ? '전체 선택됨' : count > 0 ? `${count}개 선택됨` : allValue !== undefined ? '선택 없음' : '전체'} ·{' '}
+              {filtered.length}/{options.length}
             </span>
             <button
               type="button"

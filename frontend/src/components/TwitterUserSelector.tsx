@@ -6,6 +6,7 @@ import { usePinReorder } from '../hooks/usePinReorder';
 import type { TwitterUserStat } from '../types/search';
 import { PIN_REORDER_HINT, orderByPins, pickQuickChips } from '../utils/pinnedSources';
 import { twitterGroupLabel } from '../utils/sources';
+import { SOURCE_ALL, pickedSources } from '../utils/sourceScope';
 import { Chip } from './Chip';
 import { MultiSelectDropdown, type MultiSelectOption } from './MultiSelectDropdown';
 
@@ -43,13 +44,17 @@ export function TwitterUserSelector({ users, selected, onChange, variant = 'full
     [sorted],
   );
 
+  // `전체 선택` belongs to the 전체 통합 tab; on the source's own tab the marker is not a pick.
+  const picked = variant === 'compact' ? selected : pickedSources(selected);
+
   const dropdown = (
     <MultiSelectDropdown
       label={variant === 'compact' ? '𝕏 사용자' : '계정 검색'}
       icon={variant === 'compact' ? undefined : <AtSign className="size-4" aria-hidden />}
       options={options}
-      selected={selected}
+      selected={picked}
       onChange={onChange}
+      allValue={variant === 'compact' ? SOURCE_ALL : undefined}
       pinned={pins}
       onTogglePin={togglePin}
       onOpenChange={hold}
@@ -59,7 +64,7 @@ export function TwitterUserSelector({ users, selected, onChange, variant = 'full
     />
   );
 
-  const chips = pickQuickChips(sorted, layoutPins, selected, quickCount);
+  const chips = pickQuickChips(sorted, layoutPins, picked, quickCount);
   const reorder = usePinReorder(
     chips.filter((u) => layoutPins.includes(u.source)).map((u) => u.source),
     move,
@@ -68,12 +73,12 @@ export function TwitterUserSelector({ users, selected, onChange, variant = 'full
   if (variant === 'compact') return dropdown;
 
   const toggle = (source: string) =>
-    onChange(selected.includes(source) ? selected.filter((s) => s !== source) : [...selected, source]);
+    onChange(picked.includes(source) ? picked.filter((s) => s !== source) : [...picked, source]);
 
   return (
     <div className={`flex flex-wrap items-center gap-2 ${reorder.dragging ? 'select-none' : ''}`} {...reorder.rowProps}>
       <span className="w-10 shrink-0 text-xs font-semibold text-slate-500">계정</span>
-      <Chip active={selected.length === 0} onClick={() => onChange([])} activeClassName="bg-slate-900 text-white ring-slate-900">
+      <Chip active={picked.length === 0} onClick={() => onChange([])} activeClassName="bg-slate-900 text-white ring-slate-900">
         전체
       </Chip>
       {chips.map((u) => {
@@ -82,7 +87,7 @@ export function TwitterUserSelector({ users, selected, onChange, variant = 'full
         const chip = (
           <Chip
             key={u.source}
-            active={selected.includes(u.source)}
+            active={picked.includes(u.source)}
             onClick={() => toggle(u.source)}
             pinned={pinned}
             count={u.count}

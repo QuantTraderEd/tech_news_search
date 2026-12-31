@@ -438,3 +438,20 @@ def test_rag_ask_ignores_has_images_in_the_body(tmp_path: Path) -> None:
     assert plain.status_code == flagged.status_code == 200
     assert [ref["id"] for ref in flagged.json()["references"]] == [ref["id"] for ref in plain.json()["references"]]
     assert prompts[0] == prompts[1]
+
+
+def test_rag_ask_with_two_source_types_reads_only_those_types(tmp_path: Path) -> None:
+    """F2-6: `전체 선택` on two types asks with `source_type=twitter,telegram` or `news,telegram`."""
+    app, _, _ = _app(tmp_path)
+    types = {1: "telegram", 2: "twitter", 3: "telegram", 4: "news"}  # DB_DOCS
+    with TestClient(app) as client:
+        answers = {
+            scope: client.post("/api/v1/rag/ask", json={"question": DRAM_Q, "source_type": scope})
+            for scope in ("twitter,telegram", "telegram,twitter", "news,telegram", "all")
+        }
+    assert {res.status_code for res in answers.values()} == {200}
+    ids = {scope: [ref["id"] for ref in res.json()["references"]] for scope, res in answers.items()}
+    assert ids["twitter,telegram"] and {types[i] for i in ids["twitter,telegram"]} <= {"twitter", "telegram"}
+    assert ids["telegram,twitter"] == ids["twitter,telegram"]
+    assert ids["news,telegram"] and {types[i] for i in ids["news,telegram"]} <= {"news", "telegram"}
+    assert sorted(ids["twitter,telegram"]) == sorted(i for i in ids["all"] if types[i] != "news")
