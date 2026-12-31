@@ -33,6 +33,7 @@ import {
 import type { BriefingPeriod, SearchFacets, SourceTypeFilter } from './types/search';
 import { normalizeHighlightTerms, termsFromQuery } from './utils/highlight';
 import { NEWS_MEDIA_OPTIONS } from './utils/sources';
+import { SOURCE_ALL, allTabScope, pickedSources } from './utils/sourceScope';
 
 /**
  * Swapping whole screens keeps the scroll offset of the old one. `instant` because index.css makes scrolling smooth.
@@ -173,11 +174,15 @@ export default function App() {
   const closeDetail = useCallback(() => setDetail(null), []);
 
   // ---- Derived view data ----------------------------------------------------------------------
+  const facets = search.data?.facets;
   const tabCounts: SearchFacets | null = isRag
     ? stats
       ? { all: stats.totals.all, news: stats.totals.news, twitter: stats.totals.twitter, telegram: stats.totals.telegram }
       : null
-    : (search.data?.facets ?? null);
+    : facets
+      ? // The 전체 통합 badge counts what that tab lists: only the specified types, when any is.
+        { ...facets, all: allTabScope(state).reduce((sum, type) => sum + facets[type], 0) }
+      : null;
 
   const activeFilterCount = countActiveFilters(state);
 
@@ -202,6 +207,7 @@ export default function App() {
           selected={state.media}
           onChange={(media) => update({ media })}
           searchPlaceholder="매체 검색"
+          allValue={SOURCE_ALL}
         />
         <TwitterUserSelector users={stats?.twitter_users ?? null} selected={state.twitter_user} onChange={(twitter_user) => update({ twitter_user })} variant="compact" />
         <TelegramChannelSelector
@@ -269,7 +275,7 @@ export default function App() {
                   <NewsFilterBar
                     newsSources={stats?.news_sources ?? null}
                     categories={stats?.categories ?? null}
-                    media={state.media}
+                    media={pickedSources(state.media)}
                     category={state.category}
                     onChange={handleFilterPatch}
                   />

@@ -507,3 +507,172 @@ describe('X image filter (F2-4)', () => {
     expect(window.location.search).toBe('?source_type=news');
   });
 });
+
+describe('전체 선택 marker in the address and the requests (F2-6)', () => {
+  it('reads `all` alone in a source list as the whole type, and drops it next to picked sources as before', () => {
+    expect(normalizeList('all', 'twitter_user')).toEqual(['all']);
+    expect(normalizeList(' ALL ,', 'telegram_channel')).toEqual(['all']);
+    expect(normalizeList('@all', 'twitter_user')).toEqual([]); // a handle, dropped as before
+    expect(normalizeList(['all'], 'media')).toEqual(['all']);
+    expect(normalizeList('all,zdnet', 'media')).toEqual(['zdnet']);
+    expect(normalizeList('all', 'category')).toEqual([]);
+    expect(normalizeList('', 'twitter_user')).toEqual([]);
+  });
+
+  it('keeps the marker in the address', () => {
+    const state = parseSearchState('?twitter_user=all&telegram_channel=all');
+    expect(state).toEqual(makeState({ twitter_user: ['all'], telegram_channel: ['all'] }));
+    expect(serializeSearchState(state)).toBe('twitter_user=all&telegram_channel=all');
+    expect(applySearchStatePatch(makeState({ page: 3 }), { twitter_user: ['all'] })).toEqual(makeState({ twitter_user: ['all'] }));
+    expect(applySearchStatePatch(state, { telegram_channel: ['growth_semi'] }).twitter_user).toEqual(['all']);
+  });
+
+  it('asks the API for the specified types and never sends the marker as a source', () => {
+    const both = makeState({ q: 'HBM', twitter_user: ['all'], telegram_channel: ['all'] });
+    expect(toSearchApiParams(both)).toMatchObject({ source_type: 'twitter,telegram', media: 'all', twitter_user: 'all', telegram_channel: 'all' });
+    expect(toRagRequest(both)).toMatchObject({ source_type: 'twitter,telegram', twitter_user: 'all', telegram_channel: 'all' });
+
+    expect(toSearchApiParams(makeState({ twitter_user: ['all'] })).source_type).toBe('twitter');
+    expect(toSearchApiParams(makeState({ media: ['all'], telegram_channel: ['all'] })).source_type).toBe('news,telegram');
+    expect(toSearchApiParams(makeState({ twitter_user: ['all'], telegram_channel: ['growth_semi'] }))).toMatchObject({
+      source_type: 'twitter,telegram',
+      twitter_user: 'all',
+      telegram_channel: 'growth_semi',
+    });
+    expect(toSearchApiParams(makeState({ media: ['all'], twitter_user: ['all'], telegram_channel: ['all'] })).source_type).toBe('all');
+    expect(toSearchApiParams(makeState({ media: ['all', 'zdnet'] })).media).toBe('zdnet');
+  });
+
+  it('sends the same request as before when nothing is marked', () => {
+    const picked = makeState({ twitter_user: ['wallstengine'], telegram_channel: ['growth_semi'] });
+    expect(toSearchApiParams(picked)).toMatchObject({ source_type: 'all', twitter_user: 'wallstengine', telegram_channel: 'growth_semi' });
+    expect(toSearchApiParams(makeState())).toMatchObject({ source_type: 'all', media: 'all', twitter_user: 'all', telegram_channel: 'all' });
+  });
+
+  it('is not a pick on a single-type tab', () => {
+    const state = makeState({ source_type: 'twitter', twitter_user: ['all'], telegram_channel: ['all'] });
+    expect(toSearchApiParams(state)).toMatchObject({ source_type: 'twitter', twitter_user: 'all', telegram_channel: 'all' });
+    expect(serializeSearchState(state)).toBe('source_type=twitter&twitter_user=all&telegram_channel=all');
+  });
+
+  it('reads the API spelling `source_type=twitter,telegram` as the 전체 통합 tab with both types whole', () => {
+    for (const raw of ['twitter,telegram', 'telegram,twitter', 'twitter%2Ctelegram', 'Telegram,%20twitter,bogus']) {
+      const state = parseSearchState(`?source_type=${raw}`);
+      expect(state).toEqual(makeState({ twitter_user: ['all'], telegram_channel: ['all'] }));
+      expect(serializeSearchState(state)).toBe('twitter_user=all&telegram_channel=all');
+    }
+    expect(parseSearchState('?source_type=news,telegram&telegram_channel=growth_semi')).toEqual(
+      makeState({ media: ['all'], telegram_channel: ['growth_semi'] }),
+    );
+    expect(parseSearchState('?source_type=news,twitter,telegram')).toEqual(makeState());
+    expect(parseSearchState('?source_type=twitter,bogus').source_type).toBe('all');
+    expect(parseSearchState('?source_type=twitter,bogus').twitter_user).toEqual([]);
+  });
+
+  it('gives the same API request whichever way the address was written', () => {
+    const a = toSearchApiParams(parseSearchState('?q=HBM&source_type=twitter,telegram&telegram_channel=growth_semi'));
+    const b = toSearchApiParams(parseSearchState('?q=HBM&twitter_user=all&telegram_channel=growth_semi'));
+    expect(a).toEqual(b);
+    expect(a).toMatchObject({ source_type: 'twitter,telegram', twitter_user: 'all', telegram_channel: 'growth_semi' });
+  });
+
+  // [address, state, API `source_type`, API lists that are not `all`, rewritten address]
+  it.each<[string, Partial<SearchState>, string, Record<string, string>, string]>([
+    [
+      '?source_type=twitter,telegram&media=all&twitter_user=all&telegram_channel=all&category=all',
+      { twitter_user: ['all'], telegram_channel: ['all'] },
+      'twitter,telegram',
+      {},
+      'twitter_user=all&telegram_channel=all',
+    ],
+    [
+      '?source_type=news,telegram&media=all&twitter_user=all&telegram_channel=growth_semi',
+      { media: ['all'], telegram_channel: ['growth_semi'] },
+      'news,telegram',
+      { telegram_channel: 'growth_semi' },
+      'media=all&telegram_channel=growth_semi',
+    ],
+    [
+      '?source_type=twitter,telegram&media=all&twitter_user=scaling01&telegram_channel=all',
+      { twitter_user: ['scaling01'], telegram_channel: ['all'] },
+      'twitter,telegram',
+      { twitter_user: 'scaling01' },
+      'twitter_user=scaling01&telegram_channel=all',
+    ],
+    [
+      '?source_type=twitter,telegram&media=zdnet',
+      { twitter_user: ['all'], telegram_channel: ['all'] },
+      'twitter,telegram',
+      {},
+      'twitter_user=all&telegram_channel=all',
+    ],
+    [
+      '?source_type=twitter,telegram&category=반도체',
+      { twitter_user: ['all'], telegram_channel: ['all'] },
+      'twitter,telegram',
+      {},
+      'twitter_user=all&telegram_channel=all',
+    ],
+    ['?source_type=news,twitter,telegram&media=all&twitter_user=all&telegram_channel=all', {}, 'all', {}, ''],
+    [
+      '?source_type=news,twitter,telegram&media=zdnet',
+      { media: ['zdnet'], twitter_user: ['all'], telegram_channel: ['all'] },
+      'news,twitter,telegram',
+      { media: 'zdnet' },
+      'media=zdnet&twitter_user=all&telegram_channel=all',
+    ],
+    ['?source_type=all&media=all&twitter_user=all&telegram_channel=all&category=all', {}, 'all', {}, ''],
+    [
+      '?source_type=all&media=all&twitter_user=scaling01&telegram_channel=all',
+      { twitter_user: ['scaling01'] },
+      'all',
+      { twitter_user: 'scaling01' },
+      'twitter_user=scaling01',
+    ],
+    ['?source_type=all&twitter_user=all', {}, 'all', {}, ''],
+    // Not the API spelling: `all` in a list stays the marker.
+    [
+      '?twitter_user=all&telegram_channel=all',
+      { twitter_user: ['all'], telegram_channel: ['all'] },
+      'twitter,telegram',
+      {},
+      'twitter_user=all&telegram_channel=all',
+    ],
+    ['?source_type=twitter&twitter_user=all', { source_type: 'twitter', twitter_user: ['all'] }, 'twitter', {}, 'source_type=twitter&twitter_user=all'],
+    ['?media=all', { media: ['all'] }, 'news', {}, 'media=all'],
+  ])('asks the API for what the address means to it: %s', (address, patch, sourceType, picked, rewritten) => {
+    const state = parseSearchState(address);
+    const { source_type, media, twitter_user, telegram_channel, category } = toSearchApiParams(state);
+    expect({ state, api: { source_type, media, twitter_user, telegram_channel, category }, rewritten: serializeSearchState(state) }).toEqual({
+      state: makeState(patch),
+      api: { source_type: sourceType, media: 'all', twitter_user: 'all', telegram_channel: 'all', category: 'all', ...picked },
+      rewritten,
+    });
+  });
+
+  it('counts a marker as one filter, clears it on reset, and separates AI conversations', () => {
+    const state = makeState({ twitter_user: ['all'], telegram_channel: ['all'], has_summary: true });
+    expect(countActiveFilters(state)).toBe(3);
+    expect(clearFilters(state)).toEqual(makeState());
+    expect(getRagRunKey(makeState({ q: 'HBM', twitter_user: ['all'] }))).not.toBe(getRagRunKey(makeState({ q: 'HBM' })));
+    expect(areSearchStatesEqual(makeState({ twitter_user: ['all'] }), makeState())).toBe(false);
+  });
+
+  it('rewrites the API spelling in the address bar and follows Back', () => {
+    window.history.replaceState(null, '', '/?source_type=telegram,twitter');
+    const { result, unmount } = renderHook(() => useSearchState());
+    expect(result.current.state.source_type).toBe('all');
+    expect(window.location.search).toBe('?twitter_user=all&telegram_channel=all');
+
+    act(() => void result.current.update({ twitter_user: [] }));
+    expect(window.location.search).toBe('?telegram_channel=all');
+
+    act(() => {
+      window.history.replaceState(null, '', '/?twitter_user=all&telegram_channel=all');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(result.current.state.twitter_user).toEqual(['all']);
+    unmount();
+    window.history.replaceState(null, '', '/');
+  });
+});

@@ -4,6 +4,7 @@ import type { SearchState } from '../hooks/useSearchState';
 import type { StatsResponse } from '../types/search';
 import { shortChannelLabel } from '../utils/format';
 import { NEWS_MEDIA_OPTIONS } from '../utils/sources';
+import { SOURCE_ALL } from '../utils/sourceScope';
 
 type FilterPatch = Partial<
   Pick<SearchState, 'media' | 'category' | 'twitter_user' | 'telegram_channel' | 'date_from' | 'date_to' | 'has_summary' | 'has_images' | 'compare'>
@@ -37,7 +38,7 @@ export function ActiveFilterChips({ state, stats, onChange }: ActiveFilterChipsP
   const items: ChipItem[] = [
     ...state.media.map((m) => ({
       key: `media:${m}`,
-      label: `📰 ${mediaLabels.get(m) ?? m}`,
+      label: m === SOURCE_ALL ? '📰 뉴스 전체' : `📰 ${mediaLabels.get(m) ?? m}`,
       className: 'bg-rose-50 text-rose-700 ring-rose-100',
       remove: { media: state.media.filter((v) => v !== m) },
     })),
@@ -49,13 +50,13 @@ export function ActiveFilterChips({ state, stats, onChange }: ActiveFilterChipsP
     })),
     ...state.twitter_user.map((u) => ({
       key: `twitter:${u}`,
-      label: `𝕏 ${twitterLabels.get(u) ?? `@${u}`}`,
+      label: u === SOURCE_ALL ? '𝕏 X 전체' : `𝕏 ${twitterLabels.get(u) ?? `@${u}`}`,
       className: 'bg-slate-100 text-slate-800 ring-slate-200',
       remove: { twitter_user: state.twitter_user.filter((v) => v !== u) },
     })),
     ...state.telegram_channel.map((c) => ({
       key: `telegram:${c}`,
-      label: `✈️ ${telegramLabels.get(c) ?? `@${c}`}`,
+      label: c === SOURCE_ALL ? '✈️ 텔레그램 전체' : `✈️ ${telegramLabels.get(c) ?? `@${c}`}`,
       className: 'bg-sky-50 text-sky-700 ring-sky-100',
       remove: { telegram_channel: state.telegram_channel.filter((v) => v !== c) },
     })),

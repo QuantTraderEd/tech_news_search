@@ -221,6 +221,19 @@ describe('describeRagFilters', () => {
   });
 });
 
+describe('describeRagFilters with several source types (F2-6)', () => {
+  it('names every type of the scope', () => {
+    expect(describeRagFilters({ question: 'q', source_type: 'twitter,telegram', telegram_channel: 'bumgore' })).toBe(
+      '출처 X + 텔레그램 · 텔레그램 채널 bumgore · 기간 전체',
+    );
+    expect(describeRagFilters({ question: 'q', source_type: 'telegram,news' })).toBe('출처 뉴스 + 텔레그램 · 기간 전체');
+    expect(describeRagFilters({ question: 'q', source_type: 'news,twitter,telegram', media: 'zdnet' })).toBe(
+      '출처 뉴스 + X + 텔레그램 · 매체 ZDNet Korea · 기간 전체',
+    );
+    expect(describeRagFilters({ question: 'q', source_type: 'bogus' })).toBe('출처 전체 · 기간 전체');
+  });
+});
+
 describe('buildTurnMarkdown', () => {
   const refs = [ref(1, 101), ref(2, 102, { source_type: 'news', source: 'thelec', source_label: '디일렉' }), ref(3, 103)];
 
