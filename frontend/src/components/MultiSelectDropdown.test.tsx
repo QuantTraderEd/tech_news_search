@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import { cleanup } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { MultiSelectDropdown, type MultiSelectDropdownProps, type MultiSelectOption } from './MultiSelectDropdown';
@@ -197,5 +198,11 @@ describe('MultiSelectDropdown 전체 선택 (F2-6)', () => {
     const picked = openDropdown({ allValue: 'all', selected: ['bumgore'] });
     fireEvent.click(allButton()!);
     expect(picked.onChange).toHaveBeenLastCalledWith(['all']);
+    cleanup();
+
+    const on = openDropdown({ allValue: 'all', selected: ['all'] });
+    fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' });
+    expect(on.onChange).toHaveBeenCalledTimes(1);
+    expect(on.onChange).toHaveBeenLastCalledWith(['bumgore']);
   });
 });
