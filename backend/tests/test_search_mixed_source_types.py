@@ -1,6 +1,7 @@
 """F2-6: two source types in one list (`source_type=twitter,telegram`, `news,telegram`).
 
-The backend already reads a comma-separated `source_type`; these tests pin what the mixed tabs rely on.
+The backend already reads a comma-separated `source_type`; these tests pin what the screen relies on when
+`전체 선택` is on for two types on the `전체 통합` tab.
 Plan: doc/plans/DEV_PLAN_F2_6_MIXED_SOURCE_TYPES_20261231.md. No Gemini call.
 """
 
@@ -84,6 +85,7 @@ def test_two_types_are_listed_together_newest_first(repo: SearchRepository, pair
     assert result["query"]["source_type"] == pair and result["query"]["sort"] == "latest"
     assert _ids(repo.search(SearchFilters(source_type=pair, sort="oldest"))) != _ids(result)
     assert sorted(_ids(repo.search(SearchFilters(source_type=pair, sort="oldest")))) == sorted(LATEST[pair])
+    assert _ids(repo.search(SearchFilters(source_type=pair, sort="oldest"))) == LATEST[pair][::-1]
 
 
 @pytest.mark.parametrize(

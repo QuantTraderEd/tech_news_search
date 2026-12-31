@@ -20,11 +20,11 @@ export interface SearchState {
   mode: AppMode;
   q: string;
   source_type: SourceTypeFilter;
-  /** Lowercase news media codes; empty = all. */
+  /** Lowercase news media codes; empty = all. `['all']` (SOURCE_ALL) = the whole type on the `전체 통합` tab (F2-6). */
   media: string[];
-  /** Lowercase X handles without '@'; empty = all. */
+  /** Lowercase X handles without '@'; empty = all. `['all']` = the whole type, as in `media`. */
   twitter_user: string[];
-  /** Lowercase Telegram channel IDs without '@'; empty = all. */
+  /** Lowercase Telegram channel IDs without '@'; empty = all. `['all']` = the whole type, as in `media`. */
   telegram_channel: string[];
   /** News section labels (case preserved); empty = all. */
   category: string[];

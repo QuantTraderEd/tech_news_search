@@ -654,8 +654,8 @@ def test_question_filters_from_the_apps_real_log_line_read_like_search_filters(c
     assert cli.FILTER_SHOW_MAX_ITEMS == FILTER_LOG_MAX_ITEMS  # the log line's `+K` comes after exactly this many
 
 
-def test_mixed_source_tabs_read_as_both_types() -> None:
-    """F2-6: a mixed tab sends `source_type=twitter,telegram`; the browser writes the comma as %2C."""
+def test_mixed_source_types_read_as_both_types() -> None:
+    """F2-6: `전체 선택` on two types sends `source_type=twitter,telegram`; the browser writes the comma as %2C."""
     plain, encoded, narrowed, images = _entry_events(
         [
             req("2026-03-18 10:00", "q=abc&source_type=twitter,telegram"),

@@ -420,6 +420,41 @@ describe('App 전체 선택 in the 전체 통합 dropdowns (F2-6)', () => {
     expect(screen.getByText('𝕏 X 전체')).toBeTruthy();
   });
 
+  it('keeps the sum on the 전체 통합 badge on a single-type tab, and shows the mixed list again on the way back', async () => {
+    answerSearchWith(68437);
+    window.history.replaceState(null, '', '/?twitter_user=all&telegram_channel=all');
+    render(<App />);
+
+    fireEvent.click(sourceTab(/트위터/));
+    await act(async () => {});
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter' });
+    expect(sourceTab(/트위터/).getAttribute('aria-selected')).toBe('true');
+    expect(sourceTab(/전체 통합/).textContent).toContain('105,078');
+
+    fireEvent.click(sourceTab(/전체 통합/));
+    await act(async () => {});
+    expect(window.location.search).toBe('?twitter_user=all&telegram_channel=all');
+    expect(lastSearch()).toMatchObject({ source_type: 'twitter,telegram', twitter_user: 'all', telegram_channel: 'all' });
+    expect(screen.getByText('𝕏 X 전체')).toBeTruthy();
+    expect(screen.getByText('✈️ 텔레그램 전체')).toBeTruthy();
+  });
+
+  it('reads news as a whole on the 뉴스 tab as no media filter', () => {
+    window.history.replaceState(null, '', '/?media=all&telegram_channel=all');
+    render(<App />);
+    fireEvent.click(sourceTab(/뉴스 기사/));
+    expect(window.location.search).toBe('?source_type=news&media=all&telegram_channel=all');
+    expect(lastSearch()).toMatchObject({ source_type: 'news', media: 'all', category: 'all' });
+
+    const mediaChips = [...screen.getByText('매체').parentElement!.querySelectorAll('button')];
+    expect(mediaChips.map((chip) => [chip.textContent, chip.getAttribute('aria-pressed')])).toEqual([
+      ['전체', 'true'],
+      ['ZDNet Korea', 'false'],
+      ['디일렉', 'false'],
+      ['전자신문', 'false'],
+    ]);
+  });
+
   it('asks AI with the same scope', () => {
     window.history.replaceState(null, '', '/?mode=rag&media=all&telegram_channel=all');
     answerRagWith('답변');

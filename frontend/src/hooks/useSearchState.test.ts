@@ -540,6 +540,7 @@ describe('전체 선택 marker in the address and the requests (F2-6)', () => {
       telegram_channel: 'growth_semi',
     });
     expect(toSearchApiParams(makeState({ media: ['all'], twitter_user: ['all'], telegram_channel: ['all'] })).source_type).toBe('all');
+    expect(toSearchApiParams(makeState({ media: ['all', 'zdnet'] })).media).toBe('zdnet');
   });
 
   it('sends the same request as before when nothing is marked', () => {

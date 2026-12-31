@@ -441,7 +441,7 @@ def test_rag_ask_ignores_has_images_in_the_body(tmp_path: Path) -> None:
 
 
 def test_rag_ask_with_two_source_types_reads_only_those_types(tmp_path: Path) -> None:
-    """F2-6: the mixed tabs ask with `source_type=twitter,telegram` or `news,telegram`."""
+    """F2-6: `전체 선택` on two types asks with `source_type=twitter,telegram` or `news,telegram`."""
     app, _, _ = _app(tmp_path)
     types = {1: "telegram", 2: "twitter", 3: "telegram", 4: "news"}  # DB_DOCS
     with TestClient(app) as client:

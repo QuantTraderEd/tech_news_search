@@ -929,7 +929,7 @@ _SOURCE_FILTER_CASES: list[dict[str, Any]] = [
     {"source_type": "twitter", "has_images": True},
     {"source_type": "twitter", "twitter_user": "pequityresearch", "date_from": "2026-12-01", "has_images": True},
     {"has_images": True},
-    # F2-6: the mixed tabs. Two types are one more shape of the same residual filter on `contents`.
+    # F2-6: `전체 선택` on two types. They are one more shape of the same residual filter on `contents`.
     {"source_type": "twitter,telegram"},
     {"source_type": "news,telegram"},
     {"source_type": "twitter,telegram", "telegram_channel": "bumgore"},
