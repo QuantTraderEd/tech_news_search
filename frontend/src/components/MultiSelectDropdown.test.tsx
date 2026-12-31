@@ -146,3 +146,56 @@ describe('MultiSelectDropdown rows sharing a value (I4-3)', () => {
     expect(screen.getByRole('option')).toBe(second);
   });
 });
+
+describe('MultiSelectDropdown 전체 선택 (F2-6)', () => {
+  const allButton = () => screen.queryByRole('button', { name: '전체 선택' });
+  const trigger = () => screen.getByRole('button', { name: /채널 검색/ });
+
+  it('is offered only when allValue is given', () => {
+    openDropdown();
+    expect(allButton()).toBeNull();
+    expect(screen.getByText(/^전체 · 2\/2$/)).toBeTruthy();
+  });
+
+  it('turns the whole type on with one click, off with another', () => {
+    const { onChange } = openDropdown({ allValue: 'all' });
+    expect(allButton()!.getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByText(/^선택 없음 · 2\/2$/)).toBeTruthy();
+    fireEvent.click(allButton()!);
+    expect(onChange).toHaveBeenLastCalledWith(['all']);
+  });
+
+  it('shows the whole type as on: badge, pressed button, no option checked', () => {
+    const { onChange } = openDropdown({ allValue: 'all', selected: ['all'] });
+    expect(allButton()!.getAttribute('aria-pressed')).toBe('true');
+    expect(trigger().textContent).toContain('전체');
+    expect(trigger().getAttribute('title')).toBe('전체 선택');
+    expect(screen.getAllByRole('option').map((option) => option.getAttribute('aria-selected'))).toEqual(['false', 'false']);
+    expect(screen.getByText(/^전체 선택됨 · 2\/2$/)).toBeTruthy();
+
+    fireEvent.click(allButton()!);
+    expect(onChange).toHaveBeenLastCalledWith([]);
+  });
+
+  it('replaces the whole type when one option or a group is picked, and 초기화 clears it', () => {
+    const { onChange } = openDropdown({
+      allValue: 'all',
+      selected: ['all'],
+      bulkActions: [{ label: '1차 그룹', values: ['bumgore', 'd_ticker'] }],
+    });
+    fireEvent.click(screen.getByRole('option', { name: /딘스티커/ }).querySelector('button')!);
+    expect(onChange).toHaveBeenLastCalledWith(['d_ticker']);
+    fireEvent.click(screen.getByRole('button', { name: /1차 그룹/ }));
+    expect(onChange).toHaveBeenLastCalledWith(['bumgore', 'd_ticker']);
+    const reset = screen.getByRole<HTMLButtonElement>('button', { name: '초기화' });
+    expect(reset.disabled).toBe(false);
+    fireEvent.click(reset);
+    expect(onChange).toHaveBeenLastCalledWith([]);
+  });
+
+  it('replaces picked options when turned on, and Enter on a row replaces the whole type', () => {
+    const picked = openDropdown({ allValue: 'all', selected: ['bumgore'] });
+    fireEvent.click(allButton()!);
+    expect(picked.onChange).toHaveBeenLastCalledWith(['all']);
+  });
+});
