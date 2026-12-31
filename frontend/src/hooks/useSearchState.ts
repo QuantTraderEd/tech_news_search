@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { isTelegramOnlySort, type RagAskRequest, type SearchParams, type SortOrder, type SourceTypeFilter } from '../types/search';
 import { isValidIsoDate } from '../utils/date';
+import { SOURCE_ALL, SOURCE_LIST_OF, apiSourceType, pickedSources, wholeTypesFromApiSourceType } from '../utils/sourceScope';
 
 export type AppMode = 'search' | 'rag' | 'briefing';
 
@@ -120,6 +121,10 @@ export function normalizeList(raw: string | readonly string[] | null | undefined
     seen.add(value);
     result.push(value);
   }
+  // F2-6: `all` alone in a source list marks the whole type; next to picked sources it is dropped. Sections have none.
+  if (result.length === 0 && key !== 'category' && parts.some((part) => part.trim().toLowerCase() === SOURCE_ALL)) {
+    return [SOURCE_ALL];
+  }
   return result;
 }
 
@@ -149,14 +154,20 @@ export function parseSearchState(input: string | URLSearchParams): SearchState {
   const mode: AppMode = modeRaw === 'rag' || modeRaw === 'briefing' ? modeRaw : 'search';
   const compareRaw = params.get('compare')?.trim().toLowerCase();
 
-  return {
-    mode,
-    q: (params.get('q') ?? '').trim().slice(0, MAX_QUERY_LENGTH),
-    source_type: sourceType,
+  const lists = {
     media: normalizeList(params.get('media'), 'media'),
     twitter_user: normalizeList(params.get('twitter_user'), 'twitter_user'),
     telegram_channel: normalizeList(params.get('telegram_channel'), 'telegram_channel'),
     category: normalizeList(params.get('category'), 'category'),
+  };
+  // F2-6: the API spelling (`source_type=twitter,telegram`) opens the `전체 통합` tab with those types specified.
+  for (const type of wholeTypesFromApiSourceType(sourceTypeRaw, lists) ?? []) lists[SOURCE_LIST_OF[type]] = [SOURCE_ALL];
+
+  return {
+    mode,
+    q: (params.get('q') ?? '').trim().slice(0, MAX_QUERY_LENGTH),
+    source_type: sourceType,
+    ...lists,
     date_from: dateFrom,
     date_to: dateTo,
     has_summary: parseBool(params.get('has_summary'), DEFAULT_SEARCH_STATE.has_summary),
@@ -276,15 +287,17 @@ export function countActiveFilters(state: SearchState): number {
 // API mapping
 // ---------------------------------------------------------------------------------------------
 
+/** A source list for the API: the picked sources, or `all` (no filter). The whole-type marker is not a source. */
 function csvOrAll(list: readonly string[]): string {
-  return list.length > 0 ? list.join(',') : 'all';
+  const picked = pickedSources(list);
+  return picked.length > 0 ? picked.join(',') : 'all';
 }
 
 /** Map UI state → GET /api/v1/search query parameters. */
 export function toSearchApiParams(state: SearchState, size: number = PAGE_SIZE): SearchParams {
   return {
     q: state.q.trim(),
-    source_type: state.source_type,
+    source_type: apiSourceType(state.source_type, state),
     media: csvOrAll(state.media),
     twitter_user: csvOrAll(state.twitter_user),
     telegram_channel: csvOrAll(state.telegram_channel),
@@ -305,7 +318,7 @@ export function toSearchApiParams(state: SearchState, size: number = PAGE_SIZE):
 export function toRagRequest(state: SearchState, topK = 12): RagAskRequest {
   return {
     question: state.q.trim(),
-    source_type: state.source_type,
+    source_type: apiSourceType(state.source_type, state),
     media: csvOrAll(state.media),
     twitter_user: csvOrAll(state.twitter_user),
     telegram_channel: csvOrAll(state.telegram_channel),

@@ -7,7 +7,7 @@
  */
 
 import type { RagSession, RagTurn } from '../hooks/useRagStream';
-import type { RagAskRequest, RagReference } from '../types/search';
+import { SOURCE_TYPES, type RagAskRequest, type RagReference } from '../types/search';
 import { formatDateTime, shortChannelLabel, truncate } from './format';
 import { comparisonGroupLabel, isTurnRunning, turnCitedOrder, type RagIncompleteReason } from './rag';
 import { NEWS_MEDIA_OPTIONS, SOURCE_TYPE_META } from './sources';
@@ -142,8 +142,11 @@ function csvValues(value: string | undefined): string[] {
 /** The filters a conversation ran with (its `baseRequest`, not the current screen), in one short line. */
 export function describeRagFilters(request: RagAskRequest): string {
   const list = (values: string[]) => values.map(escapeMarkdownInline).join(', ');
-  const sourceType = request.source_type && request.source_type in SOURCE_TYPE_META ? request.source_type : 'all';
-  const parts = [`출처 ${SOURCE_TYPE_META[sourceType as keyof typeof SOURCE_TYPE_META].shortLabel}`];
+  // One type, or several joined (`twitter,telegram`, F2-6); without a known type it reads as 전체.
+  const wanted = (request.source_type ?? '').split(',').map((part) => part.trim().toLowerCase());
+  const types = SOURCE_TYPES.filter((type) => wanted.includes(type));
+  const scope = types.map((type) => SOURCE_TYPE_META[type].shortLabel).join(' + ') || SOURCE_TYPE_META.all.shortLabel;
+  const parts = [`출처 ${scope}`];
   const media = csvValues(request.media).map((code) => NEWS_MEDIA_OPTIONS.find((m) => m.source === code)?.label ?? code);
   if (media.length) parts.push(`매체 ${list(media)}`);
   const users = csvValues(request.twitter_user).map((u) => (u.startsWith('@') ? u : `@${u}`));
