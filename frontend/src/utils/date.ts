@@ -22,6 +22,10 @@ export function toUtcIsoDate(now: Date = new Date()): string {
   return `${now.getUTCFullYear()}-${pad2(now.getUTCMonth() + 1)}-${pad2(now.getUTCDate())}`;
 }
 
+/** Shown under the period filter: its dates are UTC dates while cards show Korean time. */
+export const DATE_FILTER_UTC_NOTICE =
+  '기간의 날짜는 UTC 기준입니다. 오늘은 한국 시각 오전 9시에 바뀌고, 글의 시각은 한국 시간으로 보입니다.';
+
 /** Add `days` (may be negative) to a YYYY-MM-DD date. */
 export function shiftIsoDate(iso: string, days: number): string {
   const [y, m, d] = iso.split('-').map(Number) as [number, number, number];

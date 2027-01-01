@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 
 import type { AppMode } from '../hooks/useSearchState';
 import type { SortOrder, SourceTypeFilter } from '../types/search';
+import { DATE_FILTER_UTC_NOTICE } from '../utils/date';
 import { DateAndSortBar, resolveEffectiveSort, type DateAndSortBarProps } from './DateAndSortBar';
 
 function renderBar(
@@ -219,5 +220,22 @@ describe('DateAndSortBar period presets follow the UTC date (F2-7)', () => {
     renderBar(undefined, { dateFrom: '2027-01-01', dateTo: '2027-01-01' });
     expect(preset('오늘').getAttribute('aria-pressed')).toBe('false');
     expect(screen.getByLabelText<HTMLInputElement>('시작일').value).toBe('2027-01-01');
+  });
+
+  it('always shows the UTC notice line, in search and AI mode and with any period', () => {
+    clockAt('2027-01-01T23:30:00Z'); // 2027-01-02 08:30 KST
+    const periods = [
+      ['', ''], // 전체
+      ['2027-01-01', '2027-01-01'], // 오늘
+      ['2026-11-03', '2026-11-20'], // 직접 입력
+    ] as const;
+    for (const mode of ['search', 'rag'] as const) {
+      for (const [dateFrom, dateTo] of periods) {
+        const { unmount } = renderBar(undefined, { mode, dateFrom, dateTo });
+        expect(screen.getByText(DATE_FILTER_UTC_NOTICE).tagName).toBe('P');
+        unmount();
+      }
+    }
+    for (const fact of ['UTC', '오전 9시', '한국 시간']) expect(DATE_FILTER_UTC_NOTICE).toContain(fact);
   });
 });
