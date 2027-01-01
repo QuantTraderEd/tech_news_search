@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import stat
+import hashlib
+import subprocess
 from pathlib import Path
 from dataclasses import replace
 from html.parser import HTMLParser
 
 import pytest
 
+from app.config import PROJECT_ROOT
 from app.rag.briefing import Briefing, BriefingDoc, BriefingIssue
 from tests.briefing_corpus import BriefingCorpus
-from app.cli.briefing_export_cli import render_html, summary_lines, load_summaries, render_markdown
+from app.cli.briefing_export_cli import main, render_html, summary_lines, load_summaries, render_markdown
 
 LATEST = "2026-12-23"
+SCRIPT = PROJECT_ROOT / "scripts" / "briefing_export.sh"
 HOSTILE = "<script>alert(1)</script> [a](b)"
 
 
@@ -202,3 +207,156 @@ def test_summary_is_shown_only_when_present() -> None:
     texts = Page(html).texts
     assert texts.index("클라우드 80% 증가") > texts.index("오라클 실적 리뷰")
     assert Page(html).tags.count("ul") == 2  # the document list and one summary
+
+
+# ---------------------------------------------------------------- command line
+
+
+@pytest.fixture
+def corpus(tmp_path: Path) -> BriefingCorpus:
+    """Issues on 2026-12-20 and on the latest day 2026-12-23, so the window of 12-22 (21 ~ 22) has none."""
+    corpus = BriefingCorpus(tmp_path)
+    corpus.issue(0, days=-3, title="지난 이슈")
+    corpus.issue(1, title="최근 이슈", summary="* 요약 첫 줄\n* 요약 둘째 줄")
+    return corpus
+
+
+def _run(corpus: BriefingCorpus, out: Path, *args: str) -> int:
+    return main(["--output-dir", str(out), *args], settings=corpus.settings)
+
+
+def _names(out: Path) -> list[str]:
+    return sorted(path.name for path in out.iterdir()) if out.exists() else []
+
+
+def test_single_date_writes_both_files(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "new" / "briefing"
+    assert _run(corpus, out, "--date", "2026-12-20") == 0
+    assert _names(out) == ["briefing_daily_2026-12-20.html", "briefing_daily_2026-12-20.md"]
+    md = (out / "briefing_daily_2026-12-20.md").read_text(encoding="utf-8")
+    assert md.startswith("# 일간 트렌드 브리핑 2026-12-20\n") and "## 1. 지난 이슈\n" in md
+    assert "DB의 마지막 글 날짜: 2026-12-23\n" in md
+    assert "지난 이슈" in (out / "briefing_daily_2026-12-20.html").read_text(encoding="utf-8")
+    captured = capsys.readouterr()
+    assert f"저장: {out / 'briefing_daily_2026-12-20.md'}" in captured.out and captured.err == ""
+
+
+def test_stored_summaries_reach_both_files(corpus: BriefingCorpus, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    assert _run(corpus, out, "--date", "2026-12-23") == 0
+    assert "  - 요약 첫 줄\n  - 요약 둘째 줄\n" in (out / "briefing_daily_2026-12-23.md").read_text(encoding="utf-8")
+    assert "<li>요약 첫 줄</li>" in (out / "briefing_daily_2026-12-23.html").read_text(encoding="utf-8")
+
+
+def test_range_writes_one_set_per_day_and_skips_empty(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    assert _run(corpus, out, "--from", "2026-12-20", "--to", "2026-12-23", "--format", "md") == 0
+    assert _names(out) == [f"briefing_daily_2026-12-{day}.md" for day in (20, 21, 23)]
+    err = capsys.readouterr().err
+    assert "2026-12-22" in err and "2026-12-21" not in err
+
+
+def test_default_is_latest_day(corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "out"
+    assert _run(corpus, out) == 0
+    assert _names(out) == ["briefing_daily_2026-12-23.html", "briefing_daily_2026-12-23.md"]
+    assert "하루치가 다 모이지 않았을 수 있습니다" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("value", "suffixes"), [("md", [".md"]), ("html", [".html"]), ("html, md", [".html", ".md"])])
+def test_format(corpus: BriefingCorpus, tmp_path: Path, value: str, suffixes: list[str]) -> None:
+    out = tmp_path / "out"
+    assert _run(corpus, out, "--date", "2026-12-20", "--format", value) == 0
+    assert _names(out) == [f"briefing_daily_2026-12-20{suffix}" for suffix in suffixes]
+
+
+def test_date_after_latest_is_skipped(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The window of 12-24 still holds the posts of 12-23: computed, it would look like a briefing of 12-24.
+    out = tmp_path / "out"
+    assert _run(corpus, out, "--date", "2026-12-24") == 3
+    assert _names(out) == []
+    err = capsys.readouterr().err
+    assert "2026-12-24" in err and "2026-12-23" in err and "scripts/pull_prod_db.sh" in err
+
+
+def test_range_past_the_latest_day_keeps_the_days_before(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    assert _run(corpus, out, "--from", "2026-12-23", "--to", "2062-12-25", "--format", "md") == 0
+    assert _names(out) == ["briefing_daily_2026-12-23.md"]
+    assert capsys.readouterr().err.count("scripts/pull_prod_db.sh") == 1  # one line, not one per day
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--date", "2026-13-01"],
+        ["--date", "어제"],
+        ["--from", "2026-12-21", "--to", "2026-12-20"],
+        ["--from", "2026-12-20"],
+        ["--to", "2026-12-20"],
+        ["--date", "2026-12-20", "--from", "2026-12-20", "--to", "2026-12-21"],
+        ["--format", "pdf"],
+        ["--format", ""],
+    ],
+)
+def test_bad_arguments(corpus: BriefingCorpus, tmp_path: Path, args: list[str]) -> None:
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit) as exc:
+        _run(corpus, out, *args)
+    assert exc.value.code == 2 and _names(out) == []
+
+
+def test_missing_db(corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    missing = tmp_path / "none" / "news.db"
+    assert _run(corpus, tmp_path / "out", "--db", str(missing)) == 2
+    assert not missing.parent.exists() and "scripts/pull_prod_db.sh" in capsys.readouterr().err
+
+
+def test_file_that_is_not_a_db(corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    broken = tmp_path / "broken.db"
+    broken.write_text("DB 가 아닌 파일", encoding="utf-8")
+    assert _run(corpus, tmp_path / "out", "--db", str(broken)) == 2
+    assert "읽지 못했습니다" in capsys.readouterr().err
+
+
+def test_db_without_documents(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _run(BriefingCorpus(tmp_path), tmp_path / "out") == 3
+    assert "임베딩" in capsys.readouterr().err
+
+
+def test_output_folder_that_cannot_be_used(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    taken = tmp_path / "file"
+    taken.write_text("그대로", encoding="utf-8")
+    assert _run(corpus, taken, "--date", "2026-12-20") == 2
+    assert taken.read_text(encoding="utf-8") == "그대로" and "저장하지 못했습니다" in capsys.readouterr().err
+
+
+def test_relative_paths_start_from_the_base_dir(corpus: BriefingCorpus, tmp_path: Path) -> None:
+    args = ["--base-dir", str(tmp_path), "--db", corpus.db_path.name, "--output-dir", "out/here", "--date", "2026-12-20"]
+    assert main(args, settings=replace(corpus.settings, db_path=tmp_path / "unused.db")) == 0
+    assert len(_names(tmp_path / "out" / "here")) == 2
+
+
+def test_db_is_not_changed(corpus: BriefingCorpus, tmp_path: Path) -> None:
+    before = hashlib.sha256(corpus.db_path.read_bytes()).hexdigest()
+    assert _run(corpus, tmp_path / "out", "--from", "2026-12-19", "--to", "2026-12-23") == 0
+    assert hashlib.sha256(corpus.db_path.read_bytes()).hexdigest() == before
+
+
+def test_script_runs_the_cli_without_the_gemini_fallback_key() -> None:
+    assert stat.S_IMODE(SCRIPT.stat().st_mode) & 0o111 == 0o111
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert text.startswith("#!/usr/bin/env bash\n") and "set -euo pipefail" in text
+    assert "export GEMINI_FALLBACK_CONFIG_PATH=\n" in text
+    assert '-m app.cli.briefing_export_cli --base-dir "${CALLER_DIR}" "$@"' in text
+    assert subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, timeout=30).returncode == 0

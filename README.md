@@ -89,7 +89,7 @@ tech_news_search/
 │   │   ├── config.py             # 환경변수 설정, 매체·X 계정·텔레그램 채널 표시명 매핑
 │   │   ├── main.py               # FastAPI 앱 (CORS, 기동 시 DB 초기화/스냅샷 복원)
 │   │   ├── api/                  # routes.py (/api/v1/*), schemas.py (Pydantic v2)
-│   │   ├── cli/                  # usage_digest_cli.py (운영 검색어·AI 질문 정리, 손으로 실행. 앱은 쓰지 않음)
+│   │   ├── cli/                  # usage_digest_cli.py (운영 검색어·AI 질문 정리), briefing_export_cli.py (일간 브리핑 파일 저장). 손으로 실행하고 앱은 쓰지 않음
 │   │   ├── db/                   # connection.py, schema.sql, snapshot.py (GCS 스냅샷)
 │   │   ├── ingestion/            # normalizer, local_loader, gcs_loader, sync_service (+ CLI),
 │   │   │                         # telegram_archive(+_cli, _overrides/) 채널 이관 아카이브 일자 보정
@@ -118,6 +118,7 @@ tech_news_search/
 │   ├── pull_prod_db.sh           # 운영 DB 스냅샷(색인 + 임베딩)을 로컬 DB로 내려받기
 │   ├── optimize_db.sh            # 로컬 SQLite DB page_size 전환·단편화 해소 (I2-2)
 │   ├── usage_digest.sh           # 운영 로그의 검색어·AI 질문 정리본 → data/usage_digest/ (I5-9)
+│   ├── briefing_export.sh        # 과거 날짜의 일간 트렌드 브리핑을 md·html 로 저장 → data/briefing/ (F1-3)
 │   └── telegram_archive.sh       # 텔레그램 채널 이관 아카이브 일자 보정 도구 (scan / build-overrides / reindex)
 ├── data/                         # SQLite DB (news_search.db, .gitignore)
 ├── doc/                          # 개발 계획서
@@ -474,6 +475,23 @@ SCHEDULER_JOB=tech-news-search-2nd-scheduler-trigger scripts/scheduler_prod.sh p
 - **멈추기**: `pause`는 두 작업을 모두 멈춥니다. 작업만 멈추므로 다시 배포할 필요가 없습니다. `apply`로 값을 고쳐도 멈춘 작업은 멈춘 채로 남습니다. **보관 기간 롤링(4.9) 전에는 `pause`, 끝나면 `resume`** 하세요. 롤링과 동기화는 같은 잠금을 쓰고, 미리보기와 실행 사이에 예약 동기화가 끼어들면 계획이 달라져 롤링이 거부될 수 있습니다.
 - 변경 명령(`apply`·`pause`·`resume`·`run`)은 확인을 묻고, 비대화식 실행에는 `-y`가 필요합니다. 종료 코드: `0` 완료·출력만·취소, `2` 인자·환경 오류, `3` Cloud Scheduler `gcloud` 명령 실패.
 - 환경변수 `SCHEDULER_JOB`, `SCHEDULER_LOCATION`, `SCHEDULER_SA`, `PROD_API_URL`, `GCP_PROJECT`로 대상을 바꿀 수 있습니다 (`-h` 참고).
+
+### 4.12 일간 트렌드 브리핑 파일로 저장 (`scripts/briefing_export.sh`)
+
+로컬 DB로 과거 날짜의 일간 트렌드 브리핑을 만들어 md와 html 파일로 저장합니다. 이슈를 고르는 방법은 화면의 트렌드 브리핑과 같습니다(그날과 전날 이틀, 이슈 최대 7개). DB는 읽기만 하고 Gemini는 호출하지 않습니다 (`python -m app.cli.briefing_export_cli`).
+
+```bash
+scripts/briefing_export.sh --date 2026-12-15                     # 하루
+scripts/briefing_export.sh --from 2026-12-01 --to 2026-12-15     # 기간(날짜마다 파일)
+scripts/briefing_export.sh                                       # DB의 가장 최근 날짜
+scripts/briefing_export.sh --date 2026-12-15 --format html       # md | html | md,html(기본)
+```
+
+- **저장 위치**: `data/briefing/briefing_daily_<날짜>.md`, `.html`. 같은 날짜로 다시 실행하면 덮어씁니다. `data/`는 git에서 제외되어 있습니다. `--output-dir DIR`로 바꿀 수 있고, 상대 경로는 명령을 실행한 폴더 기준입니다.
+- **요약**: 대표 글에 저장된 AI 요약이 있으면 글 아래에 함께 나옵니다(글마다 5줄, 줄마다 300자까지). 요약이 없는 글은 제목만 나옵니다. 텔레그램 요약은 2026-11-07 글부터 있습니다. 수집할 때 만든 요약을 그대로 옮기므로 틀린 내용이 있을 수 있습니다.
+- **건너뛰는 날짜**: 여러 출처가 함께 다룬 이슈가 없는 날과, DB의 마지막 글 날짜보다 뒤인 날은 파일을 만들지 않고 stderr로 알립니다. 최신 날짜가 필요하면 먼저 `scripts/pull_prod_db.sh`를 돌리세요. DB의 마지막 글 날짜는 저장하지만 하루치가 다 모이지 않았을 수 있습니다.
+- **화면과 다를 수 있음**: 지금 DB로 다시 계산하므로 나중에 수집된 글이 들어갑니다. 읽을 DB는 `DB_PATH`(기본 `data/news_search.db`)이고 `--db PATH`로 바꿀 수 있습니다.
+- 종료 코드: `0` 하루 이상 저장, `2` 인자 오류·DB를 읽을 수 없음·저장 실패, `3` 저장한 날이 없음.
 
 ---
 

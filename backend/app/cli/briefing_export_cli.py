@@ -1,21 +1,36 @@
 """일간 트렌드 브리핑을 md · html 파일로 내보내기 (F1-3 후속).
 
+    python -m app.cli.briefing_export_cli [--date D | --from A --to B] [--format md,html] [--output-dir DIR] [--db PATH]
+
 이슈는 화면과 같은 `BriefingService` 가 로컬 DB 에 저장된 임베딩으로 묶는다. 글 아래 요약은 수집할 때 만들어 DB 에 넣어 둔
 것(`contents.summary`)이다. DB 는 읽기만 하고 Gemini 는 호출하지 않는다.
+날짜마다 `data/briefing/briefing_daily_<날짜>.md` · `.html` 을 쓴다(같은 날짜면 덮어씀).
+
+종료 코드: 0 하루 이상 저장, 2 인자 오류 · DB 를 읽을 수 없음 · 저장 실패, 3 저장한 날이 없음.
 """
 
 from __future__ import annotations
 
 import re
+import sys
 import html
+import argparse
 from typing import Mapping, Sequence
 from pathlib import Path
+from datetime import date, datetime, timedelta
 from urllib.parse import quote
 
-from app.config import Settings
-from app.rag.briefing import Briefing, BriefingIssue
+from app.config import PROJECT_ROOT, Settings, get_settings
+from app.rag.briefing import Briefing, BriefingIssue, BriefingService
 from app.db.connection import db_session
-from app.cli.usage_digest_cli import md_cell
+from app.rag.vector_cache import VectorIndexCache
+from app.cli.usage_digest_cli import md_cell, write_atomic
+
+DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "data" / "briefing"
+PULL_HINT = "운영 DB 를 받으려면 scripts/pull_prod_db.sh 를 실행하세요."
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_NOTHING_SAVED = 3
 
 TYPE_LABELS = {"news": "뉴스", "twitter": "X", "telegram": "텔레그램"}
 # 저장된 요약은 거의 모두 3줄이다. 드물게 아주 긴 것(최대 15,501자)이 있어 자른다.
@@ -157,3 +172,119 @@ def render_html(briefing: Briefing, summaries: Mapping[int, Sequence[str]], late
         "",
     ]
     return "\n".join(out)
+
+
+RENDERERS = {"md": render_markdown, "html": render_html}
+
+
+# ---------------------------------------------------------------- 명령줄
+
+
+def _progress(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def _day(value: str) -> date:
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"날짜는 YYYY-MM-DD 로 적어야 합니다: {value!r}") from None
+
+
+def _formats(value: str) -> list[str]:
+    names = [name.strip() for name in value.split(",")]
+    if any(name not in RENDERERS for name in names):
+        raise argparse.ArgumentTypeError(f"md, html 가운데서 골라야 합니다: {value!r}")
+    return list(dict.fromkeys(names))
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="scripts/briefing_export.sh",
+        description="일간 트렌드 브리핑(그날과 전날, 이슈 최대 7개)을 md · html 파일로 저장합니다. 날짜를 주지 않으면 DB 의 가장 최근 날짜입니다.",
+    )
+    parser.add_argument("--date", type=_day, help="하루 (YYYY-MM-DD)")
+    parser.add_argument("--from", dest="date_from", type=_day, help="기간의 첫날. --to 와 함께 줍니다")
+    parser.add_argument("--to", dest="date_to", type=_day, help="기간의 마지막 날(포함)")
+    parser.add_argument("--format", dest="formats", type=_formats, default="md,html", help="md | html | md,html (기본)")
+    parser.add_argument("--output-dir", type=Path, help="저장할 폴더 (기본: data/briefing, 없으면 만듦)")
+    parser.add_argument("--db", type=Path, help="읽을 로컬 DB (기본: DB_PATH)")
+    # 실행 스크립트가 backend/ 로 옮겨 가기 전의 폴더. 상대 경로를 사용자가 있던 곳에서 찾는다.
+    parser.add_argument("--base-dir", type=Path, default=Path(), help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if (args.date_from is None) != (args.date_to is None):
+        parser.error("--from 과 --to 는 함께 줘야 합니다.")
+    if args.date and args.date_from:
+        parser.error("--date 는 --from, --to 와 함께 쓸 수 없습니다.")
+    if args.date_from and args.date_from > args.date_to:
+        parser.error("--from 이 --to 보다 늦습니다.")
+
+    cfg = settings or get_settings()
+    db_path = args.base_dir / args.db.expanduser() if args.db else cfg.db_path
+    output_dir = args.base_dir / args.output_dir.expanduser() if args.output_dir else DEFAULT_OUTPUT_DIR
+    if not db_path.is_file():
+        _progress(f"오류: DB 가 없습니다: {db_path}. {PULL_HINT}")
+        return EXIT_USAGE
+
+    cache = VectorIndexCache(db_path)
+    try:
+        service = BriefingService(cache, db_path, cfg)
+        newest = service.get("daily")
+        if newest.status == "unavailable":
+            _progress(f"오류: DB 를 읽지 못했습니다: {db_path}")
+            return EXIT_USAGE
+        if newest.date is None:
+            _progress(f"임베딩이 있는 글이 DB 에 없습니다: {db_path}")
+            return EXIT_NOTHING_SAVED
+        latest = date.fromisoformat(newest.date)
+        first, last = args.date_from or args.date or latest, args.date_to or args.date or latest
+        saved_days = _export(service, db_path, cfg, first, last, latest, args.formats, output_dir)
+    except OSError as exc:
+        _progress(f"오류: 저장하지 못했습니다: {exc}")
+        return EXIT_USAGE
+    finally:
+        cache.close()
+    return EXIT_OK if saved_days else EXIT_NOTHING_SAVED
+
+
+def _export(
+    service: BriefingService,
+    db_path: Path,
+    settings: Settings,
+    first: date,
+    last: date,
+    latest: date,
+    formats: Sequence[str],
+    output_dir: Path,
+) -> int:
+    """``first`` ~ ``last`` 의 브리핑을 날짜마다 저장하고 저장한 날 수를 돌려준다."""
+    saved_days = 0
+    for offset in range((min(last, latest) - first).days + 1):
+        day = first + timedelta(days=offset)
+        briefing = service.get("daily", day)
+        if not briefing.issues:
+            _progress(f"{day}: 여러 출처가 함께 다룬 이슈가 없어 건너뜁니다.")
+            continue
+        summaries = load_summaries(db_path, settings, [doc.id for issue in briefing.issues for doc in issue.docs])
+        for name in formats:
+            path = output_dir / f"briefing_daily_{day}.{name}"
+            write_atomic(path, RENDERERS[name](briefing, summaries, latest.isoformat()))
+            print(f"저장: {path}")
+        saved_days += 1
+        if day == latest:
+            _progress(f"{day}: DB 의 마지막 글 날짜라 하루치가 다 모이지 않았을 수 있습니다.")
+    if last > latest:
+        # 그날 글이 없어도 전날 글로 이슈가 나오므로, 계산하면 전날 내용이 그날 브리핑처럼 보인다.
+        late = max(first, latest + timedelta(days=1))
+        days = f"{late}" if late == last else f"{late} ~ {last}"
+        _progress(f"{days}: DB 의 마지막 글 날짜({latest})보다 뒤라 건너뜁니다. {PULL_HINT}")
+    return saved_days
+
+
+if __name__ == "__main__":
+    sys.exit(main())
