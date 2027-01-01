@@ -1,4 +1,7 @@
-/** Date helpers for YYYY-MM-DD filters and period presets (local calendar dates). */
+/**
+ * Date helpers for YYYY-MM-DD filters and period presets (UTC calendar dates:
+ * the stored `published_date` the filters compare with is a UTC date, F2-7).
+ */
 
 export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -14,9 +17,9 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-/** Local calendar date of `now` as YYYY-MM-DD. */
-export function toIsoDate(now: Date = new Date()): string {
-  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+/** UTC calendar date of `now` as YYYY-MM-DD, whatever the browser's time zone (the day turns at 09:00 in Korea). */
+export function toUtcIsoDate(now: Date = new Date()): string {
+  return `${now.getUTCFullYear()}-${pad2(now.getUTCMonth() + 1)}-${pad2(now.getUTCDate())}`;
 }
 
 /** Add `days` (may be negative) to a YYYY-MM-DD date. */
@@ -31,7 +34,7 @@ export type DatePresetKey = 'all' | 'today' | '3d' | '7d' | '30d' | 'custom';
 export interface DatePreset {
   key: DatePresetKey;
   label: string;
-  /** Inclusive day span ending today; null = no bound. */
+  /** Inclusive day span ending today (UTC date); null = no bound. */
   days: number | null;
 }
 
@@ -49,11 +52,11 @@ export interface DateRange {
   date_to: string;
 }
 
-/** Inclusive range for a preset ("최근 7일" = today-6 .. today). `all`/`custom` → empty range. */
+/** Inclusive range for a preset ("최근 7일" = today-6 .. today, today = the UTC date). `all`/`custom` → empty range. */
 export function getPresetRange(key: DatePresetKey, now: Date = new Date()): DateRange {
   const preset = DATE_PRESETS.find((p) => p.key === key);
   if (!preset || preset.days === null) return { date_from: '', date_to: '' };
-  const today = toIsoDate(now);
+  const today = toUtcIsoDate(now);
   return { date_from: shiftIsoDate(today, -(preset.days - 1)), date_to: today };
 }
 

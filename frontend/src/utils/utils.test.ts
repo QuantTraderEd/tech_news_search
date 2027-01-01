@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { readTelegramMetadata, type RagReference } from '../types/search';
-import { detectDatePreset, getPresetRange, isValidIsoDate, shiftIsoDate, toIsoDate } from './date';
+import { detectDatePreset, getPresetRange, isValidIsoDate, shiftIsoDate, toUtcIsoDate } from './date';
 import { formatCompact, formatDateTime, formatRelativeTime, shortChannelLabel, splitParagraphs, splitSummaryLines } from './format';
 import { buildPageItems } from './pagination';
 import { describeIncompleteAnswer, incompleteReasonFromDone, mergeCitedOrder, orderReferences } from './rag';
@@ -23,8 +23,6 @@ describe('pagination', () => {
 });
 
 describe('dates', () => {
-  const now = new Date(2026, 11, 5, 9, 30); // 2026-12-05 local
-
   it('validates strict calendar dates', () => {
     expect(isValidIsoDate('2026-02-28')).toBe(true);
     expect(isValidIsoDate('2026-02-29')).toBe(false);
@@ -32,17 +30,60 @@ describe('dates', () => {
     expect(isValidIsoDate('')).toBe(false);
   });
 
-  it('computes inclusive preset ranges and detects them back', () => {
-    expect(toIsoDate(now)).toBe('2026-12-05');
-    expect(shiftIsoDate('2026-03-01', -1)).toBe('2026-02-28');
-    expect(getPresetRange('today', now)).toEqual({ date_from: '2026-12-05', date_to: '2026-12-05' });
-    expect(getPresetRange('7d', now)).toEqual({ date_from: '2026-11-29', date_to: '2026-12-05' });
-    expect(getPresetRange('30d', now)).toEqual({ date_from: '2026-11-06', date_to: '2026-12-05' });
-    expect(getPresetRange('all', now)).toEqual({ date_from: '', date_to: '' });
-    expect(detectDatePreset('', '', now)).toBe('all');
-    expect(detectDatePreset('2026-12-03', '2026-12-05', now)).toBe('3d');
-    expect(detectDatePreset('2026-11-01', '2026-11-30', now)).toBe('custom');
-    expect(detectDatePreset('2026-11-01', '', now)).toBe('custom');
+  // Stored `published_date` is a UTC date, so "today" is the UTC date wherever the browser is (F2-7).
+  // Each case runs with the machine clock in four zones: a UTC build machine alone cannot tell UTC from local.
+  describe.each([
+    ['UTC', 0],
+    ['Asia/Seoul', -540],
+    ['America/Los_Angeles', 480],
+    ['Pacific/Kiritimati', -840],
+  ])('period presets with the machine clock in %s', (zone, offsetMinutes) => {
+    beforeAll(() => {
+      vi.stubEnv('TZ', zone);
+    });
+    afterAll(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('runs in that zone', () => {
+      expect(new Date('2027-01-01T15:30:00Z').getTimezoneOffset()).toBe(offsetMinutes);
+    });
+
+    it('takes today from the UTC calendar: the day turns at 09:00 in Seoul', () => {
+      expect(toUtcIsoDate(new Date('2027-01-01T15:30:00Z'))).toBe('2027-01-01'); // 2027-01-02 00:30 KST
+      expect(toUtcIsoDate(new Date('2027-01-01T23:59:59Z'))).toBe('2027-01-01'); // 2027-01-02 08:59:59 KST
+      expect(toUtcIsoDate(new Date('2027-01-02T00:00:00Z'))).toBe('2027-01-02'); // 2027-01-02 09:00:00 KST
+      expect(toUtcIsoDate(new Date('2026-12-31T23:30:00Z'))).toBe('2026-12-31'); // 2027-01-01 08:30 KST
+      expect(toUtcIsoDate(new Date('2027-03-01T08:00:00Z'))).toBe('2027-03-01'); // 2027-03-01 00:00 PST
+    });
+
+    it('computes inclusive preset ranges ending on the UTC date and detects them back', () => {
+      const now = new Date('2026-12-05T00:30:00Z');
+      expect(shiftIsoDate('2026-03-01', -1)).toBe('2026-02-28');
+      expect(getPresetRange('today', now)).toEqual({ date_from: '2026-12-05', date_to: '2026-12-05' });
+      expect(getPresetRange('7d', now)).toEqual({ date_from: '2026-11-29', date_to: '2026-12-05' });
+      expect(getPresetRange('30d', now)).toEqual({ date_from: '2026-11-06', date_to: '2026-12-05' });
+      expect(getPresetRange('all', now)).toEqual({ date_from: '', date_to: '' });
+      expect(detectDatePreset('', '', now)).toBe('all');
+      expect(detectDatePreset('2026-12-03', '2026-12-05', now)).toBe('3d');
+      expect(detectDatePreset('2026-11-01', '2026-11-30', now)).toBe('custom');
+      expect(detectDatePreset('2026-11-01', '', now)).toBe('custom');
+    });
+
+    it('keeps every preset on the UTC date before 09:00 in Seoul and moves them together at 09:00', () => {
+      const early = new Date('2027-01-01T23:30:00Z'); // 2027-01-02 08:30 KST
+      expect(getPresetRange('today', early)).toEqual({ date_from: '2027-01-01', date_to: '2027-01-01' });
+      expect(getPresetRange('3d', early)).toEqual({ date_from: '2026-12-30', date_to: '2027-01-01' });
+      expect(getPresetRange('7d', early)).toEqual({ date_from: '2026-12-26', date_to: '2027-01-01' });
+      expect(getPresetRange('30d', early)).toEqual({ date_from: '2026-12-03', date_to: '2027-01-01' });
+      expect(detectDatePreset('2027-01-01', '2027-01-01', early)).toBe('today');
+      expect(detectDatePreset('2027-01-02', '2027-01-02', early)).toBe('custom'); // the Seoul date is not today yet
+
+      const late = new Date('2027-01-02T01:00:00Z'); // 2027-01-02 10:00 KST
+      expect(getPresetRange('today', late)).toEqual({ date_from: '2027-01-02', date_to: '2027-01-02' });
+      expect(getPresetRange('3d', late)).toEqual({ date_from: '2026-12-31', date_to: '2027-01-02' });
+      expect(detectDatePreset('2027-01-01', '2027-01-01', late)).toBe('custom'); // a 오늘 link from before 09:00
+    });
   });
 });
 
