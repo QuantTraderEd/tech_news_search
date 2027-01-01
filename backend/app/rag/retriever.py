@@ -29,7 +29,7 @@ import logging
 import sqlite3
 from typing import Any, Final
 from pathlib import Path
-from datetime import date, datetime, timezone, timedelta
+from datetime import UTC, date, datetime, timedelta
 from dataclasses import field, dataclass
 from collections.abc import Callable, Sequence
 
@@ -281,9 +281,6 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
 # I1-2: recency intent + decay
 # ----------------------------------------------------------------------------------------------
 
-# Publication dates are calendar dates in mixed source time zones; "today" is taken in KST, where users are.
-_KST = timezone(timedelta(hours=9))
-
 # Relative time cues. Korean cues match as substrings so particles ("최근의", "요즘은") still count.
 _KO_RECENCY_RE = re.compile(
     r"최근|최신|요즘|요새|근래|근황|현황|현재|지금|오늘|어제|금일|금주|금월|이번\s*(?:주|달)|지난\s*(?:주|달)"
@@ -310,9 +307,12 @@ _QUARTER_EN_RE = re.compile(
 _RECENT_PERIOD_GRACE_DAYS = 31
 
 
-def kst_today() -> date:
-    """Current calendar date in Korea Standard Time."""
-    return datetime.now(_KST).date()
+def utc_today() -> date:
+    """Current UTC calendar date: the day the stored publication dates and the period buttons use (F2-7).
+
+    It turns at 09:00 in Korea. News collected through 2026 keeps Korean dates.
+    """
+    return datetime.now(UTC).date()
 
 
 def _resolve_year(raw_year: str | None, period_start_month: int, today: date) -> int:
@@ -361,7 +361,7 @@ def detect_recency_intent(question: str, *, today: date | None = None) -> str | 
         match = pattern.search(text)
         if match:
             return match.group(0)
-    return _explicit_period_cue(text, today or kst_today())
+    return _explicit_period_cue(text, today or utc_today())
 
 
 def strip_time_phrases(question: str) -> str:
@@ -576,7 +576,7 @@ class HybridRetriever:
         self.db_path = db_path if db_path is not None else self.settings.db_path
         self.embedder = embedder or GeminiEmbedder(settings=self.settings)
         self.rrf_k = rrf_k
-        self.today_fn = today_fn or kst_today
+        self.today_fn = today_fn or utc_today
         self.vector_cache = vector_cache or VectorIndexCache(
             self.db_path,
             enabled=cache_enabled,
