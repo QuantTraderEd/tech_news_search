@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import sys
 import html
+import sqlite3
 import argparse
 from typing import Mapping, Sequence
 from pathlib import Path
@@ -21,6 +22,7 @@ from datetime import date, datetime, timedelta
 from urllib.parse import quote
 
 from app.config import PROJECT_ROOT, Settings, get_settings
+from app.rag.similar import _parse_date
 from app.rag.briefing import Briefing, BriefingIssue, BriefingService
 from app.db.connection import db_session
 from app.rag.vector_cache import VectorIndexCache
@@ -234,22 +236,39 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
     cache = VectorIndexCache(db_path)
     try:
         service = BriefingService(cache, db_path, cfg)
-        newest = service.get("daily")
-        if newest.status == "unavailable":
-            _progress(f"오류: DB 를 읽지 못했습니다: {db_path}")
-            return EXIT_USAGE
+        newest = _briefing(service)
         if newest.date is None:
             _progress(f"임베딩이 있는 글이 DB 에 없습니다: {db_path}")
             return EXIT_NOTHING_SAVED
         latest = date.fromisoformat(newest.date)
         first, last = args.date_from or args.date or latest, args.date_to or args.date or latest
         saved_days = _export(service, db_path, cfg, first, last, latest, args.formats, output_dir)
+    except sqlite3.Error as exc:
+        _progress(f"오류: DB 를 읽지 못했습니다: {db_path} ({exc})")
+        return EXIT_USAGE
     except OSError as exc:
         _progress(f"오류: 저장하지 못했습니다: {exc}")
         return EXIT_USAGE
     finally:
         cache.close()
     return EXIT_OK if saved_days else EXIT_NOTHING_SAVED
+
+
+def _briefing(service: BriefingService, day: date | None = None) -> Briefing:
+    """``day`` (없으면 가장 최근 날짜)의 브리핑. 읽을 수 없는 DB 를 이슈가 없는 날로 넘기지 않는다."""
+    briefing = service.get("daily", day)
+    if briefing.status == "unavailable":
+        raise sqlite3.OperationalError("저장된 임베딩을 불러올 수 없음")
+    return briefing
+
+
+def _first_day(db_path: Path, settings: Settings) -> date | None:
+    with db_session(db_path, settings=settings, read_only=True) as conn:
+        return _parse_date(conn.execute("SELECT MIN(published_date) FROM contents").fetchone()[0])
+
+
+def _days(first: date, last: date) -> str:
+    return f"{first}" if first == last else f"{first} ~ {last}"
 
 
 def _export(
@@ -263,27 +282,44 @@ def _export(
     output_dir: Path,
 ) -> int:
     """``first`` ~ ``last`` 의 브리핑을 날짜마다 저장하고 저장한 날 수를 돌려준다."""
+    one_day = timedelta(days=1)
+    oldest = _first_day(db_path, settings) or first
+    if first < oldest:
+        _progress(f"{_days(first, min(last, oldest - one_day))}: DB 의 첫 글 날짜({oldest})보다 앞이라 건너뜁니다.")
     saved_days = 0
-    for offset in range((min(last, latest) - first).days + 1):
-        day = first + timedelta(days=offset)
-        briefing = service.get("daily", day)
-        if not briefing.issues:
-            _progress(f"{day}: 여러 출처가 함께 다룬 이슈가 없어 건너뜁니다.")
-            continue
-        summaries = load_summaries(db_path, settings, [doc.id for issue in briefing.issues for doc in issue.docs])
-        for name in formats:
-            path = output_dir / f"briefing_daily_{day}.{name}"
-            write_atomic(path, RENDERERS[name](briefing, summaries, latest.isoformat()))
-            print(f"저장: {path}")
-        saved_days += 1
-        if day == latest:
-            _progress(f"{day}: DB 의 마지막 글 날짜라 하루치가 다 모이지 않았을 수 있습니다.")
+    day = max(first, oldest)
+    while day <= min(last, latest):
+        if _export_day(_briefing(service, day), day, db_path, settings, latest, formats, output_dir):
+            saved_days += 1
+        day += one_day
     if last > latest:
         # 그날 글이 없어도 전날 글로 이슈가 나오므로, 계산하면 전날 내용이 그날 브리핑처럼 보인다.
-        late = max(first, latest + timedelta(days=1))
-        days = f"{late}" if late == last else f"{late} ~ {last}"
-        _progress(f"{days}: DB 의 마지막 글 날짜({latest})보다 뒤라 건너뜁니다. {PULL_HINT}")
+        late = _days(max(first, latest + one_day), last)
+        _progress(f"{late}: DB 의 마지막 글 날짜({latest})보다 뒤라 건너뜁니다. {PULL_HINT}")
     return saved_days
+
+
+def _export_day(
+    briefing: Briefing,
+    day: date,
+    db_path: Path,
+    settings: Settings,
+    latest: date,
+    formats: Sequence[str],
+    output_dir: Path,
+) -> bool:
+    if not briefing.issues:
+        reason = "여러 출처가 함께 다룬 이슈가 없어" if briefing.doc_count else "그날과 전날 모두 DB 에 글이 없어"
+        _progress(f"{day}: {reason} 건너뜁니다.")
+        return False
+    summaries = load_summaries(db_path, settings, [doc.id for issue in briefing.issues for doc in issue.docs])
+    for name in formats:
+        path = output_dir / f"briefing_daily_{day}.{name}"
+        write_atomic(path, RENDERERS[name](briefing, summaries, latest.isoformat()))
+        print(f"저장: {path}")
+    if day == latest:
+        _progress(f"{day}: DB 의 마지막 글 날짜라 하루치가 다 모이지 않았을 수 있습니다.")
+    return True
 
 
 if __name__ == "__main__":

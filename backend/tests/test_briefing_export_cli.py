@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import stat
 import hashlib
+import sqlite3
 import subprocess
 from pathlib import Path
 from dataclasses import replace
@@ -11,6 +14,7 @@ from html.parser import HTMLParser
 
 import pytest
 
+from app.cli import briefing_export_cli
 from app.config import PROJECT_ROOT
 from app.rag.briefing import Briefing, BriefingDoc, BriefingIssue
 from tests.briefing_corpus import BriefingCorpus
@@ -285,6 +289,40 @@ def test_date_after_latest_is_skipped(
     assert "2026-12-24" in err and "2026-12-23" in err and "scripts/pull_prod_db.sh" in err
 
 
+def test_date_before_the_first_post_is_skipped(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _run(corpus, tmp_path / "out", "--date", "2026-12-10") == 3
+    err = capsys.readouterr().err
+    assert "2026-12-10: DB 의 첫 글 날짜(2026-12-20)보다 앞이라" in err and "이슈가 없어" not in err
+
+
+def test_range_before_the_first_post_is_one_line(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    assert _run(corpus, out, "--from", "2016-12-01", "--to", "2026-12-20", "--format", "md") == 0
+    assert _names(out) == ["briefing_daily_2026-12-20.md"]
+    err = capsys.readouterr().err.splitlines()
+    assert len(err) == 1 and err[0].startswith("2016-12-01 ~ 2026-12-19: ")
+
+
+def test_day_without_posts_is_not_called_a_day_without_issues(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    corpus.add(5, "alone", days=-6)  # 2026-12-17: one post is no issue, and 12-19 (18 ~ 19) has no post at all
+    assert _run(corpus, tmp_path / "out", "--from", "2026-12-18", "--to", "2026-12-19") == 3
+    first, second = capsys.readouterr().err.splitlines()
+    assert first.startswith("2026-12-18: ") and "이슈가 없어" in first
+    assert second.startswith("2026-12-19: ") and "글이 없어" in second
+
+
+def test_range_of_one_day(corpus: BriefingCorpus, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    assert _run(corpus, out, "--from", "2026-12-20", "--to", "2026-12-20", "--format", "md") == 0
+    assert _names(out) == ["briefing_daily_2026-12-20.md"]
+
+
 def test_range_past_the_latest_day_keeps_the_days_before(
     corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -327,6 +365,33 @@ def test_file_that_is_not_a_db(corpus: BriefingCorpus, tmp_path: Path, capsys: p
     assert "읽지 못했습니다" in capsys.readouterr().err
 
 
+def test_db_that_disappears_midway_is_an_error(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = briefing_export_cli.write_atomic
+
+    def write_then_lose_db(path: Path, text: str) -> None:
+        write(path, text)
+        corpus.db_path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(briefing_export_cli, "write_atomic", write_then_lose_db)
+    assert _run(corpus, tmp_path / "out", "--from", "2026-12-20", "--to", "2026-12-23", "--format", "md") == 2
+    err = capsys.readouterr().err
+    assert "DB 를 읽지 못했습니다" in err and "건너뜁니다" not in err
+
+
+def test_sqlite_error_is_reported(
+    corpus: BriefingCorpus, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def locked(*_args: object) -> dict[int, list[str]]:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(briefing_export_cli, "load_summaries", locked)
+    assert _run(corpus, tmp_path / "out", "--date", "2026-12-20") == 2
+    err = capsys.readouterr().err
+    assert "DB 를 읽지 못했습니다" in err and "database is locked" in err
+
+
 def test_db_without_documents(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert _run(BriefingCorpus(tmp_path), tmp_path / "out") == 3
     assert "임베딩" in capsys.readouterr().err
@@ -360,3 +425,12 @@ def test_script_runs_the_cli_without_the_gemini_fallback_key() -> None:
     assert "export GEMINI_FALLBACK_CONFIG_PATH=\n" in text
     assert '-m app.cli.briefing_export_cli --base-dir "${CALLER_DIR}" "$@"' in text
     assert subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, timeout=30).returncode == 0
+
+
+def test_script_resolves_relative_paths_from_the_callers_folder(corpus: BriefingCorpus, tmp_path: Path) -> None:
+    env = {**os.environ, "GEMINI_EMBEDDING_DIM": str(corpus.settings.gemini_embedding_dim)}
+    env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}"
+    args = ["--db", corpus.db_path.name, "--output-dir", "out", "--date", "2026-12-20"]
+    done = subprocess.run([str(SCRIPT), *args], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert len(_names(tmp_path / "out")) == 2
