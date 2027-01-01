@@ -1,8 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { AppMode } from '../hooks/useSearchState';
 import type { SortOrder, SourceTypeFilter } from '../types/search';
+import { DATE_FILTER_UTC_NOTICE } from '../utils/date';
 import { DateAndSortBar, resolveEffectiveSort, type DateAndSortBarProps } from './DateAndSortBar';
 
 function renderBar(
@@ -13,14 +14,16 @@ function renderBar(
     onChange: DateAndSortBarProps['onChange'];
     mode: AppMode;
     hasImages: boolean;
+    dateFrom: string;
+    dateTo: string;
   }> = {},
 ) {
   const onChange = overrides.onChange ?? vi.fn<DateAndSortBarProps['onChange']>();
   const result = render(
     <DateAndSortBar
       mode={overrides.mode ?? 'search'}
-      dateFrom=""
-      dateTo=""
+      dateFrom={overrides.dateFrom ?? ''}
+      dateTo={overrides.dateTo ?? ''}
       sort={overrides.sort ?? null}
       hasQuery={overrides.hasQuery ?? false}
       hasSummary={false}
@@ -157,5 +160,82 @@ describe('DateAndSortBar X image toggle (F2-4)', () => {
     expect(imageToggle()!.hasAttribute('title')).toBe(false);
     fireEvent.click(summaryToggle());
     expect(onChange).toHaveBeenCalledWith({ has_summary: true });
+  });
+});
+
+describe('DateAndSortBar period presets follow the UTC date (F2-7)', () => {
+  const preset = (name: string) => screen.getByRole('button', { name });
+  const clockAt = (iso: string) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(iso));
+  };
+
+  // A browser in Korea: before the change 오늘 was the Seoul date, which stored (UTC) dates reach only at 09:00.
+  beforeAll(() => {
+    vi.stubEnv('TZ', 'Asia/Seoul');
+  });
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('sends the UTC date at 08:30 in Seoul and the next date from 09:00', () => {
+    clockAt('2027-01-01T23:30:00Z'); // 2027-01-02 08:30 KST
+    expect(new Date().getDate()).toBe(2); // the browser calendar already shows the 2nd
+    const { onChange } = renderBar();
+
+    fireEvent.click(preset('오늘'));
+    expect(onChange).toHaveBeenLastCalledWith({ date_from: '2027-01-01', date_to: '2027-01-01' });
+    fireEvent.click(preset('최근 3일'));
+    expect(onChange).toHaveBeenLastCalledWith({ date_from: '2026-12-30', date_to: '2027-01-01' });
+    fireEvent.click(preset('최근 7일'));
+    expect(onChange).toHaveBeenLastCalledWith({ date_from: '2026-12-26', date_to: '2027-01-01' });
+    fireEvent.click(preset('최근 30일'));
+    expect(onChange).toHaveBeenLastCalledWith({ date_from: '2026-12-03', date_to: '2027-01-01' });
+
+    vi.setSystemTime(new Date('2027-01-02T01:00:00Z')); // 2027-01-02 10:00 KST
+    fireEvent.click(preset('오늘'));
+    expect(onChange).toHaveBeenLastCalledWith({ date_from: '2027-01-02', date_to: '2027-01-02' });
+    fireEvent.click(preset('전체'));
+    expect(onChange).toHaveBeenLastCalledWith({ date_from: '', date_to: '' });
+  });
+
+  it('marks 오늘 for the UTC date, and shows the Seoul date or a passed day as 직접 입력', () => {
+    clockAt('2027-01-01T23:30:00Z'); // 2027-01-02 08:30 KST
+    const first = renderBar(undefined, { dateFrom: '2027-01-01', dateTo: '2027-01-01' });
+    expect(preset('오늘').getAttribute('aria-pressed')).toBe('true');
+    expect(preset('직접 입력').getAttribute('aria-pressed')).toBe('false');
+    expect(screen.queryByLabelText('시작일')).toBeNull();
+    first.unmount();
+
+    const second = renderBar(undefined, { dateFrom: '2027-01-02', dateTo: '2027-01-02' });
+    expect(preset('오늘').getAttribute('aria-pressed')).toBe('false');
+    expect(preset('직접 입력').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByLabelText<HTMLInputElement>('종료일').value).toBe('2027-01-02');
+    second.unmount();
+
+    vi.setSystemTime(new Date('2027-01-02T01:00:00Z')); // 10:00 KST: the 오늘 link of 08:30 is now a fixed day
+    renderBar(undefined, { dateFrom: '2027-01-01', dateTo: '2027-01-01' });
+    expect(preset('오늘').getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByLabelText<HTMLInputElement>('시작일').value).toBe('2027-01-01');
+  });
+
+  it('always shows the UTC notice line, in search and AI mode and with any period', () => {
+    clockAt('2027-01-01T23:30:00Z'); // 2027-01-02 08:30 KST
+    const periods = [
+      ['', ''], // 전체
+      ['2027-01-01', '2027-01-01'], // 오늘
+      ['2026-11-03', '2026-11-20'], // 직접 입력
+    ] as const;
+    for (const mode of ['search', 'rag'] as const) {
+      for (const [dateFrom, dateTo] of periods) {
+        const { unmount } = renderBar(undefined, { mode, dateFrom, dateTo });
+        expect(screen.getByText(DATE_FILTER_UTC_NOTICE).tagName).toBe('P');
+        unmount();
+      }
+    }
+    for (const fact of ['UTC', '오전 9시', '한국 시간']) expect(DATE_FILTER_UTC_NOTICE).toContain(fact);
   });
 });

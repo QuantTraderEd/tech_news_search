@@ -506,7 +506,7 @@ Base URL: 로컬 `http://localhost:8080`, 배포 `https://<firebase-domain>` (Sw
 | `source_type` | `all` | `news`, `twitter`, `telegram` (쉼표로 복수 지정) |
 | `media` / `twitter_user` / `telegram_channel` | `all` | 세부 출처 (`zdnet,thelec,etnews` / `SemiAnalysis_` / `bumgore,d_ticker`, `@`·대소문자 무관) |
 | `category` | `all` | 뉴스 섹션 (`반도체`, `컴퓨팅`, `자동차`, `배터리`, `전자`, `SW`, `IT`) |
-| `date_from` / `date_to` | — | 발행일 범위 (`YYYY-MM-DD`) |
+| `date_from` / `date_to` | — | 발행일 범위 (`YYYY-MM-DD`, UTC 날짜. 2026년까지 수집한 뉴스의 발행일만 한국 날짜) |
 | `has_summary` / `expand_synonyms` | `false` / `true` | AI 요약 보유 항목만 / 한·영 동의어 확장 |
 | `has_images` | `false` | X 글 가운데 첨부 이미지가 있는 글만 (뉴스·텔레그램 글은 거르지 않음) |
 | `sort` | 자동 | `relevance`(검색어 있을 때) · `latest`(없을 때) · `oldest` · `views`(조회수순) · `forwards`(공유수순, 텔레그램 전용) |

@@ -1,9 +1,16 @@
-import { ArrowUpDown, CalendarDays, ImageIcon, RotateCcw, Sparkles } from 'lucide-react';
+import { ArrowUpDown, CalendarDays, ImageIcon, Info, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 
 import { isImageFilterScope, type AppMode, type SearchState } from '../hooks/useSearchState';
 import { isTelegramOnlySort, type RetentionInfo, type SortOrder, type SourceTypeFilter } from '../types/search';
-import { DATE_PRESETS, detectDatePreset, getPresetRange, isValidIsoDate, type DatePresetKey } from '../utils/date';
+import {
+  DATE_FILTER_UTC_NOTICE,
+  DATE_PRESETS,
+  detectDatePreset,
+  getPresetRange,
+  isValidIsoDate,
+  type DatePresetKey,
+} from '../utils/date';
 import { TELEGRAM_SUMMARY_FILTER_HINT } from '../utils/sources';
 import { Chip } from './Chip';
 
@@ -249,6 +256,11 @@ export function DateAndSortBar({
           )}
         </div>
       </div>
+
+      <p className="flex items-center gap-1 text-[11px] text-slate-500">
+        <Info className="size-3 shrink-0" aria-hidden />
+        {DATE_FILTER_UTC_NOTICE}
+      </p>
     </div>
   );
 }
