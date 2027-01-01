@@ -5,12 +5,13 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 from pathlib import Path
-from datetime import date
+from datetime import date, tzinfo, datetime, timezone, timedelta
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
+import app.rag.retriever as retriever_module
 from app.config import Settings, get_settings
 from app.rag.embedder import pack_embedding
 from app.db.connection import init_db, db_session
@@ -183,6 +184,42 @@ def test_detect_recency_intent_month_without_year_wraps_to_last_year() -> None:
     assert detect_recency_intent("12월 HBM 가격", today=date(2027, 1, 10)) == "12월"
     assert detect_recency_intent("4분기 실적", today=date(2027, 1, 10)) == "4분기"
     assert detect_recency_intent("11월 HBM 가격", today=date(2027, 1, 10)) is None
+
+
+_SEOUL = timezone(timedelta(hours=9))
+
+
+def _set_clock(monkeypatch: pytest.MonkeyPatch, utc_iso: str) -> None:
+    """Fix the retriever's clock at a UTC instant, on a machine whose local time is Seoul."""
+    instant = datetime.fromisoformat(utc_iso)
+
+    class _SeoulMachineClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            # Naive now() is the Korean wall clock: code that reads the local date fails here even on a UTC runner.
+            return instant.astimezone(tz) if tz is not None else instant.astimezone(_SEOUL).replace(tzinfo=None)
+
+    monkeypatch.setattr(retriever_module, "datetime", _SeoulMachineClock)
+
+
+def test_period_cues_read_today_as_the_utc_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 2027-02-01 00:30 in Seoul is still 2027-01-31 in UTC: "2월" has not started, "1월" is the current month.
+    _set_clock(monkeypatch, "2027-01-31T15:30:00+00:00")
+    assert detect_recency_intent("2월 메모리 가격") is None
+    assert detect_recency_intent("1월 메모리 가격") == "1월"
+    # 09:00 in Seoul: the UTC date turns and "2월" becomes the current month.
+    _set_clock(monkeypatch, "2027-02-01T00:00:00+00:00")
+    assert detect_recency_intent("2월 메모리 가격") == "2월"
+
+
+def test_retriever_takes_the_utc_date_as_today_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    retriever = HybridRetriever(settings=_settings(tmp_path / "news.db"), embedder=_FixedEmbedder(_QUERY))
+    _set_clock(monkeypatch, "2027-01-01T15:30:00+00:00")  # 2027-01-02 00:30 in Seoul
+    assert retriever.today_fn() == date(2027, 1, 1)
+    _set_clock(monkeypatch, "2027-01-01T23:59:59+00:00")  # 2027-01-02 08:59:59 in Seoul
+    assert retriever.today_fn() == date(2027, 1, 1)
+    _set_clock(monkeypatch, "2027-01-02T00:00:00+00:00")  # 2027-01-02 09:00:00 in Seoul
+    assert retriever.today_fn() == date(2027, 1, 2)
 
 
 def test_time_cues_are_detected_but_never_become_keywords() -> None:
